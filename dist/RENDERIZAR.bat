@@ -12,15 +12,26 @@ if "%~1"=="" (
   exit /b 1
 )
 
-echo Renderizando "%~nx1" con BlendTrace...
+echo Renderizando "%~nx1" con BlendTrace en GPU...
 echo.
 "%~dp0blendtrace.exe" "%~1" "%~dpn1_blendtrace.png" %2
 set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" goto :listo
+
 echo.
-if not "%RC%"=="0" (
-  echo Hubo un error. Codigo: %RC%
-  echo Revisa que Blender este instalado en C:\Program Files\Blender Foundation
-) else (
-  echo Imagen: %~dpn1_blendtrace.png
-)
+echo La GPU no pudo renderizar. Reintentando con el motor CPU...
+"%~dp0blendtrace_cpu.exe" "%~1" "%~dpn1_blendtrace.png" %2
+set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" goto :listo
+
+echo.
+echo Hubo un error. Codigo: %RC%
+echo Revisa que Blender este instalado en C:\Program Files\Blender Foundation
+goto :fin
+
+:listo
+echo.
+echo Imagen: %~dpn1_blendtrace.png
+
+:fin
 pause

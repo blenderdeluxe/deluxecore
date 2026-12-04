@@ -1,0 +1,766 @@
+// BlendTrace Vulkan - path tracer en GPU (compute)
+// Misma escena .btr que la version CPU; blue noise para jitter y direcciones.
+
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "png.h"
+#include "shader_spv.h"
+
+namespace fs = std::filesystem;
+
+// ---------------------------------------------------------------- escena
+struct Vec3 {
+  float x = 0, y = 0, z = 0;
+  Vec3() {}
+  Vec3(float a, float b, float c) : x(a), y(b), z(c) {}
+};
+
+struct Material {
+  Vec3 base{0.8f, 0.8f, 0.8f};
+  float metallic = 0, rough = 0.5f;
+  Vec3 emi{0, 0, 0};
+  float emi_pow = 0;
+};
+
+struct Tri {
+  Vec3 a, b, c, na, nb, nc;
+  int mat = 0;
+};
+
+struct Light {
+  int tipo = 1;
+  Vec3 pos, dir{0, 0, -1}, color{1, 1, 1};
+  float power = 100, size = 1, angle = 0.1f;
+};
+
+struct Camera {
+  Vec3 pos{0, -5, 1}, target{0, 0, 0}, up{0, 1, 0};
+  float fov = 0.7f;
+};
+
+struct Scene {
+  int w = 800, h = 600, spp = 64, bounces = 8;
+  Camera cam;
+  Vec3 world{0.05f, 0.05f, 0.06f};
+  float world_pow = 1;
+  std::vector<Material> mats;
+  std::vector<Tri> tris;
+  std::vector<Light> lights;
+};
+
+static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
+  FILE *f = std::fopen(ruta, "rb");
+  if (!f) { error = "no se puede abrir"; return false; }
+  char magic[4];
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR1", 4) != 0) {
+    std::fclose(f); error = "no es un archivo BTR"; return false;
+  }
+  uint32_t cab[4];
+  if (std::fread(cab, 4, 4, f) != 4) { std::fclose(f); error = "cabecera corta"; return false; }
+  s.w = (int)cab[0]; s.h = (int)cab[1]; s.spp = (int)cab[2]; s.bounces = (int)cab[3];
+  float cam[10];
+  if (std::fread(cam, 4, 10, f) != 10) { std::fclose(f); error = "camara corta"; return false; }
+  s.cam.pos = Vec3(cam[0], cam[1], cam[2]);
+  s.cam.target = Vec3(cam[3], cam[4], cam[5]);
+  s.cam.up = Vec3(cam[6], cam[7], cam[8]);
+  s.cam.fov = cam[9];
+  float mundo[4];
+  if (std::fread(mundo, 4, 4, f) != 4) { std::fclose(f); error = "mundo corto"; return false; }
+  s.world = Vec3(mundo[0], mundo[1], mundo[2]);
+  s.world_pow = mundo[3];
+
+  uint32_t nm = 0;
+  std::fread(&nm, 4, 1, f);
+  s.mats.resize(nm);
+  for (uint32_t i = 0; i < nm; i++) {
+    float v[9];
+    if (std::fread(v, 4, 9, f) != 9) break;
+    s.mats[i].base = Vec3(v[0], v[1], v[2]);
+    s.mats[i].metallic = v[3];
+    s.mats[i].rough = v[4];
+    s.mats[i].emi = Vec3(v[5], v[6], v[7]);
+    s.mats[i].emi_pow = v[8];
+  }
+
+  uint32_t nmallas = 0;
+  std::fread(&nmallas, 4, 1, f);
+  for (uint32_t m = 0; m < nmallas; m++) {
+    uint32_t nv = 0;
+    std::fread(&nv, 4, 1, f);
+    std::vector<Vec3> p(nv), n(nv);
+    for (uint32_t i = 0; i < nv; i++) {
+      float v[6];
+      if (std::fread(v, 4, 6, f) != 6) break;
+      p[i] = Vec3(v[0], v[1], v[2]);
+      n[i] = Vec3(v[3], v[4], v[5]);
+    }
+    uint32_t nt = 0;
+    std::fread(&nt, 4, 1, f);
+    for (uint32_t i = 0; i < nt; i++) {
+      uint32_t t[4];
+      if (std::fread(t, 4, 4, f) != 4) break;
+      if (t[0] >= nv || t[1] >= nv || t[2] >= nv) continue;
+      Tri tri;
+      tri.a = p[t[0]]; tri.b = p[t[1]]; tri.c = p[t[2]];
+      tri.na = n[t[0]]; tri.nb = n[t[1]]; tri.nc = n[t[2]];
+      tri.mat = (int)t[3];
+      s.tris.push_back(tri);
+    }
+  }
+
+  uint32_t nl = 0;
+  std::fread(&nl, 4, 1, f);
+  s.lights.resize(nl);
+  for (uint32_t i = 0; i < nl; i++) {
+    uint32_t tipo = 0;
+    float v[12];
+    if (std::fread(&tipo, 4, 1, f) != 1) break;
+    if (std::fread(v, 4, 12, f) != 12) break;
+    s.lights[i].tipo = (int)tipo;
+    s.lights[i].pos = Vec3(v[0], v[1], v[2]);
+    s.lights[i].dir = Vec3(v[3], v[4], v[5]);
+    s.lights[i].color = Vec3(v[6], v[7], v[8]);
+    s.lights[i].power = v[9];
+    s.lights[i].size = v[10];
+    s.lights[i].angle = v[11];
+  }
+  std::fclose(f);
+  if (s.mats.empty()) s.mats.push_back(Material());
+  return true;
+}
+
+// ---------------------------------------------------------------- BVH
+struct NodoBVH {
+  float bmin[4], bmax[4];
+  int32_t hijos[4];  // start, count, left, right
+};
+
+static void caja_tri(const Tri &t, float mn[3], float mx[3]) {
+  mn[0] = std::min(t.a.x, std::min(t.b.x, t.c.x));
+  mn[1] = std::min(t.a.y, std::min(t.b.y, t.c.y));
+  mn[2] = std::min(t.a.z, std::min(t.b.z, t.c.z));
+  mx[0] = std::max(t.a.x, std::max(t.b.x, t.c.x));
+  mx[1] = std::max(t.a.y, std::max(t.b.y, t.c.y));
+  mx[2] = std::max(t.a.z, std::max(t.b.z, t.c.z));
+}
+
+static int construir_bvh(std::vector<Tri> &tris, std::vector<int> &idx, std::vector<NodoBVH> &nodos,
+                         int inicio, int fin) {
+  int nodo = (int)nodos.size();
+  nodos.push_back(NodoBVH());
+  float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+  for (int i = inicio; i < fin; i++) {
+    float a[3], b[3];
+    caja_tri(tris[idx[i]], a, b);
+    for (int k = 0; k < 3; k++) { mn[k] = std::min(mn[k], a[k]); mx[k] = std::max(mx[k], b[k]); }
+  }
+  nodos[nodo].bmin[0] = mn[0]; nodos[nodo].bmin[1] = mn[1]; nodos[nodo].bmin[2] = mn[2];
+  nodos[nodo].bmax[0] = mx[0]; nodos[nodo].bmax[1] = mx[1]; nodos[nodo].bmax[2] = mx[2];
+  nodos[nodo].hijos[0] = inicio;
+  nodos[nodo].hijos[1] = fin - inicio;
+  nodos[nodo].hijos[2] = -1;
+  nodos[nodo].hijos[3] = -1;
+
+  if (fin - inicio <= 4) return nodo;
+
+  float ex = mx[0] - mn[0], ey = mx[1] - mn[1], ez = mx[2] - mn[2];
+  int eje = (ey > ex && ey >= ez) ? 1 : (ez > ex && ez > ey ? 2 : 0);
+  int medio = (inicio + fin) / 2;
+  std::nth_element(idx.begin() + inicio, idx.begin() + medio, idx.begin() + fin, [&](int a, int b) {
+    const Tri &ta = tris[a], &tb = tris[b];
+    float ca = eje == 0 ? ta.a.x : eje == 1 ? ta.a.y : ta.a.z;
+    float cb = eje == 0 ? tb.a.x : eje == 1 ? tb.a.y : tb.a.z;
+    return ca < cb;
+  });
+  nodos[nodo].hijos[1] = 0;
+  int izq = construir_bvh(tris, idx, nodos, inicio, medio);
+  int der = construir_bvh(tris, idx, nodos, medio, fin);
+  nodos[nodo].hijos[2] = izq;
+  nodos[nodo].hijos[3] = der;
+  return nodo;
+}
+
+// ---------------------------------------------------------------- blue noise
+// Mitchell's best candidate: cada punto nuevo es el candidato mas lejos de los
+// ya colocados (distancia toroidal). Se generan dos redes independientes.
+static std::vector<uint8_t> generar_blue_noise(int n, int candidatos, uint32_t semilla) {
+  std::vector<uint8_t> out((size_t)n * n * 4, 0);
+  std::vector<float> valores((size_t)n * n * 4);
+
+  for (int conjunto = 0; conjunto < 2; conjunto++) {
+    std::vector<float> px, py;
+    px.reserve(n * n);
+    py.reserve(n * n);
+    uint32_t estado = semilla + conjunto * 7919u;
+
+    auto rnd = [&]() {
+      estado ^= estado << 13;
+      estado ^= estado >> 17;
+      estado ^= estado << 5;
+      return (estado >> 8) * (1.0f / 16777216.0f);
+    };
+
+    px.push_back(rnd());
+    py.push_back(rnd());
+
+    for (int i = 1; i < n * n; i++) {
+      float mejor_x = 0, mejor_y = 0, mejor_d = -1.0f;
+      for (int c = 0; c < candidatos; c++) {
+        float cx = rnd(), cy = rnd();
+        float dmin = 1e9f;
+        for (size_t k = 0; k < px.size(); k++) {
+          float dx = std::fabs(cx - px[k]);
+          float dy = std::fabs(cy - py[k]);
+          if (dx > 0.5f) dx = 1.0f - dx;
+          if (dy > 0.5f) dy = 1.0f - dy;
+          float d = dx * dx + dy * dy;
+          if (d < dmin) dmin = d;
+        }
+        if (dmin > mejor_d) { mejor_d = dmin; mejor_x = cx; mejor_y = cy; }
+      }
+      px.push_back(mejor_x);
+      py.push_back(mejor_y);
+    }
+
+    // cada texel toma el punto blue noise mas cercano (Voronoi): asi no
+    // quedan huecos cuando dos puntos caen en el mismo texel
+    for (int ty = 0; ty < n; ty++) {
+      for (int tx = 0; tx < n; tx++) {
+        float cx = (tx + 0.5f) / n, cy = (ty + 0.5f) / n;
+        int mejor = 0;
+        float dmin = 1e9f;
+        for (int i = 0; i < n * n; i++) {
+          float dx = std::fabs(cx - px[i]);
+          float dy = std::fabs(cy - py[i]);
+          if (dx > 0.5f) dx = 1.0f - dx;
+          if (dy > 0.5f) dy = 1.0f - dy;
+          float d = dx * dx + dy * dy;
+          if (d < dmin) { dmin = d; mejor = i; }
+        }
+        valores[((size_t)ty * n + tx) * 4 + conjunto * 2] = px[mejor];
+        valores[((size_t)ty * n + tx) * 4 + conjunto * 2 + 1] = py[mejor];
+      }
+    }
+  }
+  for (size_t i = 0; i < valores.size(); i++)
+    out[i] = (uint8_t)std::lround(std::min(1.0f, std::max(0.0f, valores[i])) * 255.0f);
+  return out;
+}
+
+// ---------------------------------------------------------------- Vulkan util
+#define VK_CHECK(x)                                                                     \
+  do {                                                                                  \
+    VkResult _r = (x);                                                                   \
+    if (_r != VK_SUCCESS) {                                                              \
+      std::printf("Vulkan fallo %d en %s:%d\n", (int)_r, __FILE__, __LINE__);            \
+      return false;                                                                      \
+    }                                                                                    \
+  } while (0)
+
+struct Buffer {
+  VkBuffer buf = VK_NULL_HANDLE;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  void *map = nullptr;
+  VkDeviceSize size = 0;
+};
+
+struct VkCtx {
+  VkInstance inst = VK_NULL_HANDLE;
+  VkPhysicalDevice phys = VK_NULL_HANDLE;
+  VkDevice dev = VK_NULL_HANDLE;
+  VkQueue cola = VK_NULL_HANDLE;
+  uint32_t familia = 0;
+  VkCommandPool pool = VK_NULL_HANDLE;
+  VkDescriptorPool dpool = VK_NULL_HANDLE;
+  VkDescriptorSetLayout dlayout = VK_NULL_HANDLE;
+  VkDescriptorSet dset = VK_NULL_HANDLE;
+  VkPipelineLayout playout = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkImage img_blue = VK_NULL_HANDLE;
+  VkDeviceMemory mem_blue = VK_NULL_HANDLE;
+  VkImageView view_blue = VK_NULL_HANDLE;
+  VkSampler sampler = VK_NULL_HANDLE;
+  std::vector<Buffer> buffers;
+};
+
+static bool crear_buffer(VkCtx &c, VkDeviceSize tam, VkBufferUsageFlags uso, Buffer &b) {
+  b.size = tam;
+  VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  ci.size = tam;
+  ci.usage = uso;
+  ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VK_CHECK(vkCreateBuffer(c.dev, &ci, nullptr, &b.buf));
+
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(c.dev, b.buf, &req);
+  VkPhysicalDeviceMemoryProperties props;
+  vkGetPhysicalDeviceMemoryProperties(c.phys, &props);
+
+  uint32_t tipo = 0;
+  VkMemoryPropertyFlags deseadas = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+    if ((req.memoryTypeBits & (1u << i)) &&
+        (props.memoryTypes[i].propertyFlags & deseadas) == deseadas) { tipo = i; break; }
+  }
+
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = tipo;
+  VK_CHECK(vkAllocateMemory(c.dev, &ai, nullptr, &b.mem));
+  VK_CHECK(vkBindBufferMemory(c.dev, b.buf, b.mem, 0));
+  VK_CHECK(vkMapMemory(c.dev, b.mem, 0, tam, 0, &b.map));
+  std::memset(b.map, 0, (size_t)tam);
+  return true;
+}
+
+static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n) {
+  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  ci.imageType = VK_IMAGE_TYPE_2D;
+  ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+  ci.extent = {(uint32_t)n, (uint32_t)n, 1};
+  ci.mipLevels = 1;
+  ci.arrayLayers = 1;
+  ci.samples = VK_SAMPLE_COUNT_1_BIT;
+  ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  VK_CHECK(vkCreateImage(c.dev, &ci, nullptr, &c.img_blue));
+
+  VkMemoryRequirements req;
+  vkGetImageMemoryRequirements(c.dev, c.img_blue, &req);
+  VkPhysicalDeviceMemoryProperties props;
+  vkGetPhysicalDeviceMemoryProperties(c.phys, &props);
+  uint32_t tipo = 0;
+  for (uint32_t i = 0; i < props.memoryTypeCount; i++)
+    if ((req.memoryTypeBits & (1u << i)) &&
+        (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { tipo = i; break; }
+
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = tipo;
+  VK_CHECK(vkAllocateMemory(c.dev, &ai, nullptr, &c.mem_blue));
+  VK_CHECK(vkBindImageMemory(c.dev, c.img_blue, c.mem_blue, 0));
+
+  Buffer staging;
+  if (!crear_buffer(c, datos.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, staging)) return false;
+  std::memcpy(staging.map, datos.data(), datos.size());
+
+  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cbai.commandPool = c.pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  VkCommandBuffer cb;
+  VK_CHECK(vkAllocateCommandBuffers(c.dev, &cbai, &cb));
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cb, &bi);
+
+  VkImageMemoryBarrier barr{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  barr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  barr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barr.image = c.img_blue;
+  barr.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  barr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &barr);
+
+  VkBufferImageCopy copia{};
+  copia.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copia.imageExtent = {(uint32_t)n, (uint32_t)n, 1};
+  vkCmdCopyBufferToImage(cb, staging.buf, c.img_blue, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copia);
+
+  barr.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  barr.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  barr.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barr.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &barr);
+  vkEndCommandBuffer(cb);
+
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cb;
+  VK_CHECK(vkQueueSubmit(c.cola, 1, &si, VK_NULL_HANDLE));
+  VK_CHECK(vkQueueWaitIdle(c.cola));
+  vkFreeCommandBuffers(c.dev, c.pool, 1, &cb);
+
+  VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  vci.image = c.img_blue;
+  vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+  vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VK_CHECK(vkCreateImageView(c.dev, &vci, nullptr, &c.view_blue));
+
+  VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  sci.magFilter = VK_FILTER_NEAREST;
+  sci.minFilter = VK_FILTER_NEAREST;
+  sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  VK_CHECK(vkCreateSampler(c.dev, &sci, nullptr, &c.sampler));
+  return true;
+}
+
+static bool crear_pipeline(VkCtx &c) {
+  VkDescriptorSetLayoutBinding binds[8]{};
+  for (int i = 0; i < 7; i++) {
+    binds[i].binding = i;
+    binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[i].descriptorCount = 1;
+    binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+  binds[7].binding = 7;
+  binds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  binds[7].descriptorCount = 1;
+  binds[7].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+  VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  li.bindingCount = 8;
+  li.pBindings = binds;
+  VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
+
+  VkDescriptorPoolSize tamanos[2] = {
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = 1;
+  pi.poolSizeCount = 2;
+  pi.pPoolSizes = tamanos;
+  VK_CHECK(vkCreateDescriptorPool(c.dev, &pi, nullptr, &c.dpool));
+
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorPool = c.dpool;
+  ai.descriptorSetCount = 1;
+  ai.pSetLayouts = &c.dlayout;
+  VK_CHECK(vkAllocateDescriptorSets(c.dev, &ai, &c.dset));
+
+  VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pli.setLayoutCount = 1;
+  pli.pSetLayouts = &c.dlayout;
+  VK_CHECK(vkCreatePipelineLayout(c.dev, &pli, nullptr, &c.playout));
+
+  VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  smci.codeSize = shader_spv_tam;
+  smci.pCode = shader_spv;
+  VkShaderModule modulo;
+  VK_CHECK(vkCreateShaderModule(c.dev, &smci, nullptr, &modulo));
+
+  VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  pci.stage.module = modulo;
+  pci.stage.pName = "main";
+  pci.layout = c.playout;
+  VK_CHECK(vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &pci, nullptr, &c.pipeline));
+  vkDestroyShaderModule(c.dev, modulo, nullptr);
+  return true;
+}
+
+static bool iniciar_vulkan(VkCtx &c) {
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.pApplicationName = "BlendTrace";
+  app.apiVersion = VK_API_VERSION_1_1;
+  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  ici.pApplicationInfo = &app;
+  if (vkCreateInstance(&ici, nullptr, &c.inst) != VK_SUCCESS) {
+    std::printf("ERROR: no hay Vulkan en este equipo\n");
+    return false;
+  }
+
+  uint32_t n = 0;
+  vkEnumeratePhysicalDevices(c.inst, &n, nullptr);
+  if (!n) { std::printf("ERROR: sin dispositivos Vulkan\n"); return false; }
+  std::vector<VkPhysicalDevice> devs(n);
+  vkEnumeratePhysicalDevices(c.inst, &n, devs.data());
+
+  int elegido = -1, puntaje = -1;
+  for (uint32_t i = 0; i < n; i++) {
+    VkPhysicalDeviceProperties p{};
+    vkGetPhysicalDeviceProperties(devs[i], &p);
+    uint32_t qn = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qn, nullptr);
+    std::vector<VkQueueFamilyProperties> q(qn);
+    vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qn, q.data());
+    int fam = -1;
+    for (uint32_t j = 0; j < qn; j++)
+      if (q[j].queueFlags & VK_QUEUE_COMPUTE_BIT) { fam = (int)j; break; }
+    if (fam < 0) continue;
+    int pts = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1000
+              : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 500 : 100;
+    std::printf("  Vulkan: %s\n", p.deviceName);
+    if (pts > puntaje) { puntaje = pts; elegido = (int)i; c.familia = (uint32_t)fam; }
+  }
+  if (elegido < 0) { std::printf("ERROR: ningun dispositivo con compute\n"); return false; }
+  c.phys = devs[elegido];
+
+  float prioridad = 1.0f;
+  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  qci.queueFamilyIndex = c.familia;
+  qci.queueCount = 1;
+  qci.pQueuePriorities = &prioridad;
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  dci.queueCreateInfoCount = 1;
+  dci.pQueueCreateInfos = &qci;
+  VK_CHECK(vkCreateDevice(c.phys, &dci, nullptr, &c.dev));
+  vkGetDeviceQueue(c.dev, c.familia, 0, &c.cola);
+
+  VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+  cpci.queueFamilyIndex = c.familia;
+  cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+  VK_CHECK(vkCreateCommandPool(c.dev, &cpci, nullptr, &c.pool));
+  return true;
+}
+
+// ---------------------------------------------------------------- render
+static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, int ah) {
+  int w = aw > 0 ? aw : s.w;
+  int h = ah > 0 ? ah : s.h;
+  int muestras = spp > 0 ? spp : s.spp;
+
+  std::printf("BlendTrace Vulkan | %dx%d | %d spp | %zu tris | %zu luces\n",
+              w, h, muestras, s.tris.size(), s.lights.size());
+
+  // BVH
+  std::vector<Tri> tris = s.tris;
+  std::vector<int> idx(tris.size());
+  for (size_t i = 0; i < idx.size(); i++) idx[i] = (int)i;
+  std::vector<NodoBVH> nodos;
+  if (!tris.empty()) construir_bvh(tris, idx, nodos, 0, (int)tris.size());
+
+  VkCtx c;
+  if (!iniciar_vulkan(c)) return false;
+  if (!crear_pipeline(c)) return false;
+
+  // blue noise 64x64 con 8 candidatos
+  std::printf("Generando blue noise (Mitchell's best candidate)...\n");
+  std::vector<uint8_t> blue = generar_blue_noise(64, 8, 12345);
+
+  // buffers
+  const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 28 * NT),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 12 * s.mats.size()),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
+  if (!crear_buffer(c, 96, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
+  if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_out)) return false;
+  if (!crear_buffer(c, blue.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_blue)) return false;
+  std::memcpy(b_blue.map, blue.data(), blue.size());
+
+  // llenar tris: a,b,c,na,nb,nc + md(mat,0,0,0) = 7 vec4
+  {
+    float *p = (float *)b_tris.map;
+    for (int i = 0; i < NT; i++) {
+      const Tri &t = tris[i];
+      float v[28] = {t.a.x, t.a.y, t.a.z, 0, t.b.x, t.b.y, t.b.z, 0,
+                     t.c.x, t.c.y, t.c.z, 0, t.na.x, t.na.y, t.na.z, 0,
+                     t.nb.x, t.nb.y, t.nb.z, 0, t.nc.x, t.nc.y, t.nc.z, 0};
+      for (int k = 0; k < 24; k++) p[i * 28 + k] = v[k];
+      ((uint32_t *)p)[i * 28 + 24] = (uint32_t)t.mat;
+      ((uint32_t *)p)[i * 28 + 25] = 0;
+      ((uint32_t *)p)[i * 28 + 26] = 0;
+      ((uint32_t *)p)[i * 28 + 27] = 0;
+    }
+  }
+  std::memcpy(b_nodos.map, nodos.data(), sizeof(NodoBVH) * NN);
+  std::memcpy(b_idx.map, idx.data(), sizeof(int) * idx.size());
+  {
+    float *p = (float *)b_mats.map;
+    for (size_t i = 0; i < s.mats.size(); i++) {
+      const Material &m = s.mats[i];
+      float v[12] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+                     0.0f, m.rough, 0, 0};  // DIAGNOSTICO: sin metal
+      for (int k = 0; k < 12; k++) p[i * 12 + k] = v[k];
+    }
+  }
+  for (int i = 0; i < NL; i++) {
+    float *p = (float *)b_luces.map + i * 16;
+    const Light &L = s.lights[i];
+    float v[16] = {L.pos.x, L.pos.y, L.pos.z, 0, L.dir.x, L.dir.y, L.dir.z, 0,
+                   L.color.x, L.color.y, L.color.z, 0,
+                   L.power, L.size, L.angle, (float)L.tipo};
+    for (int k = 0; k < 16; k++) p[k] = v[k];
+  }
+  {
+    uint32_t *p = (uint32_t *)b_params.map;
+    p[0] = (uint32_t)w; p[1] = (uint32_t)h; p[2] = (uint32_t)muestras;
+    p[3] = (uint32_t)(std::getenv("BTR_BOUNCES") ? std::atoi(std::getenv("BTR_BOUNCES")) : 8);
+    p[4] = (uint32_t)NT; p[5] = (uint32_t)NN; p[6] = (uint32_t)NL; p[7] = 1;
+    float *f = (float *)b_params.map;
+    f[8] = s.world.x; f[9] = s.world.y; f[10] = s.world.z; f[11] = s.world_pow;
+    f[12] = s.cam.pos.x; f[13] = s.cam.pos.y; f[14] = s.cam.pos.z; f[15] = 0;
+    f[16] = s.cam.target.x; f[17] = s.cam.target.y; f[18] = s.cam.target.z; f[19] = 0;
+    f[20] = s.cam.up.x; f[21] = s.cam.up.y; f[22] = s.cam.up.z; f[23] = s.cam.fov;
+  }
+
+  VkDescriptorBufferInfo infos[8] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
+                                     {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
+                                     {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
+                                     {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet escrituras[8]{};
+  for (int i = 0; i < 8; i++) {
+    escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    escrituras[i].dstSet = c.dset;
+    escrituras[i].dstBinding = (uint32_t)i;
+    escrituras[i].descriptorCount = 1;
+    escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    escrituras[i].pBufferInfo = &infos[i];
+  }
+  vkUpdateDescriptorSets(c.dev, 8, escrituras, 0, nullptr);
+
+  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cbai.commandPool = c.pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  VkCommandBuffer cb;
+  VK_CHECK(vkAllocateCommandBuffers(c.dev, &cbai, &cb));
+  // Un dispatch gigante cuelga el driver de la iGPU (device lost). Se hacen
+  // pasadas cortas de 1 muestra y se acumula en el buffer de salida.
+  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence fence;
+  VK_CHECK(vkCreateFence(c.dev, &fci, nullptr, &fence));
+
+  uint32_t *pp = (uint32_t *)b_params.map;
+  int por_pasada = 1;
+  uint32_t pasadas = (uint32_t)((muestras + por_pasada - 1) / por_pasada);
+  pp[2] = (uint32_t)por_pasada;
+
+  for (uint32_t k = 0; k < pasadas; k++) {
+    pp[7] = k + 1;
+    VkCommandBufferAllocateInfo cbai2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cbai2.commandPool = c.pool;
+    cbai2.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai2.commandBufferCount = 1;
+    VkCommandBuffer cb2;
+    VK_CHECK(vkAllocateCommandBuffers(c.dev, &cbai2, &cb2));
+    VkCommandBufferBeginInfo bi2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb2, &bi2);
+    vkCmdBindPipeline(cb2, VK_PIPELINE_BIND_POINT_COMPUTE, c.pipeline);
+    vkCmdBindDescriptorSets(cb2, VK_PIPELINE_BIND_POINT_COMPUTE, c.playout, 0, 1, &c.dset, 0, nullptr);
+    vkCmdDispatch(cb2, (uint32_t)((w + 7) / 8), (uint32_t)((h + 7) / 8), 1);
+    vkEndCommandBuffer(cb2);
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb2;
+    VK_CHECK(vkQueueSubmit(c.cola, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    VK_CHECK(vkResetFences(c.dev, 1, &fence));
+    vkFreeCommandBuffers(c.dev, c.pool, 1, &cb2);
+    if (k % 8 == 0 || k + 1 == pasadas) {
+      std::printf("  pasada %u/%u\r", k + 1, pasadas);
+      std::fflush(stdout);
+    }
+  }
+  std::printf("\n");
+  vkDestroyFence(c.dev, fence, nullptr);
+  vkFreeCommandBuffers(c.dev, c.pool, 1, &cb);
+
+  // leer, promediar y tonemapear
+  std::vector<float> hdr((size_t)w * h * 4);
+  std::memcpy(hdr.data(), b_out.map, hdr.size() * sizeof(float));
+  float inv = 1.0f / (float)muestras;
+  for (auto &v : hdr) v *= inv;
+  std::vector<uint8_t> pix;
+  float forzada = std::getenv("BTR_EXPOSURE") ? (float)std::atof(std::getenv("BTR_EXPOSURE")) : 0.0f;
+  tonemap_a_bytes(hdr, w, h, 4, forzada, pix);
+  crc32_init();
+  bool ok = escribir_png(salida, w, h, pix);
+  std::printf(ok ? "Listo: %s\n" : "ERROR al escribir %s\n", salida);
+  return ok;
+}
+
+static std::string buscar_blender() {
+  const char *env = std::getenv("BLENDER_EXE");
+  if (env && *env) return env;
+  std::vector<std::string> cands;
+  std::error_code ec;
+#ifdef _WIN32
+  const char *pf = std::getenv("ProgramFiles");
+  fs::path base = pf ? pf : "C:/Program Files";
+  base /= "Blender Foundation";
+  if (fs::is_directory(base, ec))
+    for (auto &e : fs::directory_iterator(base, ec)) {
+      fs::path exe = e.path() / "blender.exe";
+      if (fs::exists(exe)) cands.push_back(exe.string());
+    }
+#else
+  for (const char *c : {"/usr/bin/blender", "/usr/local/bin/blender", "/snap/bin/blender"})
+    cands.push_back(c);
+  const char *home = std::getenv("HOME");
+  if (home) {
+    fs::path d = fs::path(home) / "Descargas";
+    if (fs::is_directory(d, ec))
+      for (auto &e : fs::directory_iterator(d, ec)) {
+        fs::path exe = e.path() / "blender";
+        if (fs::exists(exe)) cands.push_back(exe.string());
+      }
+  }
+#endif
+  std::sort(cands.begin(), cands.end());
+  for (auto it = cands.rbegin(); it != cands.rend(); ++it)
+    if (fs::exists(*it)) return *it;
+  return "blender";
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) {
+    std::printf("BlendTrace Vulkan - motor de render propio en GPU\n");
+    std::printf("Uso: %s escena.btr salida.png [muestras] [ancho] [alto]\n", argv[0]);
+    std::printf("     %s escena.blend salida.png [...]: exporta con Blender y renderiza\n", argv[0]);
+    return 1;
+  }
+  std::string entrada = argv[1];
+  const char *salida = argv[2];
+  int spp = argc > 3 ? std::atoi(argv[3]) : 0;
+  int aw = argc > 4 ? std::atoi(argv[4]) : 0;
+  int ah = argc > 5 ? std::atoi(argv[5]) : 0;
+
+  std::string btr = entrada;
+  std::string ext = fs::path(entrada).extension().string();
+  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
+  if (ext == ".blend") {
+    btr = "blendtrace_tmp.btr";
+    std::string base(argv[0]);
+    size_t corte = base.find_last_of("/\\");
+    if (corte != std::string::npos) base = base.substr(0, corte + 1); else base.clear();
+    std::string py = base + "tools/exportar_btr.py";
+    if (FILE *prueba = std::fopen(py.c_str(), "rb")) std::fclose(prueba);
+    else py = "tools/exportar_btr.py";
+    std::string blender = buscar_blender();
+    std::string cmd = "\"" + blender + "\" -b \"" + entrada + "\" --python \"" + py + "\" -- \"" +
+                      btr + "\" " + std::to_string(spp);
+    std::printf("Exportando con Blender...\n");
+    if (std::system(cmd.c_str()) != 0) {
+      std::printf("ERROR: no pude exportar. Pasa un .btr o define BLENDER_EXE.\n");
+      return 2;
+    }
+  }
+
+  Scene s;
+  std::string err;
+  if (!leer_btr(btr.c_str(), s, err)) {
+    std::printf("ERROR: %s (%s)\n", err.c_str(), btr.c_str());
+    return 2;
+  }
+  return render_vulkan(s, salida, spp, aw, ah) ? 0 : 3;
+}

@@ -1,72 +1,84 @@
-BLENDTRACE - motor de render propio (v0.1)
-==========================================
+BLENDTRACE v0.2 - motor de render propio con Vulkan
+===================================================
 
 Que es
 ------
-Un motor de render escrito desde cero en C++17, sin dependencias.
-Lee una escena exportada de Blender y la renderiza con path tracing:
-rebotes difusos y metalicos, luces de area/punto/sol con muestreo directo,
-sombra, camara con perspectiva y salida PNG.
+Un motor de render escrito desde cero: path tracing en GPU con Vulkan compute,
+BVH propio, muestreo directo de luces y blue noise (Mitchell's best candidate)
+para el jitter de pixel y las direcciones de rebote.
 
-No usa Cycles, ni OptiX, ni librerias externas: el render lo hace este
-programa. El .exe es autocontenido (solo KERNEL32 y msvcrt de Windows).
+No usa Cycles, ni OptiX, ni librerias de render: el trazado lo hace este codigo.
+Lo unico externo es Blender, que se usa para leer el .blend y exportarlo a un
+formato binario simple (.btr). El render es 100% del motor.
 
 Como se usa
 -----------
-1. Arrastra un archivo .blend sobre RENDERIZAR.bat
-   (o ejecuta:  blendtrace.exe mi_escena.blend mi_render.png [muestras])
+1. Arrastra un .blend sobre RENDERIZAR.bat
+   o:  blendtrace.exe mi_escena.blend mi_render.png [muestras] [ancho] [alto]
 
 2. El programa busca Blender en C:\Program Files\Blender Foundation\...
-   lo abre en segundo plano, exporta la escena a un .btr temporal y
-   renderiza con el motor propio.
+   exporta la escena y renderiza en la GPU.
 
-3. Si ya tienes un .btr exportado, puedes renderizarlo directo:
-      blendtrace.exe escena.btr salida.png 128 1920 1080
+3. Si no hay Vulkan o el driver falla, RENDERIZAR.bat reintenta solo con
+   blendtrace_cpu.exe (mismo motor, en procesador).
 
-   Parametros opcionales: muestras, ancho, alto.
-   Variable BTR_EXPOSURE=0.5 fuerza la exposicion (por defecto es automatica).
+Requisitos en Windows
+---------------------
+  - Windows 10/11 de 64 bits.
+  - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
+  - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Blue noise
+----------
+Se genera al arrancar con el algoritmo de Mitchell: se parte de un punto al
+azar y cada punto nuevo es el candidato mas alejado de los ya puestos, con
+distancia toroidal. Se generan dos redes independientes y se guardan en una
+tabla de 64x64. En el shader:
+  - el jitter del pixel sale de la red (0)
+  - las direcciones de rebote salen de la red (1)
+  - cada pasada aplica un desplazamiento Cranley-Patterson distinto, o todas
+    las muestras serian identicas y el render no convergeria.
+La tabla se recorre en tiles de 64 px, asi que el patron se repite cada 64.
+
+Velocidad medida (laptop, Intel UHD 620 integrada)
+--------------------------------------------------
+  Cornell box 480x360, 64 muestras: 10 s en GPU (vs ~40 s el CPU del mismo
+  motor). 320x240, 32 muestras: 3,8 s.
+En una GPU dedicada (RTX) es bastante mas rapido. El motor divide el trabajo
+en pasadas de 1 muestra porque un dispatch gigante cuelga el driver de la iGPU.
+
+Que soporta
+-----------
+  - Mallas trianguladas con normales suaves.
+  - Principled BSDF: color base, metallic, roughness, emision.
+  - Texturas: color promedio de la imagen (sin UV todavia).
+  - Luces area (disco), punto y sol, con sombra y muestreo directo.
+  - Mundo (color y fuerza), auto-exposicion, tone mapping ACES, PNG.
+
+Que NO tiene
+------------
+  - No lee el .blend de forma nativa: Blender 5 cambio el formato de archivo
+    (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
+  - Sin denoiser, sin vidrio/refraccion, sin volumetria, sin animacion,
+    sin instancias, sin displacement.
+  - Sin BVH con SAH ni traversal empaquetado: es la siguiente mejora.
 
 Archivos
 --------
-  blendtrace.exe        el motor (Windows x64)
+  blendtrace.exe        motor Vulkan (GPU)
+  blendtrace_cpu.exe    motor CPU de respaldo
   RENDERIZAR.bat        arrastrar y soltar
-  build.bat             recompilar (MinGW o Visual Studio)
-  src\blendtrace.cpp    todo el motor en un archivo
+  build.bat             recompilar (MinGW-w64 o Visual Studio)
+  src\                  codigo C++ (motor Vulkan y CPU)
+  vulkan\trace.comp     shader GLSL del path tracer
+  vulkan\trace.spv      shader compilado
   tools\exportar_btr.py exportador que corre dentro de Blender
-  ejemplo_cornell.png   render de prueba
-
-Que soporta hoy
----------------
-  - Mallas trianguladas con normales suaves, transformadas a mundo.
-  - Materiales Principled BSDF: color base, metallic, roughness, emision.
-  - Texturas: se aproximan por el color promedio de la imagen
-    (no se muestrea el UV todavia).
-  - Luces: area (disco), punto y sol. Sombra y muestreo directo.
-  - Mundo: color y fuerza del fondo.
-  - Modificadores: se aplican al exportar (se usa la malla evaluada).
-  - Auto-exposicion y tone mapping ACES aproximado.
-
-Que NO tiene todavia
---------------------
-  - No lee el .blend de forma nativa: usa Blender para exportar.
-    Blender 5 cambio el formato de archivo (bloques de 64 bits y
-    compresion), asi que parsearlo es un proyecto aparte.
-  - Nada de GPU: es CPU multihilo.
-  - Sin denoiser: a pocas muestras se ve ruido.
-  - Sin animacion (un frame por ejecucion), sin instancias, sin volumenes,
-    sin displacement, sin pelo, sin refraccion/vidrio real.
-
-Velocidad medida (laptop i5, 8 hilos)
--------------------------------------
-  480x360, 64 muestras, cornell box: ~40 s.
-  640x480, 128 muestras, cornell box: ~2 min 50 s.
-
-Cycles con OptiX en la misma escena es varias veces mas rapido hoy: este
-motor es propio y controlable, no un reemplazo de Cycles en velocidad.
-El camino para acercarse es BVH con SAH, SIMD y sobre todo portar el
-trazado a GPU (Vulkan compute), que es la siguiente etapa natural.
+  libvulkan-1.a         import lib para compilar con MinGW
+  ejemplo_*.png         renders de prueba
 
 Recompilar
 ----------
-  build.bat  (detecta MinGW-w64 o Visual Studio)
-  En Linux:  g++ -O2 -std=c++17 -pthread src/blendtrace.cpp -o blendtrace
+  build.bat  (MinGW: usa libvulkan-1.a del ZIP)
+  Si cambias el shader hace falta glslangValidator:
+    glslangValidator -V vulkan\trace.comp -o vulkan\trace.spv
+  y regenerar src\shader_spv.h (el SPIR-V va embebido en el ejecutable).

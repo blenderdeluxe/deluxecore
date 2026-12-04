@@ -1,0 +1,271 @@
+#version 450
+// BlendTrace - path tracer en Vulkan compute
+// BVH, NEE, blue noise para jitter de pixel y direcciones.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; };
+struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
+struct Mat { vec4 base; vec4 emi; vec4 props; };
+struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
+struct Params {
+  uvec4 dims;     // w, h, spp, bounces
+  uvec4 counts;   // ntris, nnodes, nlights, seed
+  vec4 mundo;     // rgb, fuerza
+  vec4 camPos;
+  vec4 camTarget;
+  vec4 camUp;     // xyz up, w = fov
+};
+
+layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
+layout(std430, binding = 1) readonly buffer Nodes { Node nodes[]; };
+layout(std430, binding = 2) readonly buffer Idx { uint indices[]; };
+layout(std430, binding = 3) readonly buffer Mats { Mat mats[]; };
+layout(std430, binding = 4) readonly buffer Lights { Light lights[]; };
+layout(std430, binding = 5) readonly buffer P { Params params; };
+layout(std430, binding = 6) buffer Out { vec4 salida[]; };
+layout(std430, binding = 7) readonly buffer Blue { uint blue_datos[]; };
+
+const float PI = 3.14159265359;
+const int BLUE = 64;
+
+// ---------------------------------------------------------------- azar
+uint hash_u(uint x) {
+  x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+  return x;
+}
+float rnd(inout uint s) {
+  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+  return float(s >> 8) * (1.0 / 16777216.0);
+}
+
+// blue noise: textura 64x64 RGBA, dos muestras 2D por texel
+vec2 bn(ivec2 px, int canal, int rebote) {
+  ivec2 c = ivec2((px.x + canal * 23 + rebote * 7) & (BLUE - 1),
+                  (px.y + canal * 41 + rebote * 13) & (BLUE - 1));
+  uint v = blue_datos[c.y * BLUE + c.x];
+  // dos bytes por canal: par (R,G) o (B,A)
+  uint a = canal == 0 ? (v & 0xFFu) : ((v >> 16) & 0xFFu);
+  uint b = canal == 0 ? ((v >> 8) & 0xFFu) : ((v >> 24) & 0xFFu);
+  vec2 base = vec2(float(a), float(b)) * (1.0 / 255.0);
+  // Cranley-Patterson por pasada: sin esto todas las muestras son iguales
+  // y el render no converge (queda el patron fijo de manchas).
+  float sem = float(params.counts.w) * 0.6180339887;
+  return fract(base + vec2(sem, fract(sem * 1.3247179572)));
+}
+
+vec3 esfera_dir(float u1, float u2) {
+  float z = 1.0 - 2.0 * u1;
+  float r = sqrt(max(0.0, 1.0 - z * z));
+  float a = 2.0 * PI * u2;
+  return vec3(r * cos(a), r * sin(a), z);
+}
+
+vec3 hemisferio(vec3 n, float u1, float u2) {
+  // muestreo por coseno
+  float r = sqrt(u1);
+  float phi = 2.0 * PI * u2;
+  float x = r * cos(phi), y = r * sin(phi), z = sqrt(max(0.0, 1.0 - u1));
+  vec3 t = abs(n.z) < 0.9 ? normalize(cross(n, vec3(0, 0, 1))) : normalize(cross(n, vec3(1, 0, 0)));
+  vec3 b = cross(n, t);
+  return normalize(t * x + b * y + n * z);
+}
+
+// ---------------------------------------------------------------- BVH
+bool rayo_caja(vec3 o, vec3 inv, vec4 mn, vec4 mx, float tmax, out float tnear) {
+  vec3 t0 = (mn.xyz - o) * inv;
+  vec3 t1 = (mx.xyz - o) * inv;
+  vec3 tv = min(t0, t1);
+  vec3 tw = max(t0, t1);
+  float a = max(max(tv.x, tv.y), max(tv.z, 0.0));
+  float b = min(min(tw.x, tw.y), tw.z);
+  tnear = a;
+  return b >= a && a <= tmax;
+}
+
+bool interseccion(int i, vec3 o, vec3 d, inout float t_mejor, out float u_out, out float v_out) {
+  Tri tr = tris[i];
+  vec3 e1 = tr.b.xyz - tr.a.xyz;
+  vec3 e2 = tr.c.xyz - tr.a.xyz;
+  vec3 p = cross(d, e2);
+  float det = dot(e1, p);
+  if (abs(det) < 1e-12) return false;
+  float inv = 1.0 / det;
+  vec3 tv = o - tr.a.xyz;
+  float u = dot(tv, p) * inv;
+  if (u < 0.0 || u > 1.0) return false;
+  vec3 q = cross(tv, e1);
+  float v = dot(q, d) * inv;
+  if (v < 0.0 || u + v > 1.0) return false;
+  float t = dot(e2, q) * inv;
+  if (t > 1e-4 && t < t_mejor) {
+    t_mejor = t;
+    u_out = u;
+    v_out = v;
+    return true;
+  }
+  return false;
+}
+
+bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out float u_sal, out float v_sal) {
+  vec3 dd = vec3(abs(d.x) < 1e-20 ? 1e-20 : d.x,
+                 abs(d.y) < 1e-20 ? 1e-20 : d.y,
+                 abs(d.z) < 1e-20 ? 1e-20 : d.z);
+  vec3 inv = 1.0 / dd;
+  int pila[48];
+  int sp = 0;
+  pila[sp++] = 0;
+  float mejor = tmax;
+  bool hay = false;
+  int total_nodos = int(params.counts.y);
+  while (sp > 0) {
+    int ni = pila[--sp];
+    if (ni < 0 || ni >= total_nodos) continue;
+    Node n = nodes[ni];
+    float tn;
+    if (!rayo_caja(o, inv, n.bmin, n.bmax, mejor, tn)) continue;
+    if (n.hijos.y > 0) {
+      for (int k = 0; k < n.hijos.y; k++) {
+        int h = int(indices[n.hijos.x + k]);
+        float u, v;
+        if (interseccion(h, o, d, mejor, u, v)) {
+          hay = true; tri_sal = h; u_sal = u; v_sal = v;
+        }
+      }
+    } else {
+      if (sp + 2 <= 48) {
+        pila[sp++] = n.hijos.z;
+        pila[sp++] = n.hijos.w;
+      }
+    }
+  }
+  t_sal = mejor;
+  return hay;
+}
+
+bool ocluido(vec3 o, vec3 d, float dist) {
+  float t; int ti; float u, v;
+  return trazar(o, d, dist * 0.999, t, ti, u, v);
+}
+
+vec3 normal_tri(Tri tr, float u, float v) {
+  float w = 1.0 - u - v;
+  return normalize(tr.na.xyz * w + tr.nb.xyz * u + tr.nc.xyz * v);
+}
+
+// ---------------------------------------------------------------- sombreado
+vec3 luz_directa(vec3 p, vec3 n, Mat m, inout uint rng, ivec2 px, int reb) {
+  vec3 acum = vec3(0);
+  for (int i = 0; i < int(params.counts.z); i++) {
+    Light L = lights[i];
+    vec3 dir;
+    float dist = 0.0;
+    vec3 le;
+    if (L.props.w < 0.5) {          // area
+      float radio = max(0.001, L.props.y * 0.5);
+      vec3 nL = normalize(L.dir.xyz);
+      vec3 t1 = abs(nL.z) < 0.9 ? normalize(cross(nL, vec3(0, 0, 1))) : normalize(cross(nL, vec3(1, 0, 0)));
+      vec3 t2 = normalize(cross(nL, t1));
+      vec2 u = bn(px, 1 + (i & 1), reb);
+      float r = radio * sqrt(u.x);
+      float a = 2.0 * PI * u.y;
+      vec3 q = L.pos.xyz + t1 * (r * cos(a)) + t2 * (r * sin(a));
+      vec3 dq = q - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      float cos_l = dot(nL, -dir);
+      if (cos_l <= 0.0) continue;
+      float area = PI * radio * radio;
+      le = L.color.rgb * (L.props.x / (area * PI)) * (area * cos_l / (dist * dist));
+    } else if (L.props.w < 1.5) {   // punto
+      vec3 dq = L.pos.xyz - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist));
+    } else {                        // sol
+      dir = normalize(-L.dir.xyz);
+      le = L.color.rgb * L.props.x;
+      dist = 1e30;
+    }
+    float cos_s = dot(n, dir);
+    if (cos_s <= 0.0) continue;
+    if (dist < 1e29 && ocluido(p + n * 1e-3, dir, dist)) continue;
+    acum += le * (m.base.rgb / PI) * cos_s;
+  }
+  return acum;
+}
+
+vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
+  vec3 aporte = vec3(0);
+  vec3 peso = vec3(1);
+  uint rng = hash_u(uint(px.x) * 1973u + uint(px.y) * 9277u + uint(semilla) * 26699u) | 1u;
+
+  for (int reb = 0; reb < int(params.dims.w); reb++) {
+    float t; int ti; float u, v;
+    if (!trazar(o, d, 1e30, t, ti, u, v)) {
+      aporte += peso * params.mundo.rgb * params.mundo.w;
+      break;
+    }
+    Tri tr = tris[ti];
+    vec3 p = o + d * t;
+    vec3 n = normal_tri(tr, u, v);
+    if (dot(n, d) > 0.0) n = -n;
+
+    Mat m = mats[tr.md.x];
+
+    if (m.emi.w > 1e-4) aporte += peso * m.emi.rgb * m.emi.w;
+
+    if (m.emi.w < 1.0 && m.props.x < 0.9)
+      aporte += peso * luz_directa(p, n, m, rng, px, reb);
+
+    if (m.props.x > 0.5) {
+      vec3 r = reflect(d, n);
+      vec2 u2 = bn(px, 1, reb + 3);
+      vec3 rr = normalize(r + esfera_dir(u2.x, u2.y) * (m.props.y * m.props.y));
+      if (dot(rr, n) < 0.0) rr = reflect(rr, n);
+      d = rr;
+      peso *= m.base.rgb;
+    } else {
+      vec2 u2 = bn(px, 1 + (reb & 1), reb);
+      d = hemisferio(n, u2.x, u2.y);
+      peso *= m.base.rgb;
+    }
+    o = p + n * 1e-3;
+
+    float pv = max(peso.x, max(peso.y, peso.z));
+    if (reb > 2) {
+      if (rnd(rng) > pv) break;
+      peso *= 1.0 / max(1e-3, pv);
+    }
+    if (pv < 1e-4) break;
+  }
+  return aporte;
+}
+
+void main() {
+  ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+  if (px.x >= int(params.dims.x) || px.y >= int(params.dims.y)) return;
+
+  vec3 fw = normalize(params.camTarget.xyz - params.camPos.xyz);
+  vec3 rt = normalize(cross(fw, params.camUp.xyz));
+  vec3 up = normalize(cross(rt, fw));
+  float mitad = tan(params.camUp.w * 0.5);
+  float aspecto = float(params.dims.x) / float(params.dims.y);
+
+  vec3 color = vec3(0);
+  uint semilla_base = params.counts.w;
+
+  for (int s = 0; s < int(params.dims.z); s++) {
+    vec2 j = bn(px, 0, s);
+    vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
+    float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
+    float sy = (1.0 - 2.0 * uv.y) * mitad;
+    vec3 dir = normalize(fw + rt * sx + up * sy);
+    color += traza(params.camPos.xyz, dir, px, int(semilla_base) + s * 7919);
+  }
+
+  int i = px.y * int(params.dims.x) + px.x;
+  salida[i] += vec4(color, 0.0);
+}
