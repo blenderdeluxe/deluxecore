@@ -1,0 +1,6 @@
+blendtrace
+blendtrace.exe
+*.btr
+blendtrace_tmp.btr
+__pycache__/
+dist/*.zip

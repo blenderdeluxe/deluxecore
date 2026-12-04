@@ -1,0 +1,72 @@
+BLENDTRACE - motor de render propio (v0.1)
+==========================================
+
+Que es
+------
+Un motor de render escrito desde cero en C++17, sin dependencias.
+Lee una escena exportada de Blender y la renderiza con path tracing:
+rebotes difusos y metalicos, luces de area/punto/sol con muestreo directo,
+sombra, camara con perspectiva y salida PNG.
+
+No usa Cycles, ni OptiX, ni librerias externas: el render lo hace este
+programa. El .exe es autocontenido (solo KERNEL32 y msvcrt de Windows).
+
+Como se usa
+-----------
+1. Arrastra un archivo .blend sobre RENDERIZAR.bat
+   (o ejecuta:  blendtrace.exe mi_escena.blend mi_render.png [muestras])
+
+2. El programa busca Blender en C:\Program Files\Blender Foundation\...
+   lo abre en segundo plano, exporta la escena a un .btr temporal y
+   renderiza con el motor propio.
+
+3. Si ya tienes un .btr exportado, puedes renderizarlo directo:
+      blendtrace.exe escena.btr salida.png 128 1920 1080
+
+   Parametros opcionales: muestras, ancho, alto.
+   Variable BTR_EXPOSURE=0.5 fuerza la exposicion (por defecto es automatica).
+
+Archivos
+--------
+  blendtrace.exe        el motor (Windows x64)
+  RENDERIZAR.bat        arrastrar y soltar
+  build.bat             recompilar (MinGW o Visual Studio)
+  src\blendtrace.cpp    todo el motor en un archivo
+  tools\exportar_btr.py exportador que corre dentro de Blender
+  ejemplo_cornell.png   render de prueba
+
+Que soporta hoy
+---------------
+  - Mallas trianguladas con normales suaves, transformadas a mundo.
+  - Materiales Principled BSDF: color base, metallic, roughness, emision.
+  - Texturas: se aproximan por el color promedio de la imagen
+    (no se muestrea el UV todavia).
+  - Luces: area (disco), punto y sol. Sombra y muestreo directo.
+  - Mundo: color y fuerza del fondo.
+  - Modificadores: se aplican al exportar (se usa la malla evaluada).
+  - Auto-exposicion y tone mapping ACES aproximado.
+
+Que NO tiene todavia
+--------------------
+  - No lee el .blend de forma nativa: usa Blender para exportar.
+    Blender 5 cambio el formato de archivo (bloques de 64 bits y
+    compresion), asi que parsearlo es un proyecto aparte.
+  - Nada de GPU: es CPU multihilo.
+  - Sin denoiser: a pocas muestras se ve ruido.
+  - Sin animacion (un frame por ejecucion), sin instancias, sin volumenes,
+    sin displacement, sin pelo, sin refraccion/vidrio real.
+
+Velocidad medida (laptop i5, 8 hilos)
+-------------------------------------
+  480x360, 64 muestras, cornell box: ~40 s.
+  640x480, 128 muestras, cornell box: ~2 min 50 s.
+
+Cycles con OptiX en la misma escena es varias veces mas rapido hoy: este
+motor es propio y controlable, no un reemplazo de Cycles en velocidad.
+El camino para acercarse es BVH con SAH, SIMD y sobre todo portar el
+trazado a GPU (Vulkan compute), que es la siguiente etapa natural.
+
+Recompilar
+----------
+  build.bat  (detecta MinGW-w64 o Visual Studio)
+  En Linux:  g++ -O2 -std=c++17 -pthread src/blendtrace.cpp -o blendtrace
