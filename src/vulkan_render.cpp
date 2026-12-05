@@ -716,8 +716,8 @@ static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n
 }
 
 static bool crear_pipeline(VkCtx &c) {
-  VkDescriptorSetLayoutBinding binds[12]{};
-  for (int i = 0; i < 12; i++) {
+  VkDescriptorSetLayoutBinding binds[13]{};
+  for (int i = 0; i < 13; i++) {
     binds[i].binding = i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
@@ -725,7 +725,7 @@ static bool crear_pipeline(VkCtx &c) {
   }
 
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 12;
+  li.bindingCount = 13;
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
@@ -881,16 +881,19 @@ static bool escribir_exr(const char *ruta, int w, int h,
                          const std::vector<float> &beauty,
                          const std::vector<float> &alb,
                          const std::vector<float> &nor,
-                         const std::vector<float> &pos) {
+                         const std::vector<float> &pos,
+                         const std::vector<float> &pases) {
   using namespace Imf;
   using namespace Imath;
   try {
     const size_t n = (size_t)w * h;
-    std::vector<half> hb(n * 3), ha(n * 3), hn(n * 3), hp(n * 3), hz(n), hal(n), hao(n);
+    std::vector<half> ha(n * 3), hn(n * 3), hp(n * 3), hz(n), hal(n), hao(n);
+    // beauty y los 5 pases en FLOAT: half no alcanza para que la suma cuadre
+    std::vector<float> hb(n * 3), hpd(n * 3), hpi(n * 3), hsd(n * 3), hsi(n * 3), hem(n * 3);
     for (size_t i = 0; i < n; i++) {
-      hb[i * 3 + 0] = half(beauty[i * 4 + 0]);
-      hb[i * 3 + 1] = half(beauty[i * 4 + 1]);
-      hb[i * 3 + 2] = half(beauty[i * 4 + 2]);
+      hb[i * 3 + 0] = beauty[i * 4 + 0];
+      hb[i * 3 + 1] = beauty[i * 4 + 1];
+      hb[i * 3 + 2] = beauty[i * 4 + 2];
       ha[i * 3 + 0] = half(alb[i * 4 + 0]);
       ha[i * 3 + 1] = half(alb[i * 4 + 1]);
       ha[i * 3 + 2] = half(alb[i * 4 + 2]);
@@ -903,6 +906,21 @@ static bool escribir_exr(const char *ruta, int w, int h,
       hz[i] = half(nor[i * 4 + 3]);
       hal[i] = half(nor[i * 4 + 3] > 0.0f ? 1.0f : 0.0f);
       hao[i] = half(alb[i * 4 + 3]);
+      hpd[i * 3 + 0] = pases[(i * 5 + 0) * 4 + 0];
+      hpd[i * 3 + 1] = pases[(i * 5 + 0) * 4 + 1];
+      hpd[i * 3 + 2] = pases[(i * 5 + 0) * 4 + 2];
+      hpi[i * 3 + 0] = pases[(i * 5 + 1) * 4 + 0];
+      hpi[i * 3 + 1] = pases[(i * 5 + 1) * 4 + 1];
+      hpi[i * 3 + 2] = pases[(i * 5 + 1) * 4 + 2];
+      hsd[i * 3 + 0] = pases[(i * 5 + 2) * 4 + 0];
+      hsd[i * 3 + 1] = pases[(i * 5 + 2) * 4 + 1];
+      hsd[i * 3 + 2] = pases[(i * 5 + 2) * 4 + 2];
+      hsi[i * 3 + 0] = pases[(i * 5 + 3) * 4 + 0];
+      hsi[i * 3 + 1] = pases[(i * 5 + 3) * 4 + 1];
+      hsi[i * 3 + 2] = pases[(i * 5 + 3) * 4 + 2];
+      hem[i * 3 + 0] = pases[(i * 5 + 4) * 4 + 0];
+      hem[i * 3 + 1] = pases[(i * 5 + 4) * 4 + 1];
+      hem[i * 3 + 2] = pases[(i * 5 + 4) * 4 + 2];
     }
 
     Header hd(w, h);
@@ -912,14 +930,26 @@ static bool escribir_exr(const char *ruta, int w, int h,
                              "normal.X", "normal.Y", "normal.Z",
                              "position.X", "position.Y", "position.Z",
                              "ao.R", "depth.Z", "alpha.A",
-                             "motion.X", "motion.Y"};
+                             "motion.X", "motion.Y",
+                             "diffuse_direct.R", "diffuse_direct.G", "diffuse_direct.B",
+                             "diffuse_indirect.R", "diffuse_indirect.G", "diffuse_indirect.B",
+                             "specular_direct.R", "specular_direct.G", "specular_direct.B",
+                             "specular_indirect.R", "specular_indirect.G", "specular_indirect.B",
+                             "emission.R", "emission.G", "emission.B"};
     for (const char *c : canales) hd.channels().insert(c, Channel(HALF));
+    for (const char *c : {"beauty.R", "beauty.G", "beauty.B",
+                          "diffuse_direct.R", "diffuse_direct.G", "diffuse_direct.B",
+                          "diffuse_indirect.R", "diffuse_indirect.G", "diffuse_indirect.B",
+                          "specular_direct.R", "specular_direct.G", "specular_direct.B",
+                          "specular_indirect.R", "specular_indirect.G", "specular_indirect.B",
+                          "emission.R", "emission.G", "emission.B"})
+      hd.channels().insert(c, Channel(FLOAT));
 
     const size_t px = sizeof(half), fila3 = sizeof(half) * 3 * w;
     FrameBuffer fb;
-    fb.insert("beauty.R", Slice(HALF, (char *)(hb.data() + 0), px * 3, fila3));
-    fb.insert("beauty.G", Slice(HALF, (char *)(hb.data() + 1), px * 3, fila3));
-    fb.insert("beauty.B", Slice(HALF, (char *)(hb.data() + 2), px * 3, fila3));
+    fb.insert("beauty.R", Slice(FLOAT, (char *)(hb.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("beauty.G", Slice(FLOAT, (char *)(hb.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("beauty.B", Slice(FLOAT, (char *)(hb.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("albedo.R", Slice(HALF, (char *)(ha.data() + 0), px * 3, fila3));
     fb.insert("albedo.G", Slice(HALF, (char *)(ha.data() + 1), px * 3, fila3));
     fb.insert("albedo.B", Slice(HALF, (char *)(ha.data() + 2), px * 3, fila3));
@@ -936,6 +966,21 @@ static bool escribir_exr(const char *ruta, int w, int h,
     std::vector<half> hmx(n, half(0.0f)), hmy(n, half(0.0f));
     fb.insert("motion.X", Slice(HALF, (char *)hmx.data(), px, sizeof(half) * w));
     fb.insert("motion.Y", Slice(HALF, (char *)hmy.data(), px, sizeof(half) * w));
+    fb.insert("diffuse_direct.R", Slice(FLOAT, (char *)(hpd.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("diffuse_direct.G", Slice(FLOAT, (char *)(hpd.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("diffuse_direct.B", Slice(FLOAT, (char *)(hpd.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("diffuse_indirect.R", Slice(FLOAT, (char *)(hpi.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("diffuse_indirect.G", Slice(FLOAT, (char *)(hpi.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("diffuse_indirect.B", Slice(FLOAT, (char *)(hpi.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("specular_direct.R", Slice(FLOAT, (char *)(hsd.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("specular_direct.G", Slice(FLOAT, (char *)(hsd.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("specular_direct.B", Slice(FLOAT, (char *)(hsd.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("specular_indirect.R", Slice(FLOAT, (char *)(hsi.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("specular_indirect.G", Slice(FLOAT, (char *)(hsi.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("specular_indirect.B", Slice(FLOAT, (char *)(hsi.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("emission.R", Slice(FLOAT, (char *)(hem.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("emission.G", Slice(FLOAT, (char *)(hem.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("emission.B", Slice(FLOAT, (char *)(hem.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
 
     OutputFile salida(ruta, hd);
     salida.setFrameBuffer(fb);
@@ -1038,7 +1083,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
-  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra, b_pos;
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra, b_pos, b_pases;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 36 * NT),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
@@ -1056,6 +1101,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_alb)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pos)) return false;
+  if (!crear_buffer(c, (size_t)w * h * 5 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
   // Un solo SSBO (la iGPU solo expone 11 bindings por stage):
   //   [0, NL)            CDF de potencias
   //   [NL, NL+nt*4)      metadatos por textura (w, h, offset absoluto, 0)
@@ -1153,14 +1199,15 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   for (Buffer *bb : {&b_tris, &b_nodos, &b_idx, &b_mats, &b_luces, &b_extra, &b_blue})
     mover_a_vram(c, *bb);
 
-  VkDescriptorBufferInfo infos[12] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
+  VkDescriptorBufferInfo infos[13] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
                                      {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
                                      {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE},
                                      {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE},
-                                     {b_extra.buf, 0, VK_WHOLE_SIZE}, {b_pos.buf, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet escrituras[12]{};
-  for (int i = 0; i < 12; i++) {
+                                     {b_extra.buf, 0, VK_WHOLE_SIZE}, {b_pos.buf, 0, VK_WHOLE_SIZE},
+                                     {b_pases.buf, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet escrituras[13]{};
+  for (int i = 0; i < 13; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     escrituras[i].dstSet = c.dset;
     escrituras[i].dstBinding = (uint32_t)i;
@@ -1168,7 +1215,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     escrituras[i].pBufferInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(c.dev, 12, escrituras, 0, nullptr);
+  vkUpdateDescriptorSets(c.dev, 13, escrituras, 0, nullptr);
 
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cbai.commandPool = c.pool;
@@ -1226,12 +1273,16 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(hdr.data(), b_out.map, hdr.size() * sizeof(float));
   float inv = 1.0f / (float)muestras;
   for (auto &v : hdr) v *= inv;
+  std::vector<float> hdr_crudo = hdr;   // sin denoise: es lo que va al EXR
   // AOVs del primer impacto (se usan para el denoiser y para el EXR)
   std::vector<float> aov_alb((size_t)w * h * 4), aov_nor((size_t)w * h * 4);
   std::memcpy(aov_alb.data(), b_alb.map, aov_alb.size() * sizeof(float));
   std::memcpy(aov_nor.data(), b_nor.map, aov_nor.size() * sizeof(float));
   std::vector<float> aov_pos((size_t)w * h * 4);
   std::memcpy(aov_pos.data(), b_pos.map, aov_pos.size() * sizeof(float));
+  std::vector<float> aov_pases((size_t)w * h * 5 * 4);
+  std::memcpy(aov_pases.data(), b_pases.map, aov_pases.size() * sizeof(float));
+  for (auto &v : aov_pases) v *= inv;   // mismo promedio que el beauty
   {
     const char *dn = std::getenv("BTR_DENOISE");
     if (!dn || std::atoi(dn) != 0) {
@@ -1271,7 +1322,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     aplicar_bloom(hdr, w, h, bloom, umb, rad);
   }
   if (!g_ruta_exr.empty()) {
-    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr, aov_alb, aov_nor, aov_pos);
+    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, aov_alb, aov_nor, aov_pos, aov_pases);
     std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
   }
   std::vector<uint8_t> pix;

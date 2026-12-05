@@ -31,6 +31,8 @@ layout(std430, binding = 8) writeonly buffer Alb { vec4 albedo[]; };
 layout(std430, binding = 9) writeonly buffer Nor { vec4 normal[]; };
 layout(std430, binding = 10) readonly buffer Extra { float extra[]; };
 layout(std430, binding = 11) writeonly buffer Pos { vec4 posicion[]; };
+// 5 pases por pixel: 0 dif_dir, 1 dif_ind, 2 esp_dir, 3 esp_ind, 4 emi
+layout(std430, binding = 12) buffer PasesBuf { vec4 pases_salida[]; };
 
 // elige una luz con probabilidad proporcional a su potencia (CDF en el host)
 float cdf_val(int i) { return extra[i]; }
@@ -499,13 +501,25 @@ vec3 muestrear_textura(int idx, vec2 uv) {
   return acc;
 }
 
-vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb, vec3 alb, float rough) {
+// Pases separados para composicion. La suma de los cinco es el beauty.
+struct Pases {
+  vec3 dif_dir;
+  vec3 dif_ind;
+  vec3 esp_dir;
+  vec3 esp_ind;
+  vec3 emi;
+};
+
+vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb,
+                 vec3 alb, float rough, out vec3 esp_out) {
   vec3 acum = vec3(0);
+  esp_out = vec3(0);
   int nluces = int(params.counts.z);
   if (nluces <= 0) return acum;
   // K luces por muestra, estratificadas sobre la CDF de potencias.
-  // Con 65 luces: costo 8/65 y varianza 8x menor que elegir una sola.
-  int K = min(8, nluces);
+  // En el primer rebote importa la calidad (8). En los rebotes secundarios el
+  // aporte es menor y con 200 luces cada rayo de sombra cuesta: 2 alcanza.
+  int K = min(reb == 0 ? 8 : 2, nluces);
   for (int k = 0; k < K; k++) {
     float u_sel = (float(k) + rnd(rng)) / float(K);
     int i = elegir_luz(u_sel);
@@ -554,6 +568,8 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
 
     float peso_mis = 1.0;
     vec3 bsdf = vec3(0);
+    vec3 dif = vec3(0), esp_t = vec3(0);   // se llenan en el caso difuso
+    float w_dif = 1.0, w_esp = 1.0;
     if (esp) {
       float a = max(0.02, rough * rough);
       float NoV = max(1e-4, dot(n, V));
@@ -576,8 +592,8 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     } else {
       // difuso con su MIS
       float pdf_dif = cos_s / PI;
-      float w_dif = 1.0;   // idem: la luz no es intersectable por el BSDF
-      vec3 dif = alb / PI * cos_s;
+      w_dif = 1.0;   // idem: la luz no es intersectable por el BSDF
+      dif = alb / PI * cos_s;
       if (m.props.z > 0.0) {
         float cs_t = dot(-n, dir);
         if (cs_t > 0.0) dif += alb / PI * cs_t * m.props.z;
@@ -594,14 +610,19 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       float G1v = G1_smith(NoV, a2);
       float G1l2 = G1_smith(cos_s, a2);
       vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
-      vec3 esp_t = D * G1v * G1l2 * F / (4.0 * NoV * max(1e-4, cos_s)) * cos_s;
+      esp_t = D * G1v * G1l2 * F / (4.0 * NoV * max(1e-4, cos_s)) * cos_s;
       float pdf_esp = D * G1_smith(NoV, a2) / (4.0 * NoV);
-      float w_esp = 1.0;
+      w_esp = 1.0;
       bsdf = dif * w_dif + esp_t * w_esp;
       peso_mis = 1.0;
     }
-    vec3 f_cos = (esp ? bsdf * cos_s : bsdf);
-    acum += le * f_cos * peso_mis / (p_sel * float(K));
+    float inv = peso_mis / (p_sel * float(K));
+    if (esp) {
+      esp_out += le * bsdf * cos_s * inv;
+    } else {
+      acum += le * (dif * w_dif) * inv;
+      esp_out += le * (esp_t * w_esp) * inv;
+    }
   }
   return acum;
 }
@@ -704,7 +725,7 @@ vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, v
   return normalize(Tn * t.x + Bn * t.y + n * t.z);
 }
 
-vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
+vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
   vec3 aporte = vec3(0);
   vec3 peso = vec3(1);
   uint rng = hash_u(uint(px.x) * 1973u + uint(px.y) * 9277u + uint(semilla) * 26699u) | 1u;
@@ -790,10 +811,20 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
       continue;
     }
 
-    if (m.emi.w > 1e-4) aporte += peso * m.emi.rgb * m.emi.w;
+    if (m.emi.w > 1e-4) ps.emi += peso * m.emi.rgb * m.emi.w;
 
-    if (m.emi.w < 1.0)
-      aporte += peso * luz_directa(p, n, m, -d, metal > 0.5, rng, px, reb, alb, rough);
+    if (m.emi.w < 1.0) {
+      vec3 esp_ld;
+      vec3 dif_ld = luz_directa(p, n, m, -d, metal > 0.5, rng, px, reb, alb, rough, esp_ld);
+      bool prim = (reb == 0);
+      if (metal > 0.5) {
+        if (prim) ps.esp_dir += peso * (dif_ld + esp_ld);
+        else ps.esp_ind += peso * (dif_ld + esp_ld);
+      } else {
+        if (prim) { ps.dif_dir += peso * dif_ld; ps.esp_dir += peso * esp_ld; }
+        else { ps.dif_ind += peso * dif_ld; ps.esp_ind += peso * esp_ld; }
+      }
+    }
 
     vec2 u2 = bn(px, 1 + (reb & 1), reb);
     if (metal > 0.5) {
@@ -878,25 +909,39 @@ void main() {
   vec3 color = vec3(0);
   uint semilla_base = params.counts.w;
 
+  Pases pases_px = Pases(vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
   for (int s = 0; s < int(params.dims.z); s++) {
     vec2 j = bn(px, 0, s);
     vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
     float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
     float sy = (1.0 - 2.0 * uv.y) * mitad;
     vec3 dir = normalize(fw + rt * sx + up * sy);
-    color += traza(params.camPos.xyz, dir, px, int(semilla_base) + s * 7919);
+    color += traza(params.camPos.xyz, dir, px, int(semilla_base) + s * 7919, pases_px);
   }
+
+  // El beauty se reconstruye sumando los cinco pases.
+  color = pases_px.dif_dir + pases_px.dif_ind + pases_px.esp_dir +
+          pases_px.esp_ind + pases_px.emi;
 
   int i = px.y * int(params.dims.x) + px.x;
   // clamp de fireflies y proteccion contra NaN/Inf: un solo path anomalo
   // arruina el pixel y el tonemap lo pinta blanco.
   float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  float esc = 1.0;
   if (!(lum >= 0.0) || isinf(lum)) {
     color = vec3(0.0);
+    esc = 0.0;
   } else if (lum > 16.0) {
-    color *= 16.0 / lum;
+    esc = 16.0 / lum;
+    color *= esc;
   }
   salida[i] += vec4(color, 0.0);
+  // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
+  pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, 1.0);
+  pases_salida[i * 5 + 1] += vec4(pases_px.dif_ind * esc, 1.0);
+  pases_salida[i * 5 + 2] += vec4(pases_px.esp_dir * esc, 1.0);
+  pases_salida[i * 5 + 3] += vec4(pases_px.esp_ind * esc, 1.0);
+  pases_salida[i * 5 + 4] += vec4(pases_px.emi * esc, 1.0);
 
   // AOV: determinista y solo en la PRIMERA pasada. Antes se recalculaba en
   // cada una de las 256 (12 rayos de AO por pixel x 256 = trabajo tirado).
