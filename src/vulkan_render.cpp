@@ -895,10 +895,11 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   if (vkCreateDescriptorPool(c.dev, &pi, nullptr, &dpool) != VK_SUCCESS) return false;
 
   VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSetLayout layouts[2] = {dlayout, dlayout};   // uno por set, no uno solo
   VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
   ai.descriptorPool = dpool;
   ai.descriptorSetCount = 2;
-  ai.pSetLayouts = &dlayout;
+  ai.pSetLayouts = layouts;
   if (vkAllocateDescriptorSets(c.dev, &ai, sets) != VK_SUCCESS) return false;
 
   // set 0: a -> b / set 1: b -> a (asi no hay que reescribir descriptores)
