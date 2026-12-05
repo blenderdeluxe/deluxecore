@@ -42,10 +42,13 @@ void main() {
       // borde de material/textura: no promediar albedos distintos
       float da = abs(alb[p].x - alb[q].x) + abs(alb[p].y - alb[q].y) + abs(alb[p].z - alb[q].z);
       if (da > pc.umbrales.x) continue;
-      float lq = dot(src[q].rgb, LUMA);
+      // recorte del vecino al rango del centro: un firefly que sobrevivio al
+      // clamp no debe arrastrar el pixel entero
+      vec3 vq = clamp(src[q].rgb, cp.rgb * 0.25 - 0.02, cp.rgb * 4.0 + 0.05);
+      float lq = dot(vq, LUMA);
       float dc = abs(lum_p - lq) / (0.12 * lum_p + 0.02);
       float wgt = k1[dy + 2] * k1[dx + 2] * exp(-dc);
-      s += wgt * src[q].rgb;
+      s += wgt * vq;
       ws += wgt;
     }
   }

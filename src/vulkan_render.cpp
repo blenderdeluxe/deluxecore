@@ -1687,7 +1687,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       bool cpu = std::getenv("BTR_DENOISE_CPU") && std::atoi(std::getenv("BTR_DENOISE_CPU")) != 0;
       bool okd = false;
       auto t0 = std::chrono::steady_clock::now();
-      if (!cpu) okd = denoise_gpu(c, b_alb, b_nor, ilum, w, h, 4);
+      if (!cpu) okd = denoise_gpu(c, b_alb, b_nor, ilum, w, h, 5);
       if (!okd) denoise_atrous(ilum, aov_alb, aov_nor, w, h, 4);
       double ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0).count();
