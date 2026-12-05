@@ -459,19 +459,33 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
       bool dentro = dot(d, n_geo) > 0.0;
       vec3 ng = dentro ? -n_geo : n_geo;
       float eta = dentro ? m.extra.y : 1.0 / max(1e-3, m.extra.y);
-      float cosi = clamp(-dot(d, ng), 0.0, 1.0);
-      float F = fresnel_diel(cosi, eta);
-      if (rnd(rng) < F) {
-        d = normalize(reflect(d, ng));
-        o = p + ng * 1e-3;
+      float a = max(0.005, m.props.y * m.props.y);
+      vec3 V = -d;
+      vec3 H;
+      if (a < 0.02) {
+        H = ng;                       // vidrio liso
       } else {
-        vec3 rr = refract(d, ng, eta);
+        // vidrio rugoso: microfacetas con VNDF
+        vec3 bt, bb;
+        base_local(ng, bt, bb);
+        vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, ng));
+        vec2 ug = bn(px, 5 + (reb & 1), reb);
+        vec3 Hl = sample_vndf(Vl, a, ug);
+        H = normalize(bt * Hl.x + bb * Hl.y + ng * Hl.z);
+      }
+      float VoH = clamp(dot(V, H), 0.0, 1.0);
+      float F = fresnel_diel(VoH, eta);
+      if (rnd(rng) < F) {
+        d = normalize(reflect(d, H));
+        o = p + d * 1e-3;
+      } else {
+        vec3 rr = refract(d, H, eta);
         if (dot(rr, rr) < 1e-6) {
-          d = normalize(reflect(d, ng));
-          o = p + ng * 1e-3;
+          d = normalize(reflect(d, H));
+          o = p + d * 1e-3;
         } else {
           d = normalize(rr);
-          o = p - ng * 1e-3;
+          o = p + d * 1e-3;
           peso *= m.base.rgb;
         }
       }

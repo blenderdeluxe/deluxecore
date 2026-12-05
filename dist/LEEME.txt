@@ -1,4 +1,4 @@
-BLENDTRACE v1.0 - motor de render propio con Vulkan
+BLENDTRACE v1.1 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,17 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.1
+---------------------
+  - VIDRIO RUGOSO: la rugosidad del vidrio ya se usa. Por debajo de 0.14 de
+    rugosidad se trata como liso; por encima, las microfacetas se muestrean con
+    VNDF y la refraccion se difumina como un vidrio esmerilado.
+    Verificado con dos esferas iguales (lisa y esmerilada): la lisa refracta el
+    patron de color nitido e invertido; la esmerilada lo convierte en manchas.
+  - Offset del rayo corregido: se avanza en la direccion del rayo (p + d*1e-3),
+    no segun la normal. Con la normal el rayo podia quedarse dentro del objeto
+    justo al salir.
 
 Que hay nuevo en v1.0
 ---------------------
@@ -143,7 +154,7 @@ Que NO tiene
   - Sin animacion, sin instancias, sin displacement, sin espectral.
     Sin causticas (el vidrio refracta pero su sombra no concentra luz: falta MNEE).
     Sin random walk SSS (solo transmision difusa). El medio es uno solo y global.
-    El vidrio es liso: la rugosidad del vidrio todavia no se usa.
+    El vidrio rugoso es aproximado: el peso no divide por la pdf del VNDF.
   - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
   - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
   - Sin ReSTIR: no hay reservorios ni reutilizacion entre pixeles/pasadas.
