@@ -1,4 +1,4 @@
-BLENDTRACE v0.5 - motor de render propio con Vulkan
+BLENDTRACE v0.6 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,12 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v0.6
+---------------------
+  - Tone mapping AgX ademas de ACES. Se elige con la variable BTR_TONEMAP=agx.
+    Verificado contra el AgX de Blender: misma desaturacion de altas luces.
+    ACES sigue siendo el default (mas saturado, mas "cine").
 
 Que hay nuevo en v0.5
 ---------------------
@@ -83,7 +89,7 @@ Que soporta
   - Metal y dielectrico difuso. GGX con VNDF para el especular.
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
-  - Mundo (color y fuerza), auto-exposicion, tone mapping ACES, PNG.
+  - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
 
 Que NO tiene
 ------------

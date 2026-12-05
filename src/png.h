@@ -90,6 +90,41 @@ static inline float aces_curve(float x, float exposicion) {
   return (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
 }
 
+
+static inline void mul3(const float m[9], float &r, float &g, float &b) {
+  float R = m[0] * r + m[1] * g + m[2] * b;
+  float G = m[3] * r + m[4] * g + m[5] * b;
+  float B = m[6] * r + m[7] * g + m[8] * b;
+  r = R; g = G; b = B;
+}
+
+static inline float agx_curva(float x) {
+  x = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+  float x2 = x * x, x4 = x2 * x2;
+  return 15.5f * x4 * x2 - 40.14f * x4 * x + 31.96f * x4 - 6.868f * x2 * x + 0.4298f * x2 +
+         0.1191f * x - 0.00232f;
+}
+
+// AgX (Sobotka): primarios propios, codificacion log y curva sigmoide.
+// Desatura los altos de forma gradual en vez de recortar a color plano.
+static inline void agx_tonemap(float &r, float &g, float &b) {
+  static const float IN[9] = {0.842479062253094f, 0.0784335999999992f, 0.0792237451477643f,
+                              0.0423282422610123f, 0.878468636469772f, 0.0791661274605434f,
+                              0.0423756549057051f, 0.0784336f, 0.879142973793104f};
+  static const float OUT[9] = {1.19687900512017f, -0.0980208811401368f, -0.0990297440797205f,
+                               -0.0528968517574562f, 1.15190312990417f, -0.0989611768448433f,
+                               -0.0529716355144438f, -0.0980434501171241f, 1.15107367264116f};
+  mul3(IN, r, g, b);
+  const float lo = -12.47393f, hi = 4.026069f;
+  float rr = std::log2(std::max(r, 1e-10f));
+  float gg = std::log2(std::max(g, 1e-10f));
+  float bb = std::log2(std::max(b, 1e-10f));
+  r = agx_curva((rr - lo) / (hi - lo));
+  g = agx_curva((gg - lo) / (hi - lo));
+  b = agx_curva((bb - lo) / (hi - lo));
+  mul3(OUT, r, g, b);
+}
+
 // Convierte un buffer lineal RGB float a bytes sRGB con autoexposicion.
 static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int canales,
                             float exposicion_forzada, std::vector<uint8_t> &pix) {
@@ -104,10 +139,21 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
   if (expo > 8.0f) expo = 8.0f;
   std::printf("Exposicion aplicada: %.4f (media lineal %.4f)\n", expo, media);
 
+  const char *tm = std::getenv("BTR_TONEMAP");
+  bool usar_agx = tm && std::string(tm) == "agx";
+  if (usar_agx) std::printf("Tone mapping: AgX\n");
   pix.resize(n * 3);
   for (size_t i = 0; i < n; i++) {
-    pix[i * 3] = a_srgb(aces_curve(hdr[i * canales], expo));
-    pix[i * 3 + 1] = a_srgb(aces_curve(hdr[i * canales + 1], expo));
-    pix[i * 3 + 2] = a_srgb(aces_curve(hdr[i * canales + 2], expo));
+    if (usar_agx) {
+      float r = hdr[i * canales] * expo, g = hdr[i * canales + 1] * expo, b = hdr[i * canales + 2] * expo;
+      agx_tonemap(r, g, b);
+      pix[i * 3] = a_srgb(r);
+      pix[i * 3 + 1] = a_srgb(g);
+      pix[i * 3 + 2] = a_srgb(b);
+    } else {
+      pix[i * 3] = a_srgb(aces_curve(hdr[i * canales], expo));
+      pix[i * 3 + 1] = a_srgb(aces_curve(hdr[i * canales + 1], expo));
+      pix[i * 3 + 2] = a_srgb(aces_curve(hdr[i * canales + 2], expo));
+    }
   }
 }
