@@ -63,7 +63,12 @@ void main() {
     }
     float med = v[m / 2];
     float k_ff = pc.umbrales.z > 0.0 ? pc.umbrales.z : 3.0;
-    if (lum_p > k_ff * med + 0.1) {
+    // El umbral absoluto tiene que ser minimo (1e-4): en lineal las paredes de
+    // un interior valen 0.005-0.02, y con "+0.1" un firefly de 0.09 pasaba
+    // intacto. Se probo ademas exigir que fuera mas brillante que su vecino mas
+    // brillante (para no tocar las estrias de un reflejo) y las estrias ya
+    // sobrevivian solas: el test solo dejaba pasar motas sueltas.
+    if (lum_p > k_ff * med + 1e-4) {
       // promedio de los vecinos que no son mas brillantes que la mediana
       vec3 s = vec3(0.0);
       float ws = 0.0;
@@ -77,7 +82,7 @@ void main() {
           if (dot(nor[p].xyz, nor[q].xyz) < pc.umbrales.y) continue;
           float da = abs(alb[p].x - alb[q].x) + abs(alb[p].y - alb[q].y) + abs(alb[p].z - alb[q].z);
           if (da > pc.umbrales.x) continue;
-          if (dot(src[q].rgb, LUMA) > med * 1.5 + 0.05) continue;
+          if (dot(src[q].rgb, LUMA) > med * 1.5 + 1e-4) continue;
           s += src[q].rgb;
           ws += 1.0;
         }
@@ -109,7 +114,7 @@ void main() {
       float lq = dot(vq, LUMA);
       // Tolerancia segun la varianza real del pixel: donde el render ya converge
       // el vecino tiene que parecerse mucho; donde hay grano se acepta mas.
-      float cv = clamp(var[p], 0.0, 4.0);
+      float cv = clamp(var[p] * pc.umbrales.w, 0.0, 4.0);
       float dc = abs(lum_p - lq) / (0.12 * lum_p * (1.0 + cv) + 0.02);
       float wgt = k1[dy + 2] * k1[dx + 2] * exp(-dc);
       s += wgt * vq;

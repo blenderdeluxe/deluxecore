@@ -1415,6 +1415,10 @@ void main() {
   float foco = max(0.05, params.cam2.y);
 
   Pases pases_px = Pases(vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
+  // Suma de L^2 POR MUESTRA (no del lote): elevar al cuadrado la suma de las
+  // por_pasada muestras metia un factor por_pasada^2 y la varianza que veia el
+  // denoiser era 3*media^2 + sigma^2, o sea ~1.7 constante en toda la imagen.
+  float sum_lum2 = 0.0;
   for (int s = 0; s < int(params.dims.z); s++) {
     g_muestra = int(params.counts.w - 1u) * int(params.dims.z) + s;
     vec2 j = jitter_pixel(bn(px, 0, s));
@@ -1447,6 +1451,10 @@ void main() {
     float esc_m = 1.0;
     if (!(lum_m >= 0.0) || isinf(lum_m)) esc_m = 0.0;
     else if (lum_m > lim) esc_m = lim / lum_m;
+    {
+      float lm = lum_m * esc_m;
+      sum_lum2 += lm * lm;
+    }
     if (esc_m < 1.0) {
       pases_px.dif_dir = antes.dif_dir + d.dif_dir * esc_m;
       pases_px.dif_ind = antes.dif_ind + d.dif_ind * esc_m;
@@ -1472,7 +1480,7 @@ void main() {
   // varianza real por pixel (mean(L^2) - mean(L)^2) y el denoiser filtra mas
   // donde hay mas ruido y menos donde la imagen ya esta limpia. El alpha del EXR
   // sale de la normal, no de aca, asi que ese canal estaba libre.
-  salida[i] += vec4(color, lum * lum);
+  salida[i] += vec4(color, sum_lum2);
   // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
   pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, 1.0);
   pases_salida[i * 5 + 1] += vec4(pases_px.dif_ind * esc, 1.0);

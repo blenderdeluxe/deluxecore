@@ -5,7 +5,17 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BLENDER="${BLENDER:-$HOME/blender-5.3.0-linux-x64/blender}"
+# Blender: variable BLENDER, o el primero que aparezca (el mas nuevo si hay varios)
+if [ -z "${BLENDER:-}" ]; then
+  # "|| true" adentro: con pipefail el ls que no encuentra /usr/bin/blender
+  # devuelve 2 y con set -e el script moria antes de imprimir la ayuda
+  BLENDER="$( { ls -d "$HOME"/Descargas/blender-*/blender "$HOME"/blender-*/blender \
+                /usr/bin/blender 2>/dev/null || true; } | sort -V | tail -1)"
+fi
+if [ -z "${BLENDER:-}" ] || [ ! -x "$BLENDER" ]; then
+  echo "no encuentro Blender: define BLENDER=/ruta/al/blender" >&2
+  exit 1
+fi
 
 if [ $# -lt 1 ]; then
   echo "uso: $0 escena.blend [salida.png] [spp] [ancho] [alto] [salida.exr]"

@@ -20,7 +20,7 @@ SALIDA = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/blendtrace_
 
 # orden: el modelo lee primero el nucleo, despues los scripts
 DIRS = ["src", "vulkan", "tools"]
-RAIZ_ARCHIVOS = ["build.sh", "render.sh"]
+RAIZ_ARCHIVOS = ["README.md", "build.sh", "render.sh"]
 
 EXCLUIR_DIRS = {".git", "dist", "escenas", "__pycache__", "build"}
 EXCLUIR_NOMBRES = {"shader_spv.h", "denoise_spv.h", "blendtrace_vk", "blendtrace",

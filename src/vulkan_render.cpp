@@ -1442,7 +1442,8 @@ static bool iniciar_vulkan(VkCtx &c) {
 // Ruta de escape: BTR_DENOISE_CPU=1 fuerza la version de CPU.
 static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
                         std::vector<float> &ilum, int w, int h, int iters,
-                        const std::vector<float> *varianza = nullptr) {
+                        const std::vector<float> *varianza = nullptr,
+                        float peso_var = 1.0f) {
   Buffer a, b;
   if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, a)) return false;
   if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b)) return false;
@@ -1548,6 +1549,7 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   pc.umbrales[0] = umbral_alb;
   pc.umbrales[1] = 0.9f;              // dot(normal) minimo
   pc.umbrales[2] = k_firefly;         // cuanto tiene que superar la mediana
+  pc.umbrales[3] = peso_var;          // cuanto pesa la varianza (1 = todo)
   uint32_t grupos_x = (uint32_t)((w + 7) / 8), grupos_y = (uint32_t)((h + 7) / 8);
 
   bool ok = true;
@@ -1596,7 +1598,8 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
 // quita el ruido de Monte Carlo conservando bordes de geometria y de material.
 static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
                            const std::vector<float> &nor, int w, int h, int iters,
-                           const std::vector<float> *varianza = nullptr) {
+                           const std::vector<float> *varianza = nullptr,
+                           float peso_var = 1.0f) {
   static const float kern[5][5] = {{1, 4, 6, 4, 1}, {4, 16, 24, 16, 4}, {6, 24, 36, 24, 6},
                                    {4, 16, 24, 16, 4}, {1, 4, 6, 4, 1}};
   // Umbral de albedo: si dos pixeles tienen albedo distinto son material/textura
@@ -1637,7 +1640,7 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
         if (m < 3) continue;
         std::sort(v, v + m);
         float med = v[m / 2];
-        if (lum_p <= 3.0f * med + 0.1f) continue;
+        if (lum_p <= 3.0f * med + 1e-4f) continue;
         float s0 = 0, s1 = 0, s2 = 0, ws = 0;
         for (int dy = -1; dy <= 1; dy++) {
           int qy = y + dy;
@@ -1651,7 +1654,7 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
             float da = fabsf(alb[p] - alb[q]) + fabsf(alb[p + 1] - alb[q + 1]) +
                        fabsf(alb[p + 2] - alb[q + 2]);
             if (da > umbral_alb) continue;
-            if (luma(&c[q]) > med * 1.5f + 0.05f) continue;
+            if (luma(&c[q]) > med * 1.5f + 1e-4f) continue;
             s0 += c[q]; s1 += c[q + 1]; s2 += c[q + 2]; ws += 1.0f;
           }
         }
@@ -1682,7 +1685,7 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
             float lq = 0.2126f * c[q] + 0.7152f * c[q + 1] + 0.0722f * c[q + 2];
             float cv = 0.0f;
             if (varianza && p / 4 < varianza->size())
-              cv = std::min(4.0f, std::max(0.0f, (*varianza)[p / 4]));
+              cv = std::min(4.0f, std::max(0.0f, (*varianza)[p / 4] * peso_var));
             float dc = fabsf(lum_p - lq) / (0.12f * lum_p * (1.0f + cv) + 0.02f);
             float wgt = kern[dy + 2][dx + 2] * expf(-dc);
             s0 += wgt * c[q]; s1 += wgt * c[q + 1]; s2 += wgt * c[q + 2];
@@ -2504,7 +2507,9 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
             float d = p[0] + p[4];          // dif_dir + dif_ind
             float a = aov_alb[i * 4 + k];
             dif[i * 4 + k] = d / (a > 0.01f ? a : 0.01f);   // demodulada
-            esp[i * 4 + k] = p[8] + p[12] + p[16];          // esp_dir + esp_ind + emi
+            // la emision NO entra al filtro: los tubos vistos por la camara son
+            // deterministas y filtrarlos les come el borde. Se suman al final.
+            esp[i * 4 + k] = p[8] + p[12];                  // esp_dir + esp_ind
           }
           dif[i * 4 + 3] = esp[i * 4 + 3] = hdr[i * 4 + 3];
         }
@@ -2516,15 +2521,21 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
           std::memcpy(b_alb_uno.map, uno.data(), uno.size() * sizeof(float));
           hay_blanco = true;
         }
-        // difusa: cadena completa; especular: 2 iteraciones y sin guia de albedo
-        // (el reflejo no se modula por el color base, ahi solo manda la normal)
-        int it_esp = std::max(1, (int)(iters_dn * 0.4f));
+        // difusa: cadena completa; especular: 60% de las iteraciones y sin guia
+        // de albedo (el reflejo no se modula por el color base, ahi solo manda
+        // la normal). Con 2 el grano especular sobrevivia; 3 con el prepaso
+        // arreglado limpia sin borrar el reflejo.
+        int it_esp = std::max(2, (int)(iters_dn * 0.6f));
+        // La varianza pesa igual en los dos pases: se probo 0.35 en el
+        // especular para "cuidar el reflejo" y solo dejaba motas sueltas.
+        const float peso_var_esp = 1.0f;
         okd = (!cpu && hay_blanco)
-                  ? denoise_gpu(c, b_alb, b_nor, dif, w, h, iters_dn, &varianza) : false;
-        if (!okd) denoise_atrous(dif, aov_alb, aov_nor, w, h, iters_dn, &varianza);
+                  ? denoise_gpu(c, b_alb, b_nor, dif, w, h, iters_dn, &varianza, 1.0f) : false;
+        if (!okd) denoise_atrous(dif, aov_alb, aov_nor, w, h, iters_dn, &varianza, 1.0f);
         bool okd2 = (!cpu && hay_blanco)
-                        ? denoise_gpu(c, b_alb_uno, b_nor, esp, w, h, it_esp, &varianza) : false;
-        if (!okd2) denoise_atrous(esp, aov_alb, aov_nor, w, h, it_esp, &varianza);
+                        ? denoise_gpu(c, b_alb_uno, b_nor, esp, w, h, it_esp, &varianza,
+                                      peso_var_esp) : false;
+        if (!okd2) denoise_atrous(esp, aov_alb, aov_nor, w, h, it_esp, &varianza, peso_var_esp);
         if (hay_blanco) {
           vkDestroyBuffer(c.dev, b_alb_uno.buf, nullptr);
           vkFreeMemory(c.dev, b_alb_uno.mem, nullptr);
@@ -2532,7 +2543,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         for (size_t i = 0; i < (size_t)w * h; i++) {
           for (int k = 0; k < 3; k++) {
             float a = aov_alb[i * 4 + k];
-            hdr[i * 4 + k] = dif[i * 4 + k] * (a > 0.01f ? a : 0.01f) + esp[i * 4 + k];
+            hdr[i * 4 + k] = dif[i * 4 + k] * (a > 0.01f ? a : 0.01f) + esp[i * 4 + k] +
+                             aov_pases[i * 20 + 16 + k];   // + emision sin filtrar
           }
         }
         okd = okd && okd2;

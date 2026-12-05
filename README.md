@@ -1,0 +1,245 @@
+# BlendTrace
+
+Path tracer propio para escenas exportadas de Blender: C++17 y Vulkan compute, sin
+Embree, sin OptiX y sin librerías de terceros más allá de la carga de Vulkan,
+OpenEXR/Imath (solo para el EXR multicapa) y zlib.
+
+El objetivo del proyecto es entender y controlar el pipeline completo —formato de
+escena, BVH, BSDF, muestreo, denoise y salida—, no ganarle a Cycles. Las
+comparaciones que aparecen acá están medidas, no estimadas.
+
+```
+escena.blend ──(tools/exportar_btr.py, bpy)──▶ escena.btr ──▶ blendtrace_vk ──▶ PNG / EXR
+```
+
+---
+
+## Requisitos
+
+| Componente | Uso | Versión probada |
+|---|---|---|
+| g++ con C++17 | compilar | 13.x |
+| Vulkan loader + headers | render | 1.3 (`libvulkan.so.1`) |
+| `glslc` (glslang) | compilar los shaders | 15.x |
+| OpenEXR + Imath | EXR multicapa | 3.1 |
+| zlib | PNG | 1.2 |
+| Blender | exportar la escena | 5.2 / 5.3 |
+
+Probado en Linux (Intel UHD 620 y RTX 3090) y en Windows con MinGW.
+
+## Compilar
+
+```bash
+./build.sh
+```
+
+Compila `vulkan/trace.comp` y `vulkan/denoise.comp` a SPIR-V, genera los headers
+`src/shader_spv.h` y `src/denoise_spv.h` desde ese SPIR-V y enlaza
+`./blendtrace_vk`.
+
+Variables útiles: `GLSLC` (ruta a glslc), `VKINC` (headers de Vulkan, por defecto
+`~/.local/opt/vkinc`), `IMATH` (`/usr/include/Imath`).
+
+> Los dos shaders se compilan **siempre**. Si se agrega un `.comp` nuevo hay que
+> sumarlo a `build.sh` y a su header: con un `denoise.spv` congelado los cambios
+> al shader del denoiser no llegan a correr y el síntoma es "mi cambio no hace
+> nada".
+
+## Uso
+
+Lo más cómodo es el wrapper, que exporta y renderiza en un paso:
+
+```bash
+./render.sh escenas/cornell.blend ~/cornell.png 256 1280 720
+BTR_EXR=1 ./render.sh escenas/cornell.blend ~/cornell.png 256 1280 720 ~/cornell.exr
+```
+
+A mano:
+
+```bash
+blender -b escenas/cornell.blend --python tools/exportar_btr.py -- /tmp/cornell.btr
+./blendtrace_vk /tmp/cornell.btr ~/cornell.png 256 1280 720
+```
+
+`BTR_EXR=1` escribe además un EXR multicapa con `beauty` (crudo, sin denoise),
+`beauty_denoised`, los cinco pases (`diffuse_direct`, `diffuse_indirect`,
+`specular_direct`, `specular_indirect`, `emission`) y los AOVs (albedo, normal,
+position, ao, depth, alpha, motion).
+
+## Formato `.btr`
+
+Binario little-endian escrito por `tools/exportar_btr.py`. Cabecera `BTRA`
+(versión 10; el lector acepta BTR5 en adelante) y después:
+
+1. **cámara** — posición, objetivo, up, fov, apertura y distancia de foco (DOF).
+2. **mundo** — color y fuerza; si el `Background` tiene una textura de entorno,
+   su índice y su fuerza.
+3. **materiales** — base, emisión, rugosidad, metalicidad, transmisión, IOR,
+   coat, sheen y los índices de textura (base, emisión, rugosidad, metal, normal).
+4. **cadena procedural** — 18 `vec4` por material (ruido, checker, gradiente, etc.).
+5. **texturas** — `w`, `h`, `tipo` y los texeles: RGBA8 (color sRGB o dato lineal)
+   o 4 medios float por texel en las HDR.
+6. **mallas** — vértices con normal, triángulos con índice de material y la lista
+   de matrices de instancia.
+7. **luces** — área, punto, sol y mallas emisivas, con potencia para la CDF.
+
+## Qué hace el motor
+
+**Materiales (Principled).** Difuso, GGX con muestreo VNDF y Smith separable,
+compensación de multiscattering (Turquin) para que el metal rugoso no se apague,
+especular dieléctrico, coat (con su propia rugosidad e IOR), sheen por LTC
+(Zeltner et al. 2022), transmisión/vidrio con Fresnel y reflexión/refracción, y
+un subsurface aproximado por transmisión difusa. Las texturas procedurales de
+Blender se hornean a imagen en el exportador.
+
+**Luces y muestreo.** NEE para luces de área, punto y sol; las mallas emisivas se
+muestrean como triángulos (hasta 8192; más que eso y el Light BVH se hace caro).
+El Light BVH agrupa luces por mediana de potencia y lleva un **cono de emisión**
+por nodo para no gastar rayos de sombra en paneles que apuntan al otro lado. El
+entorno HDRI equirect se muestrea por importancia con una CDF 2D de 64×32
+(luminancia × sin θ) y entra al MIS contra la BSDF.
+
+**Cámara.** Pinhole con jitter de píxel; `BTR_JITTER_GAUSS=1` (por defecto) usa
+Filter Importance Sampling con una gaussiana truncada en vez de jitter uniforme.
+DOF de lente delgada con apertura y plano de foco.
+
+**Texturas.** `VkImage` con mipmaps generados en CPU (en espacio lineal para las
+sRGB), filtrado trilineal con anisotropía hasta 16× y LOD calculado desde el
+jacobiano UV del triángulo en el punto de impacto. El tipo de textura lo decide el
+contenido: RGBA8 sRGB para color, UNORM para datos y medio float para HDR.
+
+**Denoiser.** Filtro a-trous (wavelet) sobre la iluminación demodulada por albedo,
+guiado por normal, albedo y **varianza real por píxel**. Antes de la cadena corre
+un prepaso anti-firefly (un píxel que se dispara sobre la mediana 3×3 de su
+vecindario se reemplaza por el promedio de los vecinos) y la difusa y la
+especular se filtran por separado: la difusa con la cadena completa, la especular
+con menos iteraciones y sin guía de albedo, para no borrar los reflejos. Corre en
+GPU y tiene versión de CPU como respaldo.
+
+**Salida.** PNG con tonemap ACES (por defecto), AgX o lineal; autoexposición por
+media geométrica; compresión de altas luces (estilo Corona) opcional; saturación
+y bloom. EXR multicapa en HDR lineal antes de la exposición.
+
+**Extras.** Niebla volumétrica por delta tracking con NEE en cada dispersión,
+cáusticas por photon mapping en CPU, bloom multi-escala y clamp de fireflies por
+muestra.
+
+## Variables de entorno
+
+Todas son opcionales; entre paréntesis el valor por defecto.
+
+**Calidad y coste**
+`BTR_BOUNCES` (8), `BTR_POR_PASADA` (4), `BTR_CLAMP` (64, clamp por muestra),
+`BTR_EXPOSURE` (auto).
+
+**Denoiser**
+`BTR_DENOISE=0` apaga, `BTR_DENOISE_ITER` (5), `BTR_DENOISE_JUNTO=1` filtra todo
+junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
+`BTR_FIREFLY=0` apaga el prepaso, `BTR_FIREFLY_K` (3), `BTR_DENOISE_ALB` (0.20),
+`BTR_DENOISE_CPU=1`.
+
+**BSDF y cámara**
+`BTR_ROUGH_MIN` (0, path simplification), `BTR_JITTER_GAUSS` (1),
+`BTR_EMI_GLOSSY` (0), `BTR_TEX_LOD` (0), `BTR_APERTURA`, `BTR_FOCO`.
+
+**Entorno**
+`BTR_ENV_NEE=0` apaga la NEE del entorno (solo BSDF), `BTR_ENV_MAX` (2048 al
+exportar).
+
+**Imagen**
+`BTR_TONEMAP=aces|agx|lineal`, `BTR_EXPO_MODO=media|log`, `BTR_SAT` (1),
+`BTR_HC` (0), `BTR_BLOOM` (0.05), `BTR_BLOOM_UMBRAL` (1.2), `BTR_BLOOM_RADIO` (3).
+
+**Texturas**
+`BTR_TEX_MAX` (8192), `BTR_TEX_MIP`, `BTR_TEX_ANISO_OFF`, `BTR_TEX_DUMP`.
+
+**Exportador (bpy)**
+`BTR_BEVEL` (0, metros), `BTR_BEVEL_SEG` (2), `BTR_BEVEL_ANG` (30°).
+
+**Extras**
+`BTR_CAUSTICS` (0, cantidad de fotones), `BTR_CAUSTICS_ESC` (1),
+`BTR_FOG_G`, `BTR_FOG_H`.
+
+## Escenas de ejemplo
+
+`escenas/*.blend` se regeneran con los scripts de `tools/escena_*.py`:
+
+```bash
+BL=$HOME/Descargas/blender-5.2.0-linux-x64/blender
+$BL -b --factory-startup --python tools/escena_cornell.py -- escenas/cornell.blend
+```
+
+Hay escenas de Cornell, metales, vidrio/prisma, cera (SSS), texturas, HDR,
+entorno HDRI, muchas luces, bloom, instancias, procedural, normal map y un
+`backroom` pensado para cazar fireflies (tiras emisivas en el techo, suelo
+brillante y un metal pulido que las refleja).
+
+## Verificación
+
+Todo cambio de energía o de ruido se mide contra Cycles (`view_transform =
+"Standard"`, sin denoise) o contra una referencia propia convergida:
+
+```bash
+BTR_TONEMAP=lineal BTR_EXPOSURE=1 BTR_DENOISE=0 ./blendtrace_vk escena.btr out.png 256 320 240
+```
+
+Últimas mediciones (Intel UHD 620 si no se dice otra cosa):
+
+| Qué | Resultado |
+|---|---|
+| Cornell 128 spp 640×360 (RTX 3090) | 2,0 s |
+| Texturas como `VkImage` + mips | escena sin texturas bit-idéntica; con texturas +0,1 % de media |
+| HDRI de entorno vs Cycles | razón de medias 1,002 |
+| Mallas emisivas vs Cycles | 1,9 % |
+| Coat / sheen vs Cycles | 1,02–1,03 / dentro del 4 % |
+| Ruido a 64 spp en el HDRI | RMSE 5,36 con NEE vs 11,16 sin NEE |
+| Grano del denoiser (backroom, 128 spp) | 0,0358 sin filtro → 0,0250 filtro único → **0,0074** con varianza real + prepaso + FIS (−70 %) |
+
+Aviso para medir ruido: un RMSE contra una referencia de 1024 spp se satura si la
+referencia todavía tiene grano, y cualquier diferencia de tonemap o de
+autoexposición entre las dos imágenes introduce errores del 60 % que no son bugs.
+
+## Limitaciones conocidas
+
+- **Sin TLAS/BLAS.** El instancing expande las matrices en el host: 200 esferas son
+  10 M de triángulos y 27 s de carga. La rama `instancing-tlas` quedó abandonada
+  (con más de una instancia el rayo golpeaba solo la primera).
+- **Sin MIS para mallas emisivas.** La NEE de triángulos usa peso 1: en un metal
+  pulido que refleja un panel chico queda grano. Falta la pdf de selección de la
+  luz en el punto de impacto.
+- **Motion vector solo de cámara.**
+- **HDRI con sol chico.** La CDF de 64×32 no tiene muestreo jerárquico ni conos:
+  un sol concentrado sigue siendo ruidoso.
+- **iGPU con 11 storage buffers por stage y sin bindless.** Todo lo que no es
+  textura va en un único SSBO y los ocho samplers son un `switch` constante.
+- **El trazador de CPU (`src/blendtrace.cpp`) es legacy**: solo lee BTR1. El motor
+  vivo es el de Vulkan; del camino CPU se usa el denoiser como respaldo.
+
+## Estructura
+
+```
+src/vulkan_render.cpp   host Vulkan: carga .btr, BVH, luces, texturas, denoise, salida
+vulkan/trace.comp       shader del path tracer (BSDF, NEE, MIS, entorno)
+vulkan/denoise.comp     a-trous + prepaso anti-firefly
+src/png.h               PNG sin zlib externo, tonemap ACES/AgX, bloom
+src/causticas.h         photon mapping (CPU)
+tools/exportar_btr.py   exportador de Blender (mallas, materiales, texturas, luces)
+tools/escena_*.py       generadores de las escenas de prueba
+tools/ui.py             visor/ajustes rápidos
+tools/exportar_para_ia.py  volcado del código en un .txt para revisión externa
+escenas/                escenas de prueba en .blend
+```
+
+## Historial corto
+
+- v4.5 — la varianza del denoiser se acumula por muestra (antes elevaba al
+  cuadrado la suma del lote y daba un valor constante), el prepaso anti-firefly
+  usa un umbral absoluto en lineal (1e-4) y la emisión ya no pasa por el filtro
+  especular. Grano 0,0250 → 0,0074 a 128 spp. README nuevo.
+- v4.4 — denoise separado difusa/especular, varianza real por píxel, FIS y bisel
+  de bordes en el exportador.
+- v4.3 — prepaso anti-firefly, cono y caja correcta de los triángulos en el Light
+  BVH, exposición logarítmica y bloom con umbral en unidades de pantalla.
+- v4.2 — entorno HDRI equirect con NEE por importancia y MIS.
+- v4.1 — texturas HDR en medio float.
+- v4.0 — texturas como `VkImage` con mipmaps y LOD por diferenciales.
