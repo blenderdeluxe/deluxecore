@@ -19,6 +19,7 @@ struct Params {
   vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
   vec4 cam2;      // x = radio de apertura (m), y = foco (m), z = clamp, w = sesgo LOD
   vec4 entorno;   // x = indice de textura del entorno, y = fuerza, z = base de la CDF, w = hay
+  vec4 ajustes;   // x = umbral glossy emisivo, y = rough_min secundarios, z = jitter gauss, w = libre
   vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
 };
 
@@ -869,6 +870,13 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       le = L.color.rgb * L.props.x;
       dist = 1e30;
     } else if (L.props.w < 3.5) {    // triangulo emisivo (tipo 3)
+      // Lóbulo estrecho: NEE muestrea el triangulo en area y el BSDF en el
+      // lóbulo; para un glossy el estimador de NEE tiene varianza enorme (los
+      // pocos rayos que caen dentro del lóbulo pesan muchisimo) y los fireflies
+      // que se ven en un metal rugosidad 0.1 reflejando un panel salen de aca.
+      // Se deja que el rayo de BSDF encuentre el emisor (ver el impacto, abajo,
+      // con el mismo umbral): una sola tecnica por camino, sin doble conteo.
+      if (rough < params.ajustes.x) continue;
       vec3 v0 = L.pos.xyz, v1 = L.dir.xyz, v2 = L.color.xyz;
       float area_t = L.pos.w;
       vec2 uu = bn(px, 3 + (i & 1), reb);
@@ -1164,6 +1172,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     if (proc.x >= 0.0) alb = proc;
     float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
     float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t, gu, gv).r : m.props.x;
+    // Path simplification (Burley et al. 2018, 4.1.3): en rebotes secundarios
+    // se sube la rugosidad minima. Los caminos casi-causticos (glossy -> difuso)
+    // son los que dejan grano que ningun denoiser limpia sin comerse el detalle.
+    // Es un sesgo deliberado y por eso va apagado (BTR_ROUGH_MIN=0).
+    if (reb > 0 && params.ajustes.y > 0.0) rough = max(rough, params.ajustes.y);
 
     // Vidrio: Fresnel dielectrico + reflexion o refraccion. Sin NEE (es especular).
     if (m.extra.x > 0.5) {
@@ -1207,7 +1220,12 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       continue;
     }
 
-    if (m.emi.w > 1e-4 && delta_prev) ps.emi += peso * m.emi.rgb * m.emi.w;
+    // Emision de malla: se suma en el rayo de camara/specular, o cuando el
+    // rebote anterior era glossy (lóbulo estrecho). En ese segundo caso la NEE
+    // del triangulo se salta (mismo umbral 0.35 en luz_directa), asi que una
+    // sola tecnica cubre cada camino y no hay doble conteo.
+    if (m.emi.w > 1e-4 && (delta_prev || rough_ant < params.ajustes.x))
+      ps.emi += peso * m.emi.rgb * m.emi.w;
 
     if (m.emi.w < 1.0) {
       vec3 esp_ld;
@@ -1365,6 +1383,17 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
   return aporte;
 }
 
+// Filter Importance Sampling: en vez de jitter uniforme dentro del pixel (que
+// deja escalones en los bordes), se muestrea una gaussiana truncada de sigma
+// 0.45 px. El filtro va integrado en el muestreo, asi que no hay peso que
+// aplicar; el costo es un log y un sqrt por pixel (BTR_JITTER_GAUSS=1).
+vec2 jitter_pixel(vec2 u) {
+  if (params.ajustes.z < 0.5) return u;          // box: comportamiento de antes
+  float r = sqrt(-2.0 * log(max(1e-5, u.x))) * 0.45;
+  float phi = 6.28318530718 * u.y;
+  return vec2(0.5) + clamp(vec2(cos(phi), sin(phi)) * r, vec2(-1.1), vec2(1.1));
+}
+
 void main() {
   ivec2 px = ivec2(gl_GlobalInvocationID.xy);
   if (px.x >= int(params.dims.x) || px.y >= int(params.dims.y)) return;
@@ -1388,7 +1417,7 @@ void main() {
   Pases pases_px = Pases(vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
   for (int s = 0; s < int(params.dims.z); s++) {
     g_muestra = int(params.counts.w - 1u) * int(params.dims.z) + s;
-    vec2 j = bn(px, 0, s);
+    vec2 j = jitter_pixel(bn(px, 0, s));
     vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
     float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
     float sy = (1.0 - 2.0 * uv.y) * mitad;

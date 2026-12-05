@@ -1532,15 +1532,24 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
 
   const char *ea = std::getenv("BTR_DENOISE_ALB");
   float umbral_alb = ea ? (float)std::atof(ea) : 0.20f;
+  const char *kff = std::getenv("BTR_FIREFLY_K");
+  float k_firefly = kff ? (float)std::atof(kff) : 3.0f;
   struct { int32_t dims[4]; float umbrales[4]; } pc{};
   pc.dims[0] = w; pc.dims[1] = h;
   pc.umbrales[0] = umbral_alb;
   pc.umbrales[1] = 0.9f;              // dot(normal) minimo
+  pc.umbrales[2] = k_firefly;         // cuanto tiene que superar la mediana
   uint32_t grupos_x = (uint32_t)((w + 7) / 8), grupos_y = (uint32_t)((h + 7) / 8);
 
   bool ok = true;
-  for (int it = 0; it < iters && ok; it++) {
-    pc.dims[2] = 1 << it;
+  // Prepaso anti-firefly (paso 0) antes de la cadena a-trous: el a-trous
+  // normaliza el peso por la luminancia del centro y por eso conserva los
+  // puntos blancos aislados. BTR_FIREFLY=0 lo apaga.
+  const char *ff = std::getenv("BTR_FIREFLY");
+  bool con_ff = !(ff && std::atoi(ff) == 0);
+  int total = iters + (con_ff ? 1 : 0);
+  for (int it = 0; it < total && ok; it++) {
+    pc.dims[2] = (con_ff && it == 0) ? 0 : (1 << (con_ff ? it - 1 : it));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) { ok = false; break; }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -1557,8 +1566,8 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   }
 
   if (ok) {
-    // con iters par el resultado quedo en `a`, con impar en `b`
-    Buffer &fin = (iters % 2 == 0) ? a : b;
+    // con un numero par de dispatches el resultado quedo en `a`
+    Buffer &fin = (total % 2 == 0) ? a : b;
     std::memcpy(ilum.data(), fin.map, ilum.size() * sizeof(float));
   }
 
@@ -1586,6 +1595,60 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
     return e ? (float)atof(e) : 0.20f;
   }();
   std::vector<float> tmp(c.size());
+  // Prepaso anti-firefly: mediana 3x3 para los pixeles que se disparan sobre su
+  // vecindario. El a-trous solo no puede: normaliza por la luminancia del CENTRO
+  // y un firefly rechaza a todos sus vecinos normales.
+  const char *ff = getenv("BTR_FIREFLY");
+  if (!(ff && atoi(ff) == 0)) {
+    auto luma = [](const float *v) { return 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2]; };
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        size_t p = ((size_t)y * w + x) * 4;
+        float lum_p = luma(&c[p]);
+        float v[9];
+        int m = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+          int qy = y + dy;
+          if (qy < 0 || qy >= h) continue;
+          for (int dx = -1; dx <= 1; dx++) {
+            int qx = x + dx;
+            if (qx < 0 || qx >= w) continue;
+            size_t q = ((size_t)qy * w + qx) * 4;
+            float nd = nor[p] * nor[q] + nor[p + 1] * nor[q + 1] + nor[p + 2] * nor[q + 2];
+            if (nd < 0.9f) continue;
+            float da = fabsf(alb[p] - alb[q]) + fabsf(alb[p + 1] - alb[q + 1]) +
+                       fabsf(alb[p + 2] - alb[q + 2]);
+            if (da > umbral_alb) continue;
+            v[m++] = luma(&c[q]);
+          }
+        }
+        tmp[p] = c[p]; tmp[p + 1] = c[p + 1]; tmp[p + 2] = c[p + 2]; tmp[p + 3] = c[p + 3];
+        if (m < 3) continue;
+        std::sort(v, v + m);
+        float med = v[m / 2];
+        if (lum_p <= 3.0f * med + 0.1f) continue;
+        float s0 = 0, s1 = 0, s2 = 0, ws = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+          int qy = y + dy;
+          if (qy < 0 || qy >= h) continue;
+          for (int dx = -1; dx <= 1; dx++) {
+            int qx = x + dx;
+            if (qx < 0 || qx >= w) continue;
+            size_t q = ((size_t)qy * w + qx) * 4;
+            float nd = nor[p] * nor[q] + nor[p + 1] * nor[q + 1] + nor[p + 2] * nor[q + 2];
+            if (nd < 0.9f) continue;
+            float da = fabsf(alb[p] - alb[q]) + fabsf(alb[p + 1] - alb[q + 1]) +
+                       fabsf(alb[p + 2] - alb[q + 2]);
+            if (da > umbral_alb) continue;
+            if (luma(&c[q]) > med * 1.5f + 0.05f) continue;
+            s0 += c[q]; s1 += c[q + 1]; s2 += c[q + 2]; ws += 1.0f;
+          }
+        }
+        if (ws > 0.5f) { tmp[p] = s0 / ws; tmp[p + 1] = s1 / ws; tmp[p + 2] = s2 / ws; }
+      }
+    }
+    c.swap(tmp);
+  }
   for (int it = 0; it < iters; it++) {
     int paso = 1 << it;
     for (int y = 0; y < h; y++) {
@@ -2111,8 +2174,20 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     f[33] = s.world_pow;
     f[34] = (float)(base_entorno >= 0 ? base_entorno : 0);
     f[35] = (base_entorno >= 0) ? (env_nee ? 2.0f : 1.0f) : 0.0f;
+    // ajustes: x = umbral de rugosidad para la emision de malla (por debajo la
+    // NEE del triangulo se salta y la emision la trae el rayo de BSDF; 0 = NEE
+    // siempre). Medido en escenas/backroom a 128 spp contra una referencia de
+    // 1024: con 0.35 el RMSE SUBE de 0.029 a 0.053 (1.8x mas ruido) sin sesgo,
+    // asi que la NEE sigue siendo la buena y el umbral queda como perilla de
+    // experimento, apagado por defecto.
+    // y = rugosidad minima en rebotes secundarios (path simplification, 0 = off),
+    // z = jitter gaussiano del pixel (FIS), w = libre.
+    f[36] = std::getenv("BTR_EMI_GLOSSY") ? (float)std::atof(std::getenv("BTR_EMI_GLOSSY")) : 0.0f;
+    f[37] = std::getenv("BTR_ROUGH_MIN") ? (float)std::atof(std::getenv("BTR_ROUGH_MIN")) : 0.0f;
+    f[38] = std::getenv("BTR_JITTER_GAUSS") ? (float)std::atof(std::getenv("BTR_JITTER_GAUSS")) : 0.0f;
+    f[39] = 0.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
-      for (int k = 0; k < 72; k++) f[36 + i * 72 + k] = s.mats[i].proc[k];
+      for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
 
   // ---- Light BVH: hojas = luces, agrupadas por mediana en el eje mayor ----
@@ -2133,11 +2208,20 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       NodoLuz n;
       for (int i = a; i < b; i++) {
         const Light &L = s.lights[ord[i]];
-        float c[3] = {L.pos.x, L.pos.y, L.pos.z};
-        for (int k = 0; k < 3; k++) {
-          n.mn[k] = std::min(n.mn[k], c[k]);
-          n.mx[k] = std::max(n.mx[k], c[k]);
-        }
+        // Un triangulo emisivo ocupa area: su caja tiene que cubrir los tres
+        // vertices (pos/dir/color los guardan, ver el alta de luces tipo 3).
+        // Con solo v0 la distancia minima de la caja a un punto sale corta y la
+        // importancia elige ese nodo de mas, ademas de poder descartarlo antes
+        // de tiempo con el cono.
+        float c[3][3] = {{L.pos.x, L.pos.y, L.pos.z},
+                         {L.dir.x, L.dir.y, L.dir.z},
+                         {L.color.x, L.color.y, L.color.z}};
+        int np = (L.tipo >= 2.5f && L.tipo < 3.5f) ? 3 : 1;
+        for (int j = 0; j < np; j++)
+          for (int k = 0; k < 3; k++) {
+            n.mn[k] = std::min(n.mn[k], c[j][k]);
+            n.mx[k] = std::max(n.mx[k], c[j][k]);
+          }
         n.pot += L.power;
       }
       // Eje de emision promedio y cono que cubre TODAS las hojas del nodo.
@@ -2149,7 +2233,22 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       for (int i = a; i < b; i++) {
         const Light &L = s.lights[ord[i]];
         if (L.tipo >= 0.5f && L.tipo < 1.5f) { omni = true; continue; }
-        if (L.tipo >= 2.5f) { omni = true; continue; }   // triangulo: sin cono
+        if (L.tipo >= 2.5f && L.tipo < 3.5f) {
+          // triangulo emisivo: emite solo por la cara de su normal geometrica
+          // (el shader descarta cos_l <= 0), asi que el cono es un hemisferio.
+          // Antes iba como "omni" y se gastaban rayos de sombra contra paneles
+          // que apuntaban al otro lado.
+          float e1[3] = {L.dir.x - L.pos.x, L.dir.y - L.pos.y, L.dir.z - L.pos.z};
+          float e2[3] = {L.color.x - L.pos.x, L.color.y - L.pos.y, L.color.z - L.pos.z};
+          float nx = e1[1] * e2[2] - e1[2] * e2[1];
+          float ny = e1[2] * e2[0] - e1[0] * e2[2];
+          float nz = e1[0] * e2[1] - e1[1] * e2[0];
+          float ln = std::sqrt(nx * nx + ny * ny + nz * nz);
+          if (ln < 1e-12f) { omni = true; continue; }
+          float w = std::max(1e-6f, L.power);
+          ax += w * nx / ln; ay += w * ny / ln; az += w * nz / ln;
+          continue;
+        }
         float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
         if (l < 1e-6f) { omni = true; continue; }
         float w = std::max(1e-6f, L.power);
@@ -2165,7 +2264,20 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         for (int i = a; i < b; i++) {
           const Light &L = s.lights[ord[i]];
           if (L.tipo >= 0.5f && L.tipo < 1.5f) continue;   // punto: sin direccion
-          if (L.tipo >= 2.5f) continue;                    // triangulo: sin cono
+          if (L.tipo >= 2.5f && L.tipo < 3.5f) {
+            // normal del triangulo: semiapertura de hemisferio
+            float e1[3] = {L.dir.x - L.pos.x, L.dir.y - L.pos.y, L.dir.z - L.pos.z};
+            float e2[3] = {L.color.x - L.pos.x, L.color.y - L.pos.y, L.color.z - L.pos.z};
+            float nx = e1[1] * e2[2] - e1[2] * e2[1];
+            float ny = e1[2] * e2[0] - e1[0] * e2[2];
+            float nz = e1[0] * e2[1] - e1[1] * e2[0];
+            float ln = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (ln > 1e-12f) {
+              float c = (nx * n.eje[0] + ny * n.eje[1] + nz * n.eje[2]) / ln;
+              mitad = std::max(mitad, std::acos(std::min(1.0f, std::max(-1.0f, c))) + 1.5707963f);
+            }
+            continue;
+          }
           float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
           if (l < 1e-6f) continue;
           float c = (L.dir.x * n.eje[0] + L.dir.y * n.eje[1] + L.dir.z * n.eje[2]) / l;
@@ -2187,13 +2299,20 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         if (e > mejor) { mejor = e; eje = k; }
       }
       int mid = (a + b) / 2;
+      // clave de orden: el centro del triangulo si es emisivo (con v0 se ordena
+      // por una esquina y los paneles grandes quedan mal repartidos)
+      auto clave = [&](const Light &L) -> float {
+        float c = eje == 0 ? L.pos.x : (eje == 1 ? L.pos.y : L.pos.z);
+        if (L.tipo >= 2.5f && L.tipo < 3.5f) {
+          float c1 = eje == 0 ? L.dir.x : (eje == 1 ? L.dir.y : L.dir.z);
+          float c2 = eje == 0 ? L.color.x : (eje == 1 ? L.color.y : L.color.z);
+          c = (c + c1 + c2) / 3.0f;
+        }
+        return c;
+      };
       std::nth_element(ord.begin() + a, ord.begin() + mid, ord.begin() + b,
                        [&](int x, int y) {
-                         const Light &A = s.lights[x];
-                         const Light &B = s.lights[y];
-                         float cx = eje == 0 ? A.pos.x : (eje == 1 ? A.pos.y : A.pos.z);
-                         float cy = eje == 0 ? B.pos.x : (eje == 1 ? B.pos.y : B.pos.z);
-                         return cx < cy;
+                         return clave(s.lights[x]) < clave(s.lights[y]);
                        });
       int iz = construir(a, mid);
       int de = construir(mid, b);
@@ -2353,12 +2472,17 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       bool cpu = std::getenv("BTR_DENOISE_CPU") && std::atoi(std::getenv("BTR_DENOISE_CPU")) != 0;
       bool okd = false;
       auto t0 = std::chrono::steady_clock::now();
-      if (!cpu) okd = denoise_gpu(c, b_alb, b_nor, ilum, w, h, 5);
-      if (!okd) denoise_atrous(ilum, aov_alb, aov_nor, w, h, 4);
+      const char *it_e = std::getenv("BTR_DENOISE_ITER");
+      int iters_dn = it_e ? std::atoi(it_e) : 5;
+      if (iters_dn < 1) iters_dn = 1;
+      if (!cpu) okd = denoise_gpu(c, b_alb, b_nor, ilum, w, h, iters_dn);
+      if (!okd) denoise_atrous(ilum, aov_alb, aov_nor, w, h, iters_dn);
       double ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0).count();
-      std::printf("Denoise: %s, %d iteraciones, %.1f ms%s\n",
-                  okd ? "GPU" : "CPU", 5, ms,
+      const char *ff_e = std::getenv("BTR_FIREFLY");
+      bool con_ff = !(ff_e && std::atoi(ff_e) == 0);
+      std::printf("Denoise: %s, %d iteraciones%s, %.1f ms%s\n",
+                  okd ? "GPU" : "CPU", iters_dn, con_ff ? " + prepaso anti-firefly" : "", ms,
                   cpu ? " (forzado por BTR_DENOISE_CPU)" : (okd ? "" : " (fallback)"));
       for (size_t i = 0; i < (size_t)w * h; i++) {
         for (int k = 0; k < 3; k++) {
@@ -2378,10 +2502,30 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     }
   }
   {
-    float bloom = std::getenv("BTR_BLOOM") ? (float)std::atof(std::getenv("BTR_BLOOM")) : 0.0f;
-    float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 2.0f;
+    // Bloom sutil por defecto: un halo apenas visible alrededor de las luces
+    // quita el aspecto "digital" de un render limpio (es lo que hace Corona).
+    // BTR_BLOOM=0 lo apaga.
+    float bloom = std::getenv("BTR_BLOOM") ? (float)std::atof(std::getenv("BTR_BLOOM")) : 0.05f;
+    float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 1.2f;
     float rad = std::getenv("BTR_BLOOM_RADIO") ? (float)std::atof(std::getenv("BTR_BLOOM_RADIO")) : 3.0f;
-    aplicar_bloom(hdr, w, h, bloom, umb, rad);
+    if (bloom > 0.0f) {
+      // El umbral viene en unidades de pantalla (1.2 = un poco por encima del
+      // blanco). Se pasa a lineal con la MISMA exposicion que usa el tonemap;
+      // con el umbral en lineal el brillo del halo dependia de la escena.
+      float forzada = std::getenv("BTR_EXPOSURE") ? (float)std::atof(std::getenv("BTR_EXPOSURE")) : 0.0f;
+      float ml = media_log_luminancia(hdr, (size_t)w * h, 4);
+      const char *em = std::getenv("BTR_EXPO_MODO");
+      float base = ml;
+      if (em && std::string(em) == "media") {
+        double s = 0.0;
+        size_t n = (size_t)w * h;
+        for (size_t i = 0; i < n; i++)
+          s += 0.2126 * hdr[i * 4] + 0.7152 * hdr[i * 4 + 1] + 0.0722 * hdr[i * 4 + 2];
+        base = (float)(s / (double)(n ? n : 1));
+      }
+      float expo = forzada > 0.0f ? forzada : (base > 1e-6f ? 0.18f / base : 1.0f);
+      aplicar_bloom(hdr, w, h, bloom, umb / std::max(0.005f, expo), rad);
+    }
   }
   // Motion vector de camara: se proyecta la posicion world con la camara actual
   // y con la del frame anterior. En un render estatico el delta es cero.

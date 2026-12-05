@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 static uint32_t crc32_tab[256];
@@ -129,19 +131,38 @@ static inline void agx_tonemap(float &r, float &g, float &b) {
   mul3(OUT, r, g, b);
 }
 
+// Media geometrica de la luminancia (lo que usa una camara real y la
+// exposicion 'Log' de Blender). Con media aritmetica, un solo emisor muy
+// brillante infla el promedio y subexpone toda la habitacion.
+static inline float media_log_luminancia(const std::vector<float> &hdr, size_t n, int canales) {
+  double suma = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    float L = 0.2126f * hdr[i * canales] + 0.7152f * hdr[i * canales + 1] +
+              0.0722f * hdr[i * canales + 2];
+    suma += std::log((double)std::max(1e-4f, L));
+  }
+  return (float)std::exp(suma / (double)(n ? n : 1));
+}
+
 // Convierte un buffer lineal RGB float a bytes sRGB con autoexposicion.
 static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int canales,
                             float exposicion_forzada, std::vector<uint8_t> &pix) {
-  double suma = 0.0;
   size_t n = (size_t)w * h;
+  double suma = 0.0;
   for (size_t i = 0; i < n; i++)
     suma += 0.2126 * hdr[i * canales] + 0.7152 * hdr[i * canales + 1] + 0.0722 * hdr[i * canales + 2];
   float media = (float)(suma / (double)(n ? n : 1));
+  // BTR_EXPO_MODO=media vuelve a la media aritmetica de antes.
+  const char *modo_exp = std::getenv("BTR_EXPO_MODO");
+  bool expo_log = !(modo_exp && std::string(modo_exp) == "media");
+  float media_log = media_log_luminancia(hdr, n, canales);
+  float base = expo_log ? media_log : media;
   float expo = exposicion_forzada > 0 ? exposicion_forzada
-                                      : (media > 1e-6f ? 0.18f / media : 1.0f);
+                                      : (base > 1e-6f ? 0.18f / base : 1.0f);
   if (expo < 0.005f) expo = 0.005f;
   if (expo > 8.0f) expo = 8.0f;
-  std::printf("Exposicion aplicada: %.4f (media lineal %.4f)\n", expo, media);
+  std::printf("Exposicion aplicada: %.4f (media lineal %.4f, media log %.4f, %s)\n", expo,
+              media, media_log, expo_log ? "log" : "aritmetica");
 
   // Compresion de altas luces tipo Corona: Reinhard extendido sobre la
   // luminancia. x' = x*(1 + x/w)/(1+x) tiende a w en vez de recortar a 1.
@@ -153,9 +174,16 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
   const char *sat_env = std::getenv("BTR_SAT");
   float sat = sat_env ? (float)std::atof(sat_env) : 1.0f;
 
+  // Tonemap por defecto: ACES, que es lo que venia usando. Se probo AgX como
+  // default y con la media logaritmica la escena se lava: las paredes amarillas
+  // y las encias rosadas pierden saturacion y el metal calido se vuelve gris
+  // (medido en escenas/backroom, ver m_2x2). AgX sigue disponible con
+  // BTR_TONEMAP=agx; lineal no lleva curva (para comparar contra Standard).
   const char *tm = std::getenv("BTR_TONEMAP");
-  bool usar_agx = tm && std::string(tm) == "agx";
-  if (usar_agx) std::printf("Tone mapping: AgX\n");
+  std::string tono = tm ? tm : "aces";
+  bool usar_agx = (tono == "agx");
+  bool usar_lineal = (tono == "lineal");
+  std::printf("Tone mapping: %s\n", usar_agx ? "AgX" : (usar_lineal ? "lineal" : "ACES"));
   pix.resize(n * 3);
   for (size_t i = 0; i < n; i++) {
     float rr = hdr[i * canales] * expo;
@@ -179,7 +207,7 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
       pix[i * 3] = a_srgb(rr);
       pix[i * 3 + 1] = a_srgb(gg);
       pix[i * 3 + 2] = a_srgb(bb);
-    } else if (std::string(tm ? tm : "") == "lineal") {
+    } else if (usar_lineal) {
       // sin curva: solo clamp. Sirve para comparar contra otro motor con
       // view_transform Standard (los valores lineales quedan 1:1).
       pix[i * 3] = a_srgb(std::min(1.0f, std::max(0.0f, rr)));

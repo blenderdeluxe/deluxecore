@@ -8,18 +8,31 @@ VKINC=${VKINC:-$HOME/.local/opt/vkinc}
 IMATH=${IMATH:-/usr/include/Imath}
 
 "$GLSLC" vulkan/trace.comp -o vulkan/trace.spv
+"$GLSLC" vulkan/denoise.comp -o vulkan/denoise.spv
 python3 - <<'EOF'
 import struct
-d = open('vulkan/trace.spv', 'rb').read()
-w = struct.unpack('<%dI' % (len(d) // 4), d)
-out = ["// generado desde vulkan/trace.spv - no editar a mano", "#pragma once",
-       "#include <cstdint>", "static const uint32_t shader_spv[] = {"]
-for i in range(0, len(w), 8):
-    out.append("  " + " ".join("0x%08xu," % x for x in w[i:i + 8]))
-out.append("};")
-out.append("static const size_t shader_spv_tam = sizeof(shader_spv);")
-open('src/shader_spv.h', 'w').write("\n".join(out) + "\n")
-print("shader_spv.h:", len(w) * 4, "bytes")
+
+
+def volcar(spv, cabecera):
+    d = open(spv, 'rb').read()
+    w = struct.unpack('<%dI' % (len(d) // 4), d)
+    out = ["// generado desde %s - no editar a mano" % spv, "#pragma once",
+           "#include <cstdint>", "static const uint32_t %s[] = {" % cabecera]
+    for i in range(0, len(w), 8):
+        out.append("  " + " ".join("0x%08xu," % x for x in w[i:i + 8]))
+    out.append("};")
+    out.append("static const size_t %s_tam = sizeof(%s);" % (cabecera, cabecera))
+    return "\n".join(out) + "\n", len(w) * 4
+
+
+# OJO: cada shader tiene su header. Si se olvida uno, el binario usa el SPIR-V
+# viejo y los cambios del .comp no llegan a correr (paso en silencio).
+texto, n = volcar('vulkan/trace.spv', 'shader_spv')
+open('src/shader_spv.h', 'w').write(texto)
+print("shader_spv.h:", n, "bytes")
+texto, n = volcar('vulkan/denoise.spv', 'denoise_spv')
+open('src/denoise_spv.h', 'w').write(texto)
+print("denoise_spv.h:", n, "bytes")
 EOF
 
 g++ -O2 -std=c++17 src/vulkan_render.cpp \

@@ -27,6 +27,65 @@ void main() {
   int p = px.y * w + px.x;
   vec4 cp = src[p];
   float lum_p = dot(cp.rgb, LUMA);
+
+  // ---- prepaso anti-firefly (paso == 0) --------------------------------
+  // El a-trous no puede quitar un firefly: su peso se normaliza por la
+  // luminancia del CENTRO, asi que si el centro es el punto brillante rechaza
+  // a todos los vecinos normales y lo deja intacto (medido: lum 15 vs 0.5 da
+  // exp(-8) ~ 0 y el pixel sobrevive a las 5 iteraciones).
+  // Antes de filtrar, un pixel que se sale del vecindario 3x3 se reemplaza por
+  // la mediana. Se pierde una fraccion minima de energia y desaparecen las
+  // motas blancas sueltas.
+  if (paso == 0) {
+    float v[9];
+    int m = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+      int qy = px.y + dy;
+      if (qy < 0 || qy >= h) continue;
+      for (int dx = -1; dx <= 1; dx++) {
+        int qx = px.x + dx;
+        if (qx < 0 || qx >= w) continue;
+        int q = qy * w + qx;
+        if (dot(nor[p].xyz, nor[q].xyz) < pc.umbrales.y) continue;
+        float da = abs(alb[p].x - alb[q].x) + abs(alb[p].y - alb[q].y) + abs(alb[p].z - alb[q].z);
+        if (da > pc.umbrales.x) continue;
+        v[m++] = dot(src[q].rgb, LUMA);
+      }
+    }
+    if (m < 3) { dst[p] = cp; return; }
+    for (int i = 1; i < m; i++) {            // insercion: m <= 9
+      float x = v[i];
+      int j = i - 1;
+      while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+      v[j + 1] = x;
+    }
+    float med = v[m / 2];
+    float k_ff = pc.umbrales.z > 0.0 ? pc.umbrales.z : 3.0;
+    if (lum_p > k_ff * med + 0.1) {
+      // promedio de los vecinos que no son mas brillantes que la mediana
+      vec3 s = vec3(0.0);
+      float ws = 0.0;
+      for (int dy = -1; dy <= 1; dy++) {
+        int qy = px.y + dy;
+        if (qy < 0 || qy >= h) continue;
+        for (int dx = -1; dx <= 1; dx++) {
+          int qx = px.x + dx;
+          if (qx < 0 || qx >= w) continue;
+          int q = qy * w + qx;
+          if (dot(nor[p].xyz, nor[q].xyz) < pc.umbrales.y) continue;
+          float da = abs(alb[p].x - alb[q].x) + abs(alb[p].y - alb[q].y) + abs(alb[p].z - alb[q].z);
+          if (da > pc.umbrales.x) continue;
+          if (dot(src[q].rgb, LUMA) > med * 1.5 + 0.05) continue;
+          s += src[q].rgb;
+          ws += 1.0;
+        }
+      }
+      dst[p] = (ws > 0.5) ? vec4(s / ws, cp.a) : cp;
+    } else {
+      dst[p] = cp;
+    }
+    return;
+  }
   vec3 s = vec3(0.0);
   float ws = 0.0;
 
