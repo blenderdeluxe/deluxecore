@@ -1120,7 +1120,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
-  if (!crear_buffer(c, 112 + 32 * 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
+  if (!crear_buffer(c, 12000, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_out)) return false;
   if (!crear_buffer(c, blue.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_blue)) return false;
   std::memcpy(b_blue.map, blue.data(), blue.size());
