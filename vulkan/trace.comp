@@ -17,7 +17,7 @@ struct Params {
   vec4 camTarget;
   vec4 camUp;     // xyz up, w = fov
   vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
-  vec4 cam2;      // x = radio de apertura (m), y = distancia de foco (m)
+  vec4 cam2;      // x = radio de apertura (m), y = foco (m), z = clamp, w = sesgo LOD
   vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
 };
 
@@ -38,6 +38,18 @@ layout(std430, binding = 12) buffer PasesBuf { vec4 pases_salida[]; };
 // Light BVH: 3 vec4 por nodo -> (mn.xyz, pot), (mx.xyz, _), (izq, der, luz, _)
 // luz >= 0 => hoja con ese indice; luz < 0 => nodo interno.
 layout(std430, binding = 13) readonly buffer LuzNodos { vec4 luz_nodos[]; };
+
+// Texturas como VkImage: una sampler2DArray por "bucket" (mismas w,h,tipo).
+// El indice de bucket es una constante en cada rama del switch, asi que no
+// hace falta indexing dinamico de samplers (extension que la iGPU no da).
+layout(binding = 14) uniform sampler2DArray tex_arr0;
+layout(binding = 15) uniform sampler2DArray tex_arr1;
+layout(binding = 16) uniform sampler2DArray tex_arr2;
+layout(binding = 17) uniform sampler2DArray tex_arr3;
+layout(binding = 18) uniform sampler2DArray tex_arr4;
+layout(binding = 19) uniform sampler2DArray tex_arr5;
+layout(binding = 20) uniform sampler2DArray tex_arr6;
+layout(binding = 21) uniform sampler2DArray tex_arr7;
 
 // elige una luz con probabilidad proporcional a su potencia (CDF en el host)
 float cdf_val(int i) { return extra[i]; }
@@ -422,7 +434,50 @@ vec3 normal_tri(Tri tr, float u, float v) {
   float lc = length(fc);
   return lc > 1e-12 ? fc / lc : vec3(0.0, 0.0, 1.0);
 }
-vec3 muestrear_textura(int idx, vec2 uv);   // definida mas abajo
+// Mundo por pixel a distancia 1 (2*tan(fov/2)/alto). Se fija en main(). En un
+// compute shader no existen las derivadas implicitas (dFdx), asi que el LOD de
+// las texturas se calcula a mano con el tamaño del pixel proyectado.
+float g_fp_pixel = 0.0;
+vec3 g_cam_rt = vec3(1.0, 0.0, 0.0);   // base de la camara, para el diferencial
+vec3 g_cam_up = vec3(0.0, 1.0, 0.0);
+
+// Gradientes de UV por pixel. Se calculan los dos desplazamientos del punto de
+// impacto (dx e dy del pixel) sobre el plano del triangulo y se convierten a UV
+// resolviendo dp = a*T + b*B con T/B = mundo por unidad de u/v. Asi el
+// estiramiento por angulo rasante queda SOLO en el eje que corresponde, y el
+// filtrado anisotropico del hardware puede hacer su trabajo (antes se inflaban
+// los dos ejes con 1/cos y la textura salia 2 octavas mas borrosa).
+void gradientes_uv(Tri tr, float dist, vec3 d, vec3 n, out vec2 gu, out vec2 gv) {
+  gu = vec2(0.0);
+  gv = vec2(0.0);
+  vec2 du1 = tr.uv0.zw - tr.uv0.xy;   // UB - UA
+  vec2 du2 = tr.uv1.xy - tr.uv0.xy;   // UC - UA
+  float det = du1.x * du2.y - du2.x * du1.y;
+  if (abs(det) < 1e-12) return;
+  vec3 T = (tr.b.xyz - tr.a.xyz) * du2.y - (tr.c.xyz - tr.a.xyz) * du1.y;
+  vec3 B = (tr.c.xyz - tr.a.xyz) * du1.x - (tr.b.xyz - tr.a.xyz) * du2.x;
+  T /= det;
+  B /= det;
+
+  float den = dot(d, n);
+  if (abs(den) < 1e-4) den = (den < 0.0) ? -1e-4 : 1e-4;
+  float esc = dist * g_fp_pixel;
+  vec3 dx = (g_cam_rt - d * (dot(g_cam_rt, n) / den)) * esc;
+  vec3 dy = (g_cam_up - d * (dot(g_cam_up, n) / den)) * esc;
+
+  float tt = dot(T, T), tb = dot(T, B), bb = dot(B, B);
+  float detG = tt * bb - tb * tb;
+  if (abs(detG) < 1e-16) return;
+  float inv = 1.0 / detG;
+  float dxt = dot(dx, T), dxb = dot(dx, B);
+  float dyt = dot(dy, T), dyb = dot(dy, B);
+  gu = clamp(vec2((dxt * bb - dxb * tb) * inv, (dxb * tt - dxt * tb) * inv),
+             vec2(-1.0), vec2(1.0));
+  gv = clamp(vec2((dyt * bb - dyb * tb) * inv, (dyb * tt - dyt * tb) * inv),
+             vec2(-1.0), vec2(1.0));
+}
+
+vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas abajo
 
 // AOV del primer impacto: albedo y normal, para el denoiser
 // Oclusion ambiental para el pase AO: 12 rayos hemisfericos, cualquier impacto ocluye.
@@ -457,7 +512,9 @@ void aov(vec3 o, vec3 d, ivec2 px, out vec3 alb, out vec3 nor, out float dist,
   // denoiser no distingue las manchas del material y las promedia todas.
   Mat m = mats[tr.md.x];
   vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
-  vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
+  vec2 gu, gv;
+  gradientes_uv(tr, tt, d, nor, gu, gv);
+  vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
   vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt);
   if (proc.x >= 0.0) base = proc;
   alb = base;
@@ -531,45 +588,33 @@ vec3 base_local(vec3 n, out vec3 t, out vec3 b) {
 }
 
 
-// Muestreo bilineal con wrap, sin sampler. Todo vive en un solo SSBO:
+// Texturas como VkImage (BTR8). El host sube cada textura a una capa de la
+// sampler2DArray de su bucket, con cadena completa de mips generada en CPU
+// (box filter en lineal para las de color). Del SSBO solo queda la metadata:
 //   [0, nl)            CDF de luces
-//   [nl, nl+nt*4)      metadatos por textura (w, h, offset de pixeles, 0)
-//   [resto]            pixeles RGB
+//   [nl, nl+nt*4)      metadatos por textura (w, h, capa, bucket)
 vec4 meta_textura(int idx) {
   int b = int(params.counts.z) + idx * 4;
   return vec4(extra[b], extra[b + 1], extra[b + 2], extra[b + 3]);
 }
 
-vec3 muestrear_textura(int idx, vec2 uv) {
+vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
   if (idx < 0) return vec3(1.0);
   vec4 inf = meta_textura(idx);
-  int w = int(inf.x), h = int(inf.y), off = int(inf.z);
-  if (w <= 0 || h <= 0) return vec3(1.0);
-  int tipo = int(inf.w);              // 0 = color sRGB, 1 = dato lineal
-  vec2 t = fract(uv) * vec2(float(w), float(h)) - 0.5;
-  ivec2 i0 = ivec2(floor(t));
-  vec2 f = fract(t);
-  vec3 acc = vec3(0.0);
-  for (int dy = 0; dy < 2; dy++) {
-    for (int dx = 0; dx < 2; dx++) {
-      ivec2 q = i0 + ivec2(dx, dy);
-      q.x = ((q.x % w) + w) % w;
-      q.y = ((q.y % h) + h) % h;
-      // 1 float por texel con RGBA8 empaquetado (BTR6)
-      int o = off + (q.y * w + q.x);
-      uint bits = floatBitsToUint(extra[o]);
-      vec3 c = vec3(float(bits & 255u), float((bits >> 8) & 255u),
-                    float((bits >> 16) & 255u)) * (1.0 / 255.0);
-      if (tipo == 0) {
-        // sRGB -> lineal (las de color se guardaron codificadas)
-        c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
-      }
-      float wx = (dx == 0) ? (1.0 - f.x) : f.x;
-      float wy = (dy == 0) ? (1.0 - f.y) : f.y;
-      acc += c * wx * wy;
-    }
-  }
-  return acc;
+  if (inf.x <= 0.0) return vec3(1.0);
+  // El formato de la imagen ya distingue color (SRGB) de dato (UNORM): el
+  // hardware hace la conversion a lineal, sin pow() en el shader.
+  vec3 c = vec3(uv, inf.z);
+  int b = int(inf.w);
+  if (b == 0) return textureGrad(tex_arr0, c, gu, gv).rgb;
+  if (b == 1) return textureGrad(tex_arr1, c, gu, gv).rgb;
+  if (b == 2) return textureGrad(tex_arr2, c, gu, gv).rgb;
+  if (b == 3) return textureGrad(tex_arr3, c, gu, gv).rgb;
+  if (b == 4) return textureGrad(tex_arr4, c, gu, gv).rgb;
+  if (b == 5) return textureGrad(tex_arr5, c, gu, gv).rgb;
+  if (b == 6) return textureGrad(tex_arr6, c, gu, gv).rgb;
+  if (b == 7) return textureGrad(tex_arr7, c, gu, gv).rgb;
+  return vec3(1.0);
 }
 
 // Pases separados para composicion. La suma de los cinco es el beauty.
@@ -906,9 +951,10 @@ vec3 esfera_uniforme(float u1, float u2) {
 
 
 // Aplica una normal map con TBN derivado de las UV del triangulo (sin tangentes).
-vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc) {
+vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc,
+                    vec2 gu, vec2 gv) {
   if (idx < 0) return n;
-  vec3 t = muestrear_textura(idx, uv) * 2.0 - 1.0;
+  vec3 t = muestrear_textura(idx, uv, gu, gv) * 2.0 - 1.0;
   vec3 dp1 = b - a;
   vec3 dp2 = c - a;
   vec2 du1 = ub - ua;
@@ -968,17 +1014,19 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     if (dot(n, d) > 0.0) n = -n;
 
     Mat m = mats[tr.md.x];
+    vec2 gu, gv;
+    gradientes_uv(tr, t, d, n, gu, gv);
     if (m.norm.x > -0.5) {
       vec2 uvn = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
       n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,
-                         tr.uv0.xy, tr.uv0.zw, tr.uv1.xy);
+                         tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
     }
     vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
-    vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
+    vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
     vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p);
     if (proc.x >= 0.0) alb = proc;
-    float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t).r : m.props.y;
-    float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t).r : m.props.x;
+    float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
+    float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t, gu, gv).r : m.props.x;
 
     // Vidrio: Fresnel dielectrico + reflexion o refraccion. Sin NEE (es especular).
     if (m.extra.x > 0.5) {
@@ -1184,6 +1232,11 @@ void main() {
   vec3 up = normalize(cross(rt, fw));
   float mitad = tan(params.camUp.w * 0.5);
   float aspecto = float(params.dims.x) / float(params.dims.y);
+  // Tamaño angular de un pixel: lo usan los gradientes de textura (mipmaps).
+  // cam2.w es un sesgo en octavas (BTR_TEX_LOD) sobre ese footprint.
+  g_fp_pixel = 2.0 * mitad / float(params.dims.y) * exp2(params.cam2.w);
+  g_cam_rt = rt;
+  g_cam_up = up;
 
   vec3 color = vec3(0);
   uint semilla_base = params.counts.w;

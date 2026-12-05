@@ -554,6 +554,7 @@ struct VkCtx {
   VkDeviceMemory mem_blue = VK_NULL_HANDLE;
   VkImageView view_blue = VK_NULL_HANDLE;
   VkSampler sampler = VK_NULL_HANDLE;
+  VkSampler sampler_tex = VK_NULL_HANDLE;
   std::vector<Buffer> buffers;
 };
 
@@ -685,6 +686,423 @@ static bool crear_buffer(VkCtx &c, VkDeviceSize tam, VkBufferUsageFlags uso, Buf
   return true;
 }
 
+// ---------------------------------------------------------------- texturas
+// Cada textura vive en una capa de una VkImage array, agrupadas por (w,h,tipo):
+// todas las capas de una imagen comparten tamaño y formato. Del SSBO queda solo
+// la metadata (w, h, capa, bucket). Ventajas contra el muestreo manual: filtrado
+// bilineal y anisotropico del hardware, conversion sRGB gratis y mipmaps (LOD
+// calculado en el shader con el jacobiano UV<->mundo).
+static const int MAX_TEX_BUCKETS = 8;
+
+struct BucketTex {
+  int w = 0, h = 0, tipo = 0, mips = 1, capas = 0;   // tipo: 0 color sRGB, 1 dato lineal
+  VkImage img = VK_NULL_HANDLE;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  VkImageView view = VK_NULL_HANDLE;
+  std::vector<uint32_t> datos;      // todas las capas y niveles, contiguos
+  std::vector<VkDeviceSize> desp;   // offset de cada (capa, nivel)
+};
+
+static float srgb_lin[256];
+static bool srgb_lin_lista = false;
+
+static void preparar_tabla_srgb() {
+  if (srgb_lin_lista) return;
+  for (int i = 0; i < 256; i++) {
+    float c = (float)i / 255.0f;
+    srgb_lin[i] = (c <= 0.04045f) ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+  }
+  srgb_lin_lista = true;
+}
+
+static uint8_t lineal_srgb8(float v) {
+  v = std::min(1.0f, std::max(0.0f, v));
+  float c = (v <= 0.0031308f) ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+  return (uint8_t)std::min(255.0f, std::max(0.0f, c * 255.0f + 0.5f));
+}
+
+// Cadena de mips con box filter. Las texturas de color se promedian en LINEAL:
+// promediar los bytes sRGB oscurece los bordes y deja bandas en las sombras.
+// Las de dato (normal/rough/metal) se filtran tal cual, sin curva.
+static void generar_mips(const uint32_t *src, int w, int h, bool srgb,
+                         std::vector<std::vector<uint32_t>> &niveles) {
+  niveles.clear();
+  niveles.emplace_back(src, src + (size_t)w * h);
+  if (srgb) preparar_tabla_srgb();
+  int aw = w, ah = h;
+  while (aw > 1 || ah > 1) {
+    int nw = std::max(1, aw / 2), nh = std::max(1, ah / 2);
+    const std::vector<uint32_t> &ant = niveles.back();
+    std::vector<uint32_t> sig((size_t)nw * nh);
+    for (int y = 0; y < nh; y++) {
+      int y0 = (int)((int64_t)y * ah / nh);
+      int y1 = std::max(y0 + 1, (int)((int64_t)(y + 1) * ah / nh));
+      for (int x = 0; x < nw; x++) {
+        int x0 = (int)((int64_t)x * aw / nw);
+        int x1 = std::max(x0 + 1, (int)((int64_t)(x + 1) * aw / nw));
+        float r = 0, g = 0, b = 0;
+        int n = 0;
+        for (int yy = y0; yy < y1; yy++) {
+          for (int xx = x0; xx < x1; xx++) {
+            uint32_t p = ant[(size_t)yy * aw + xx];
+            if (srgb) {
+              r += srgb_lin[p & 255u];
+              g += srgb_lin[(p >> 8) & 255u];
+              b += srgb_lin[(p >> 16) & 255u];
+            } else {
+              r += (float)(p & 255u);
+              g += (float)((p >> 8) & 255u);
+              b += (float)((p >> 16) & 255u);
+            }
+            n++;
+          }
+        }
+        float inv = 1.0f / (float)std::max(1, n);
+        uint32_t q;
+        if (srgb) {
+          q = (uint32_t)lineal_srgb8(r * inv) | ((uint32_t)lineal_srgb8(g * inv) << 8) |
+              ((uint32_t)lineal_srgb8(b * inv) << 16) | (255u << 24);
+        } else {
+          q = (uint32_t)std::min(255.0f, r * inv + 0.5f) |
+              ((uint32_t)std::min(255.0f, g * inv + 0.5f) << 8) |
+              ((uint32_t)std::min(255.0f, b * inv + 0.5f) << 16) | (255u << 24);
+        }
+        sig[(size_t)y * nw + x] = q;
+      }
+    }
+    niveles.push_back(std::move(sig));
+    aw = nw;
+    ah = nh;
+  }
+}
+
+// Bilineal simple sobre bytes codificados: solo para el caso raro de que una
+// escena tenga mas de MAX_TEX_BUCKETS tamaños distintos.
+static void remuestrear(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh) {
+  for (int y = 0; y < dh; y++) {
+    float fy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
+    int y0 = (int)std::floor(fy);
+    float ty = fy - y0;
+    int ya = std::min(sh - 1, std::max(0, y0)), yb = std::min(sh - 1, std::max(0, y0 + 1));
+    for (int x = 0; x < dw; x++) {
+      float fx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
+      int x0 = (int)std::floor(fx);
+      float tx = fx - x0;
+      int xa = std::min(sw - 1, std::max(0, x0)), xb = std::min(sw - 1, std::max(0, x0 + 1));
+      uint32_t p00 = src[(size_t)ya * sw + xa], p10 = src[(size_t)ya * sw + xb];
+      uint32_t p01 = src[(size_t)yb * sw + xa], p11 = src[(size_t)yb * sw + xb];
+      uint32_t q = 0;
+      for (int k = 0; k < 3; k++) {
+        float a = (float)((p00 >> (k * 8)) & 255u), b = (float)((p10 >> (k * 8)) & 255u);
+        float c = (float)((p01 >> (k * 8)) & 255u), d = (float)((p11 >> (k * 8)) & 255u);
+        float v = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+        q |= (uint32_t)std::min(255.0f, std::max(0.0f, v + 0.5f)) << (k * 8);
+      }
+      dst[(size_t)y * dw + x] = q | (255u << 24);
+    }
+  }
+}
+
+static bool crear_blanca(VkCtx &c, VkImageView &vista) {
+  // 1x1 blanca para los bindings de textura que la escena no usa
+  std::vector<uint32_t> pix{0xFFFFFFFFu};
+  std::vector<std::vector<uint32_t>> niveles;
+  generar_mips(pix.data(), 1, 1, false, niveles);
+  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  ci.imageType = VK_IMAGE_TYPE_2D;
+  ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+  ci.extent = {1, 1, 1};
+  ci.mipLevels = 1;
+  ci.arrayLayers = 1;
+  ci.samples = VK_SAMPLE_COUNT_1_BIT;
+  ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  VkImage img = VK_NULL_HANDLE;
+  VK_CHECK(vkCreateImage(c.dev, &ci, nullptr, &img));
+  VkMemoryRequirements req;
+  vkGetImageMemoryRequirements(c.dev, img, &req);
+  VkPhysicalDeviceMemoryProperties props;
+  vkGetPhysicalDeviceMemoryProperties(c.phys, &props);
+  uint32_t tipo = 0;
+  for (uint32_t i = 0; i < props.memoryTypeCount; i++)
+    if ((req.memoryTypeBits & (1u << i)) &&
+        (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { tipo = i; break; }
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = tipo;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  VK_CHECK(vkAllocateMemory(c.dev, &ai, nullptr, &mem));
+  VK_CHECK(vkBindImageMemory(c.dev, img, mem, 0));
+
+  Buffer stg;
+  crear_buffer(c, 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stg);
+  std::memcpy(stg.map, pix.data(), 4);
+  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cbai.commandPool = c.pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  VK_CHECK(vkAllocateCommandBuffers(c.dev, &cbai, &cb));
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cb, &bi);
+  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.image = img;
+  b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &b);
+  VkBufferImageCopy copia{};
+  copia.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  copia.imageExtent = {1, 1, 1};
+  vkCmdCopyBufferToImage(cb, stg.buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copia);
+  b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       0, 0, nullptr, 0, nullptr, 1, &b);
+  vkEndCommandBuffer(cb);
+  VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  sub.commandBufferCount = 1;
+  sub.pCommandBuffers = &cb;
+  vkQueueSubmit(c.cola, 1, &sub, VK_NULL_HANDLE);
+  vkQueueWaitIdle(c.cola);
+  vkFreeCommandBuffers(c.dev, c.pool, 1, &cb);
+  vkDestroyBuffer(c.dev, stg.buf, nullptr);
+  vkFreeMemory(c.dev, stg.mem, nullptr);
+
+  VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+  vci.image = img;
+  vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+  vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VK_CHECK(vkCreateImageView(c.dev, &vci, nullptr, &vista));
+  return true;
+}
+
+// Sube las texturas de la escena a VkImage con cadena de mips. Devuelve, por
+// textura, el bucket y la capa donde quedo (la metadata que lee el shader).
+static bool crear_texturas_vk(VkCtx &c, Scene &s, std::vector<BucketTex> &buckets,
+                              std::vector<int> &bucket_de, std::vector<int> &capa_de) {
+  const int nt = (int)s.tex_metas.size();
+  bucket_de.assign(nt, -1);
+  capa_de.assign(nt, 0);
+  bool con_mips = true;
+  if (const char *e = std::getenv("BTR_TEX_MIP")) con_mips = std::atoi(e) != 0;
+
+  // sampler compartido: trilineal, anisotropico si la GPU lo soporta. Se crea
+  // siempre (aunque la escena no tenga texturas) para que los bindings 14..21
+  // tengan un sampler valido.
+  VkPhysicalDeviceFeatures f{};
+  vkGetPhysicalDeviceFeatures(c.phys, &f);
+  VkPhysicalDeviceProperties pr{};
+  vkGetPhysicalDeviceProperties(c.phys, &pr);
+  VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+  sci.magFilter = VK_FILTER_LINEAR;
+  sci.minFilter = VK_FILTER_LINEAR;
+  sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+  sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+  sci.minLod = 0.0f;
+  sci.maxLod = VK_LOD_CLAMP_NONE;
+  if (f.samplerAnisotropy && !std::getenv("BTR_TEX_ANISO_OFF")) {
+    sci.anisotropyEnable = VK_TRUE;
+    sci.maxAnisotropy = std::min(16.0f, pr.limits.maxSamplerAnisotropy);
+  }
+  VK_CHECK(vkCreateSampler(c.dev, &sci, nullptr, &c.sampler_tex));
+  std::fprintf(stderr, "[tex] sampler: anisotropia %s (max %.0f) trilineal\n",
+               f.samplerAnisotropy ? "si" : "NO", pr.limits.maxSamplerAnisotropy);
+
+  for (int i = 0; i < nt; i++) {
+    const TexMeta &m = s.tex_metas[i];
+    if (m.w <= 0 || m.h <= 0 || s.tex_data.empty()) continue;
+    for (size_t k = 0; k < buckets.size(); k++)
+      if (buckets[k].w == m.w && buckets[k].h == m.h && buckets[k].tipo == m.tipo) {
+        bucket_de[i] = (int)k;
+        break;
+      }
+    if (bucket_de[i] >= 0) continue;
+    if ((int)buckets.size() < MAX_TEX_BUCKETS) {
+      BucketTex nb;
+      nb.w = m.w; nb.h = m.h; nb.tipo = m.tipo;
+      nb.mips = con_mips ? (int)std::floor(std::log2((double)std::max(m.w, m.h))) + 1 : 1;
+      if (nb.mips < 1) nb.mips = 1;
+      if (nb.mips > 16) nb.mips = 16;
+      buckets.push_back(nb);
+      bucket_de[i] = (int)buckets.size() - 1;
+    } else {
+      int mejor = -1;
+      size_t area = 0;
+      for (size_t k = 0; k < buckets.size(); k++)
+        if (buckets[k].tipo == m.tipo && (size_t)buckets[k].w * buckets[k].h > area) {
+          area = (size_t)buckets[k].w * buckets[k].h;
+          mejor = (int)k;
+        }
+      if (mejor >= 0) {
+        bucket_de[i] = mejor;
+        std::fprintf(stderr, "[tex] aviso: %d tamaños distintos (>%d), textura %d reescalada a %dx%d\n",
+                     (int)buckets.size() + 1, MAX_TEX_BUCKETS, i, buckets[mejor].w, buckets[mejor].h);
+      }
+    }
+  }
+
+  // capas + cadena de mips de cada textura
+  for (int i = 0; i < nt; i++) {
+    int bi = bucket_de[i];
+    if (bi < 0) continue;
+    BucketTex &bk = buckets[bi];
+    const TexMeta &m = s.tex_metas[i];
+    const uint32_t *pix = (const uint32_t *)(s.tex_data.data() + m.offset);
+    std::vector<uint32_t> reesc;
+    if (m.w != bk.w || m.h != bk.h) {
+      reesc.resize((size_t)bk.w * bk.h);
+      remuestrear(pix, m.w, m.h, reesc.data(), bk.w, bk.h);
+      pix = reesc.data();
+    }
+    int capa = bk.capas++;
+    capa_de[i] = capa;
+    std::vector<std::vector<uint32_t>> niveles;
+    generar_mips(pix, bk.w, bk.h, bk.tipo == 0, niveles);
+    if (std::getenv("BTR_TEX_DUMP") && i == 0) {
+      for (size_t l = 0; l < niveles.size(); l++) {
+        int lw = std::max(1, bk.w >> l), lh = std::max(1, bk.h >> l);
+        char ruta[256];
+        std::snprintf(ruta, sizeof(ruta), "/tmp/mip_tex0_%02zu.ppm", l);
+        FILE *o = std::fopen(ruta, "wb");
+        if (o) {
+          std::fprintf(o, "P6\n%d %d\n255\n", lw, lh);
+          for (int k = 0; k < lw * lh; k++) {
+            uint32_t p = niveles[l][k];
+            unsigned char c[3] = {(unsigned char)(p & 255u), (unsigned char)((p >> 8) & 255u),
+                                  (unsigned char)((p >> 16) & 255u)};
+            std::fwrite(c, 1, 3, o);
+          }
+          std::fclose(o);
+        }
+      }
+      std::fprintf(stderr, "[tex] dump: %zu niveles de la textura 0 en /tmp/mip_tex0_*.ppm\n",
+                   niveles.size());
+    }
+    if ((int)niveles.size() > bk.mips) niveles.resize(bk.mips);
+    for (size_t l = 0; l < niveles.size(); l++) {
+      bk.desp.push_back((VkDeviceSize)bk.datos.size() * 4);
+      bk.datos.insert(bk.datos.end(), niveles[l].begin(), niveles[l].end());
+    }
+  }
+
+  if (buckets.empty()) return true;
+
+  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cbai.commandPool = c.pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  VK_CHECK(vkAllocateCommandBuffers(c.dev, &cbai, &cb));
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cb, &bi);
+
+  VkPhysicalDeviceMemoryProperties props;
+  vkGetPhysicalDeviceMemoryProperties(c.phys, &props);
+  std::vector<Buffer> staging;
+  for (auto &bk : buckets) {
+    if (bk.capas == 0) continue;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = (bk.tipo == 0) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {(uint32_t)bk.w, (uint32_t)bk.h, 1};
+    ci.mipLevels = (uint32_t)bk.mips;
+    ci.arrayLayers = (uint32_t)bk.capas;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(c.dev, &ci, nullptr, &bk.img));
+
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(c.dev, bk.img, &req);
+    uint32_t tipo = UINT32_MAX;
+    for (uint32_t i = 0; i < props.memoryTypeCount; i++)
+      if ((req.memoryTypeBits & (1u << i)) &&
+          (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { tipo = i; break; }
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = tipo;
+    VK_CHECK(vkAllocateMemory(c.dev, &ai, nullptr, &bk.mem));
+    VK_CHECK(vkBindImageMemory(c.dev, bk.img, bk.mem, 0));
+
+    Buffer stg;
+    crear_buffer(c, (VkDeviceSize)bk.datos.size() * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stg);
+    std::memcpy(stg.map, bk.datos.data(), (size_t)bk.datos.size() * 4);
+    staging.push_back(stg);
+
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = bk.img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)bk.mips, 0, (uint32_t)bk.capas};
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &b);
+
+    for (int capa = 0; capa < bk.capas; capa++) {
+      for (int l = 0; l < bk.mips; l++) {
+        size_t di = (size_t)capa * bk.mips + l;
+        if (di >= bk.desp.size()) break;   // cadena mas corta que lo declarado
+        VkBufferImageCopy copia{};
+        copia.bufferOffset = bk.desp[di];
+        copia.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)l, (uint32_t)capa, 1};
+        copia.imageExtent = {(uint32_t)std::max(1, bk.w >> l), (uint32_t)std::max(1, bk.h >> l), 1};
+        vkCmdCopyBufferToImage(cb, stg.buf, bk.img,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copia);
+      }
+    }
+
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &b);
+
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = bk.img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    vci.format = ci.format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, (uint32_t)bk.mips, 0, (uint32_t)bk.capas};
+    VK_CHECK(vkCreateImageView(c.dev, &vci, nullptr, &bk.view));
+
+    std::fprintf(stderr, "[tex] bucket %dx%d tipo %d: %d capas, %d mips\n",
+                 bk.w, bk.h, bk.tipo, bk.capas, bk.mips);
+  }
+
+  vkEndCommandBuffer(cb);
+  VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  sub.commandBufferCount = 1;
+  sub.pCommandBuffers = &cb;
+  vkQueueSubmit(c.cola, 1, &sub, VK_NULL_HANDLE);
+  vkQueueWaitIdle(c.cola);
+  vkFreeCommandBuffers(c.dev, c.pool, 1, &cb);
+  for (auto &st : staging) {
+    vkDestroyBuffer(c.dev, st.buf, nullptr);
+    vkFreeMemory(c.dev, st.mem, nullptr);
+  }
+  // liberar la copia en RAM de los pixeles: ya estan en las VkImage
+  for (auto &bk : buckets) {
+    std::vector<uint32_t>().swap(bk.datos);
+    std::vector<VkDeviceSize>().swap(bk.desp);
+  }
+  std::vector<float>().swap(s.tex_data);
+  return true;
+}
+
 static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n) {
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.imageType = VK_IMAGE_TYPE_2D;
@@ -776,25 +1194,33 @@ static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n
 }
 
 static bool crear_pipeline(VkCtx &c) {
-  VkDescriptorSetLayoutBinding binds[14]{};
-  for (int i = 0; i < 14; i++) {
+  const int NBUF = 14, NTEX = 8;
+  VkDescriptorSetLayoutBinding binds[NBUF + NTEX]{};
+  for (int i = 0; i < NBUF; i++) {
     binds[i].binding = i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
     binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   }
+  // bindings 14..21: una sampler2DArray por bucket de textura
+  for (int i = 0; i < NTEX; i++) {
+    binds[NBUF + i].binding = NBUF + i;
+    binds[NBUF + i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binds[NBUF + i].descriptorCount = 1;
+    binds[NBUF + i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
 
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 14;
+  li.bindingCount = NBUF + NTEX;
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
-  // 14 bindings reales: si el pool reserva menos, vkUpdateDescriptorSets
-  // escribe fuera de lo asignado (UB). En NVIDIA suele pasar, en Intel/AMD o
-  // con Validation Layers falla al instante.
+  // El pool tiene que igualar el numero de bindings: si reserva menos,
+  // vkUpdateDescriptorSets escribe fuera de lo asignado (UB). En NVIDIA suele
+  // pasar, en Intel/AMD o con Validation Layers falla al instante.
   VkDescriptorPoolSize tamanos[2] = {
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14},
-      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NBUF},
+      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, NTEX}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 1;
   pi.poolSizeCount = 2;
@@ -874,6 +1300,12 @@ static bool iniciar_vulkan(VkCtx &c) {
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
+  // anisotropia de texturas: filtrado a lo largo de la direccion de minificacion
+  VkPhysicalDeviceFeatures disp{};
+  vkGetPhysicalDeviceFeatures(c.phys, &disp);
+  VkPhysicalDeviceFeatures pedidas{};
+  pedidas.samplerAnisotropy = disp.samplerAnisotropy;
+  dci.pEnabledFeatures = &pedidas;
   VK_CHECK(vkCreateDevice(c.phys, &dci, nullptr, &c.dev));
   vkGetDeviceQueue(c.dev, c.familia, 0, &c.cola);
 
@@ -1360,10 +1792,21 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   if (!crear_buffer(c, (size_t)w * h * 5 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
   if (!crear_buffer(c, std::max<size_t>(16 * 4, 16 * 4 * (s.lights.size() * 2 + 1)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luznodos)) return false;
+  // Texturas a VkImage (una imagen array por tamaño/formato, con mips).
+  std::vector<BucketTex> buckets;
+  std::vector<int> bucket_de, capa_de;
+  if (!crear_texturas_vk(c, s, buckets, bucket_de, capa_de)) return false;
+  {
+    size_t texeles = 0;
+    for (auto &bk : buckets) texeles += (size_t)bk.w * bk.h * bk.capas;
+    std::fprintf(stderr, "[tex] %zu texturas en %zu imagenes (%zu texeles nivel 0)\n",
+                 s.tex_metas.size(), buckets.size(), texeles);
+  }
+
   // Un solo SSBO (la iGPU solo expone 11 bindings por stage):
   //   [0, NL)            CDF de potencias
-  //   [NL, NL+nt*4)      metadatos por textura (w, h, offset absoluto, 0)
-  //   [resto]            pixeles RGB
+  //   [NL, NL+nt*4)      metadatos por textura (w, h, capa, bucket)
+  // Los pixeles ya no viven aca: van en las VkImage de arriba.
   {
     std::vector<float> extra;
     extra.resize((size_t)NL, 0.0f);
@@ -1374,14 +1817,13 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       acc += std::max(1e-6f, s.lights[i].power) / suma;
       extra[i] = acc;
     }
-    size_t base_pix = (size_t)NL + s.tex_metas.size() * 4;
     for (size_t i = 0; i < s.tex_metas.size(); i++) {
-      extra.push_back((float)s.tex_metas[i].w);
-      extra.push_back((float)s.tex_metas[i].h);
-      extra.push_back((float)(base_pix + (size_t)s.tex_metas[i].offset));
-      extra.push_back((float)s.tex_metas[i].tipo);
+      bool vale = bucket_de[i] >= 0;
+      extra.push_back(vale ? (float)s.tex_metas[i].w : 0.0f);
+      extra.push_back(vale ? (float)s.tex_metas[i].h : 0.0f);
+      extra.push_back(vale ? (float)capa_de[i] : 0.0f);
+      extra.push_back(vale ? (float)bucket_de[i] : 0.0f);
     }
-    extra.insert(extra.end(), s.tex_data.begin(), s.tex_data.end());
     if (extra.empty()) extra.push_back(0.0f);
     if (!crear_buffer(c, sizeof(float) * extra.size(),
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_extra)) return false;
@@ -1461,8 +1903,11 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // cam2: apertura y foco (BTR8); los env vars mandan para pruebas
     f[28] = std::getenv("BTR_APERTURA") ? (float)std::atof(std::getenv("BTR_APERTURA")) : s.cam_apertura;
     f[29] = std::getenv("BTR_FOCO") ? (float)std::atof(std::getenv("BTR_FOCO")) : s.cam_foco;
+    // cam2.z: clamp de fireflies por muestra (BTR_CLAMP)
     f[30] = std::getenv("BTR_CLAMP") ? (float)std::atof(std::getenv("BTR_CLAMP")) : 64.0f;
-    f[31] = 0.0f;
+    // cam2.w: sesgo de LOD de texturas en octavas (0 = sin sesgo; +1 = un mip
+    // mas borroso). Sirve para calibrar el footprint y para pedir mas nitidez.
+    f[31] = std::getenv("BTR_TEX_LOD") ? (float)std::atof(std::getenv("BTR_TEX_LOD")) : 0.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[32 + i * 72 + k] = s.mats[i].proc[k];
   }
@@ -1588,7 +2033,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                                      {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE},
                                      {b_extra.buf, 0, VK_WHOLE_SIZE}, {b_pos.buf, 0, VK_WHOLE_SIZE},
                                      {b_pases.buf, 0, VK_WHOLE_SIZE}, {b_luznodos.buf, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet escrituras[14]{};
+  VkWriteDescriptorSet escrituras[14 + 8]{};
   for (int i = 0; i < 14; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     escrituras[i].dstSet = c.dset;
@@ -1597,7 +2042,25 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     escrituras[i].pBufferInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(c.dev, 14, escrituras, 0, nullptr);
+  // bindings 14..21: texturas. Los buckets que la escena no usa apuntan a una
+  // 1x1 blanca para que todo binding declarado en el layout tenga descriptor.
+  VkImageView vista_blanca = VK_NULL_HANDLE;
+  crear_blanca(c, vista_blanca);
+  VkDescriptorImageInfo imgs[8]{};
+  for (int i = 0; i < 8; i++) {
+    VkImageView v = vista_blanca;
+    if (i < (int)buckets.size() && buckets[i].view != VK_NULL_HANDLE) v = buckets[i].view;
+    imgs[i].sampler = c.sampler_tex;
+    imgs[i].imageView = v;
+    imgs[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    escrituras[14 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    escrituras[14 + i].dstSet = c.dset;
+    escrituras[14 + i].dstBinding = (uint32_t)(14 + i);
+    escrituras[14 + i].descriptorCount = 1;
+    escrituras[14 + i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    escrituras[14 + i].pImageInfo = &imgs[i];
+  }
+  vkUpdateDescriptorSets(c.dev, 14 + 8, escrituras, 0, nullptr);
 
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cbai.commandPool = c.pool;
