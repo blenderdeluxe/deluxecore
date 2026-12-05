@@ -121,6 +121,29 @@ HARDWARE Y MEDICIONES REALES (no estimaciones)
     5,36 con NEE vs 11,16 sin NEE.
   - Verificaciones contra Cycles ya hechas: coat 1,02-1,03, sheen dentro del
     4%, mallas emisivas 1,9%, Denoiser GPU 8,8x mas rapido que el de CPU.
+  - Denoiser, medido como grano (desviacion contra la mediana 3x3 de la propia
+    imagen, escenas/backroom a 128 spp 480x300): 0,0358 sin denoise, 0,0250 con
+    el filtro unico, 0,0177 al guiar el filtro con la varianza real por pixel
+    (-29%), 0,0164 con jitter gaussiano (-34% en total). La separacion
+    difusa/especular no cambia el ruido pero conserva el reflejo: gradiente
+    0,0315 contra 0,0195 del filtro unico.
+  - OJO al comparar ruido: RMSE contra una referencia de 1024 spp se satura si
+    la referencia tambien tiene grano, y cualquier diferencia de tonemap o de
+    autoexposicion entre las dos imagenes mete errores del 60% que no son bugs.
+
+PERILLAS EN TIEMPO DE RENDER (todas por variable de entorno)
+  Calidad/coste: BTR_BOUNCES, BTR_CLAMP (clamp por muestra, 64),
+  BTR_POR_PASADA. Denoiser: BTR_DENOISE=0, BTR_DENOISE_ITER (5),
+  BTR_DENOISE_JUNTO=1 (un solo filtro, como antes), BTR_DENOISE_VAR=0,
+  BTR_FIREFLY=0 / BTR_FIREFLY_K (3), BTR_DENOISE_CPU=1.
+  Lado BSDF/camara: BTR_ROUGH_MIN (path simplification, 0 = off),
+  BTR_JITTER_GAUSS=0 (vuelve al jitter uniforme), BTR_EMI_GLOSSY (0 = NEE
+  siempre; medido que 0.35 empeora), BTR_ENV_NEE=0 (entorno solo por BSDF).
+  Imagen: BTR_TONEMAP=aces|agx|lineal, BTR_EXPOSURE, BTR_EXPO_MODO=media,
+  BTR_BLOOM / BTR_BLOOM_UMBRAL / BTR_BLOOM_RADIO, BTR_SAT, BTR_HC.
+  Texturas: BTR_TEX_LOD, BTR_TEX_MIP, BTR_TEX_MAX, BTR_TEX_DUMP.
+  Exportador (bpy): BTR_BEVEL / BTR_BEVEL_SEG / BTR_BEVEL_ANG, BTR_ENV_MAX,
+  BTR_TEX_MAX.
 
 REGLAS DEL PROYECTO (respetarlas en cualquier propuesta)
   - Sin dependencias ni librerias nuevas: se aprende la tecnica, no se gana a
@@ -190,6 +213,20 @@ YA CORREGIDO EN ESTA VERSION (no reportar como hallazgo)
     direccion por rebote, para que el MIS no dependa de la CDF de luces.
   - Fireflies: el clamp es por muestra (BTR_CLAMP=64), no por dispatch; con el
     clamp por dispatch el brillo dependia de BTR_POR_PASADA.
+  - build.sh compilaba SOLO vulkan/trace.comp: el denoise.spv y su header
+    estaban congelados y cualquier cambio en denoise.comp se perdia en silencio.
+    Ahora compila los dos shaders y regenera los dos headers.
+  - Denoiser: el peso del a-trous se normaliza por la luminancia del CENTRO, asi
+    que un firefly rechaza a todos sus vecinos y sobrevive al filtro. Hay un
+    prepaso (paso 0) que reemplaza por la mediana del vecindario 3x3.
+  - Light BVH: los triangulos emisivos ya no se tratan como omni (llevan cono de
+    hemisferio por su normal geometrica) y la caja del nodo cubre los tres
+    vertices, no solo v0.
+  - Camara: autoexposicion por media geometrica (log) y bloom con el umbral en
+    unidades de pantalla. AgX se probo como default y se descarto con medicion
+    (lava los colores), ACES sigue por defecto.
+  - Denoiser guiado por la varianza real del render (L y L^2 en el canal w del
+    mismo buffer) y filtrado separado de difusa y especular.
 
 INDICE
 """
