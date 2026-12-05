@@ -1,4 +1,4 @@
-BLENDTRACE v0.8 - motor de render propio con Vulkan
+BLENDTRACE v0.9 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,17 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v0.9
+---------------------
+  - SSS APROXIMADO (transmision difusa), no random walk: el material con
+    Subsurface Weight > 0 recibe luz por detras y la deja pasar con un lobe
+    difuso. Sirve para cera, papel, hojas o piel fina.
+    Medido en una esfera de cera con luz trasera: +14% de luminancia frente
+    a la misma esfera sin SSS (124 vs 109). El efecto es sutil, no es piel.
+  - El formato .btr cambia: cada material lleva ahora 10 floats (se agrego
+    Subsurface Weight al final). Las escenas .btr viejas hay que reexportarlas:
+    blender -b escena.blend --python tools/exportar_btr.py -- salida.btr
 
 Que hay nuevo en v0.8
 ---------------------
@@ -106,6 +117,7 @@ Que soporta
   - Mallas trianguladas con normales suaves.
   - Principled BSDF: color base, metallic, roughness, emision.
   - Metal y dielectrico difuso. GGX con VNDF y compensacion multiscattering.
+  - SSS aproximado por transmision difusa (Subsurface Weight de Blender).
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
@@ -117,7 +129,8 @@ Que NO tiene
     (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
   - Denoiser sin historial temporal (puede suavizar algo en movimiento).
   - Sin vidrio/refraccion, sin animacion, sin instancias, sin displacement,
-    sin espectral, sin causticas. El medio es uno solo y global (no por objeto).
+    sin espectral, sin causticas. Sin random walk SSS (solo transmision difusa).
+    El medio es uno solo y global (no por objeto).
   - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
   - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
   - Sin ReSTIR: no hay reservorios ni reutilizacion entre pixeles/pasadas.

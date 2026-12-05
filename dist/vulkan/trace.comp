@@ -312,11 +312,17 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       float pdf_brdf = D * G1_smith(NoV, a) / max(1e-5, 4.0 * NoV);
       peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
     } else {
-      bsdf = m.base.rgb / PI;
+      bsdf = m.base.rgb / PI * cos_s;
+      // SSS aproximado: la luz que llega por detras atraviesa la superficie
+      if (m.props.z > 0.0) {
+        float cs_t = dot(-n, dir);
+        if (cs_t > 0.0) bsdf += m.base.rgb / PI * cs_t * m.props.z;
+      }
       float pdf_brdf = cos_s / PI;
       peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
     }
-    acum += le * bsdf * cos_s * peso_mis / (p_sel * float(K));
+    vec3 f_cos = (esp ? bsdf * cos_s : bsdf);
+    acum += le * f_cos * peso_mis / (p_sel * float(K));
   }
   return acum;
 }
@@ -464,8 +470,10 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
       peso *= F * G1l * comp;
       d = normalize(Ld);
     } else {
-      d = hemisferio(n, u2.x, u2.y);
-      peso *= m.base.rgb;
+      float pt = clamp(m.props.z, 0.0, 1.0) * 0.5;
+      bool trans = (pt > 0.0) && (rnd(rng) < pt);
+      d = trans ? -hemisferio(-n, u2.x, u2.y) : hemisferio(n, u2.x, u2.y);
+      peso *= m.base.rgb / (trans ? max(pt, 1e-3) : max(1.0 - pt, 1e-3));
     }
     o = p + n * 1e-3;
 

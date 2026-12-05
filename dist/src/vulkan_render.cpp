@@ -30,6 +30,7 @@ struct Material {
   float metallic = 0, rough = 0.5f;
   Vec3 emi{0, 0, 0};
   float emi_pow = 0;
+  float subsurface = 0;
 };
 
 struct Tri {
@@ -83,13 +84,14 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   std::fread(&nm, 4, 1, f);
   s.mats.resize(nm);
   for (uint32_t i = 0; i < nm; i++) {
-    float v[9];
-    if (std::fread(v, 4, 9, f) != 9) break;
+    float v[10];
+    if (std::fread(v, 4, 10, f) != 10) break;
     s.mats[i].base = Vec3(v[0], v[1], v[2]);
     s.mats[i].metallic = v[3];
     s.mats[i].rough = v[4];
     s.mats[i].emi = Vec3(v[5], v[6], v[7]);
     s.mats[i].emi_pow = v[8];
+    s.mats[i].subsurface = v[9];
   }
 
   uint32_t nmallas = 0;
@@ -738,7 +740,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
       float v[12] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
-                     m.metallic, m.rough, 0, 0};
+                     m.metallic, m.rough, m.subsurface, 0};
       for (int k = 0; k < 12; k++) p[i * 12 + k] = v[k];
     }
   }

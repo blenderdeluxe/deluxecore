@@ -9,7 +9,7 @@ Formato (little endian):
     u32 ancho, u32 alto, u32 muestras, u32 rebotes
     camara: 3f pos, 3f target, 3f up, f fov_y_grados
     mundo:  3f color, f fuerza
-    materiales u32; c/u: 3f base, f metallic, f roughness, 3f emision, f fuerza
+    materiales u32; c/u: 3f base, f metallic, f roughness, 3f emision, f fuerza, f subsurface
     mallas u32; c/u: u32 nverts, verts(3f pos, 3f normal), u32 ntris, tris(3u32 idx, u32 mat)
     luces u32; c/u: u32 tipo(0=area,1=punto,2=sol), 3f pos, 3f dir, 3f color,
                     f potencia, f tamano, f angulo
@@ -66,6 +66,7 @@ def material_de(mat):
     rough = 0.5
     emision = (0.0, 0.0, 0.0)
     fuerza = 0.0
+    subsurface = 0.0
     if mat and mat.use_nodes:
         bsdf = None
         for n in mat.node_tree.nodes:
@@ -81,7 +82,10 @@ def material_de(mat):
                 emision = color_nodo(em, (0, 0, 0))
             e = bsdf.inputs.get("Emission Strength")
             fuerza = e.default_value if e else 0.0
-    return base, metallic, rough, emision, fuerza
+            ss = bsdf.inputs.get("Subsurface Weight")
+            if ss:
+                subsurface = ss.default_value
+    return base, metallic, rough, emision, fuerza, subsurface
 
 
 def main():
@@ -197,12 +201,13 @@ def main():
 
         f.write(struct.pack("<I", len(mats)))
         for mat in mats:
-            base, met, rough, emi, fuerza = material_de(mat)
+            base, met, rough, emi, fuerza, sss = material_de(mat)
             f.write(struct.pack("<3f", *base))
             f.write(struct.pack("<f", met))
             f.write(struct.pack("<f", rough))
             f.write(struct.pack("<3f", *emi))
             f.write(struct.pack("<f", fuerza))
+            f.write(struct.pack("<f", sss))
 
         f.write(struct.pack("<I", len(mallas)))
         for verts, tris in mallas:
