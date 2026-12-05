@@ -1461,7 +1461,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // cam2: apertura y foco (BTR8); los env vars mandan para pruebas
     f[28] = std::getenv("BTR_APERTURA") ? (float)std::atof(std::getenv("BTR_APERTURA")) : s.cam_apertura;
     f[29] = std::getenv("BTR_FOCO") ? (float)std::atof(std::getenv("BTR_FOCO")) : s.cam_foco;
-    f[30] = 0.0f; f[31] = 0.0f;
+    f[30] = std::getenv("BTR_CLAMP") ? (float)std::atof(std::getenv("BTR_CLAMP")) : 64.0f;
+    f[31] = 0.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[32 + i * 72 + k] = s.mats[i].proc[k];
   }

@@ -1207,7 +1207,29 @@ void main() {
       vec3 objetivo = params.camPos.xyz + dir * (foco / max(0.05, dot(dir, fw)));
       dir = normalize(objetivo - origen);
     }
+    Pases antes = pases_px;
     color += traza(origen, dir, px, int(semilla_base) + s * 7919, pases_px);
+    // Clamp de fireflies POR MUESTRA: si se aplica a la suma de las 4 muestras
+    // del dispatch, el brillo depende de BTR_POR_PASADA (medido: 4x con pp=4).
+    Pases d;
+    d.dif_dir = pases_px.dif_dir - antes.dif_dir;
+    d.dif_ind = pases_px.dif_ind - antes.dif_ind;
+    d.esp_dir = pases_px.esp_dir - antes.esp_dir;
+    d.esp_ind = pases_px.esp_ind - antes.esp_ind;
+    d.emi = pases_px.emi - antes.emi;
+    vec3 tot = d.dif_dir + d.dif_ind + d.esp_dir + d.esp_ind + d.emi;
+    float lum_m = dot(tot, vec3(0.2126, 0.7152, 0.0722));
+    float lim = params.cam2.z > 0.0 ? params.cam2.z : 64.0;
+    float esc_m = 1.0;
+    if (!(lum_m >= 0.0) || isinf(lum_m)) esc_m = 0.0;
+    else if (lum_m > lim) esc_m = lim / lum_m;
+    if (esc_m < 1.0) {
+      pases_px.dif_dir = antes.dif_dir + d.dif_dir * esc_m;
+      pases_px.dif_ind = antes.dif_ind + d.dif_ind * esc_m;
+      pases_px.esp_dir = antes.esp_dir + d.esp_dir * esc_m;
+      pases_px.esp_ind = antes.esp_ind + d.esp_ind * esc_m;
+      pases_px.emi = antes.emi + d.emi * esc_m;
+    }
   }
 
   // El beauty se reconstruye sumando los cinco pases.
@@ -1215,16 +1237,12 @@ void main() {
           pases_px.esp_ind + pases_px.emi;
 
   int i = px.y * int(params.dims.x) + px.x;
-  // clamp de fireflies y proteccion contra NaN/Inf: un solo path anomalo
-  // arruina el pixel y el tonemap lo pinta blanco.
+  // El clamp ya se hizo por muestra arriba; aca solo queda cubrir el NaN raro.
   float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
   float esc = 1.0;
   if (!(lum >= 0.0) || isinf(lum)) {
     color = vec3(0.0);
     esc = 0.0;
-  } else if (lum > 16.0) {
-    esc = 16.0 / lum;
-    color *= esc;
   }
   salida[i] += vec4(color, 0.0);
   // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
