@@ -631,7 +631,7 @@ def main():
 
     temporal = salida + ".tmp"
     with open(temporal, "wb") as f:
-        f.write(b"BTR7")
+        f.write(b"BTR8")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -642,6 +642,18 @@ def main():
         f.write(struct.pack("<3f", up_prev.x, up_prev.y, up_prev.z))
         f.write(struct.pack("<3f", *mundo))
         f.write(struct.pack("<f", fuerza_mundo))
+        # BTR8: camara de lente delgada (radio del diafragma y distancia de foco)
+        dof = cam.data.dof
+        apertura, foco = 0.0, 5.0
+        if getattr(dof, "use_dof", False):
+            fstop = max(0.5, float(dof.aperture_fstop))
+            apertura = 0.5 * (float(cam.data.lens) / 1000.0) / fstop
+            foco = float(dof.focus_distance)
+            if dof.focus_object is not None and getattr(dof.focus_object, "type", "") == "MESH":
+                d = (dof.focus_object.matrix_world.translation - pos).length
+                if d > 0.01:
+                    foco = d
+        f.write(struct.pack("<2f", apertura, max(0.05, foco)))
 
         for mat in mats:
             nm = normal_de(mat)

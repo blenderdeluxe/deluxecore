@@ -86,6 +86,8 @@ struct Scene {
   Vec3 world{0.05f, 0.05f, 0.06f};
   float world_pow = 1;
   std::vector<Material> mats;
+  float cam_apertura = 0.0f;   // radio del diafragma en metros (BTR8)
+  float cam_foco = 5.0f;       // distancia de foco en metros (BTR8)
   std::vector<Tri> tris;
   std::vector<Light> lights;
   std::vector<float> tex_data;
@@ -123,6 +125,13 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   if (std::fread(mundo, 4, 4, f) != 4) { std::fclose(f); error = "mundo corto"; return false; }
   s.world = Vec3(mundo[0], mundo[1], mundo[2]);
   s.world_pow = mundo[3];
+  // BTR8: apertura del diafragma y distancia de foco
+  if (magic[3] >= '8') {
+    float dof[2] = {0.0f, 5.0f};
+    if (std::fread(dof, 4, 2, f) != 2) { std::fclose(f); error = "bloque de camara corto"; return false; }
+    s.cam_apertura = dof[0];
+    s.cam_foco = dof[1] > 0.01f ? dof[1] : 5.0f;
+  }
 
   uint32_t nm = 0;
   std::fread(&nm, 4, 1, f);
@@ -1411,8 +1420,12 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     f[26] = std::getenv("BTR_NOCOMP") ? -777.0f
             : (std::getenv("BTR_FOG_G") ? (float)std::atof(std::getenv("BTR_FOG_G")) : 0.0f);
     f[27] = std::getenv("BTR_FOG_H") ? (float)std::atof(std::getenv("BTR_FOG_H")) : 0.0f;
+    // cam2: apertura y foco (BTR8); los env vars mandan para pruebas
+    f[28] = std::getenv("BTR_APERTURA") ? (float)std::atof(std::getenv("BTR_APERTURA")) : s.cam_apertura;
+    f[29] = std::getenv("BTR_FOCO") ? (float)std::atof(std::getenv("BTR_FOCO")) : s.cam_foco;
+    f[30] = 0.0f; f[31] = 0.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
-      for (int k = 0; k < 72; k++) f[28 + i * 72 + k] = s.mats[i].proc[k];
+      for (int k = 0; k < 72; k++) f[32 + i * 72 + k] = s.mats[i].proc[k];
   }
 
   // ---- Light BVH: hojas = luces, agrupadas por mediana en el eje mayor ----

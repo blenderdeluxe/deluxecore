@@ -17,6 +17,7 @@ struct Params {
   vec4 camTarget;
   vec4 camUp;     // xyz up, w = fov
   vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
+  vec4 cam2;      // x = radio de apertura (m), y = distancia de foco (m)
   vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
 };
 
@@ -1160,6 +1161,8 @@ void main() {
 
   vec3 color = vec3(0);
   uint semilla_base = params.counts.w;
+  float apertura = params.cam2.x;
+  float foco = max(0.05, params.cam2.y);
 
   Pases pases_px = Pases(vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
   for (int s = 0; s < int(params.dims.z); s++) {
@@ -1169,7 +1172,16 @@ void main() {
     float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
     float sy = (1.0 - 2.0 * uv.y) * mitad;
     vec3 dir = normalize(fw + rt * sx + up * sy);
-    color += traza(params.camPos.xyz, dir, px, int(semilla_base) + s * 7919, pases_px);
+    // Camara de lente delgada: el rayo sale del diafragma y apunta al plano
+    // de foco. Con apertura 0 queda la pinhole de siempre.
+    vec3 origen = params.camPos.xyz;
+    if (apertura > 1e-6) {
+      vec2 disco = sample_disk(bn(px, 6, s)) * apertura;
+      origen += rt * disco.x + up * disco.y;
+      vec3 objetivo = params.camPos.xyz + dir * (foco / max(0.05, dot(dir, fw)));
+      dir = normalize(objetivo - origen);
+    }
+    color += traza(origen, dir, px, int(semilla_base) + s * 7919, pases_px);
   }
 
   // El beauty se reconstruye sumando los cinco pases.
