@@ -123,10 +123,10 @@ HARDWARE Y MEDICIONES REALES (no estimaciones)
     4%, mallas emisivas 1,9%, Denoiser GPU 8,8x mas rapido que el de CPU.
   - Denoiser, medido como grano (desviacion contra la mediana 3x3 de la propia
     imagen, escenas/backroom a 128 spp 480x300): 0,0358 sin denoise, 0,0250 con
-    el filtro unico, 0,0177 al guiar el filtro con la varianza real por pixel
-    (-29%), 0,0164 con jitter gaussiano (-34% en total). La separacion
-    difusa/especular no cambia el ruido pero conserva el reflejo: gradiente
-    0,0315 contra 0,0195 del filtro unico.
+    el filtro unico y **0,0074** con la varianza real por pixel bien acumulada
+    + prepaso anti-firefly con umbral en lineal + jitter gaussiano (-70%). La
+    separacion difusa/especular no cambia el ruido pero conserva el reflejo:
+    gradiente 0,0315 contra 0,0195 del filtro unico.
   - OJO al comparar ruido: RMSE contra una referencia de 1024 spp se satura si
     la referencia tambien tiene grano, y cualquier diferencia de tonemap o de
     autoexposicion entre las dos imagenes mete errores del 60% que no son bugs.
@@ -226,9 +226,18 @@ YA CORREGIDO EN ESTA VERSION (no reportar como hallazgo)
     unidades de pantalla. AgX se probo como default y se descarto con medicion
     (lava los colores), ACES sigue por defecto.
   - Denoiser guiado por la varianza real del render (L y L^2 en el canal w del
-    mismo buffer) y filtrado separado de difusa y especular.
+    mismo buffer) y filtrado separado de difusa y especular. La L^2 se acumula
+    POR MUESTRA: al principio se elevaba al cuadrado la suma del lote de 4 y el
+    coeficiente de variacion salia 1.73 constante en toda la imagen (el filtro
+    no medía nada y filtraba 2.7x de mas en todas partes).
+  - Prepaso anti-firefly: el umbral absoluto es 1e-4 (en lineal las paredes
+    valen 0.005-0.02; con +0.1 un firefly de 0.09 pasaba intacto). La emision
+    no pasa por el filtro especular (se suma al final) para no comerse el borde
+    de las luces.
 
 INDICE
+El primer archivo es README.md: requisitos, build, uso, formato .btr, perillas,
+verificacion contra Cycles y limitaciones. Despues viene el codigo.
 """
 
 
