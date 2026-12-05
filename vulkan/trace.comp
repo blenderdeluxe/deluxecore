@@ -6,7 +6,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
-struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex; };
+struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex;
+             vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; };
 struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
@@ -574,6 +575,74 @@ struct Pases {
   vec3 emi;
 };
 
+// ---------------------------------------------------------------- sheen
+// Lobe de sheen segun Zeltner, Burley y Chiang (SIGGRAPH 2022): una capa
+// volumetrica de fibras alineadas con la normal, aproximada por una LTC.
+// La tabla de 32x32 (rugosidad x cos(theta_i)) trae (transformA, transformB,
+// albedo) y viaja detras del blue noise en el mismo SSBO.
+const int SHEEN_RES = 32;
+const int SHEEN_OFF = 64 * 64;   // en uints: 64*64 texeles de 4 bytes
+
+vec3 sheen_tab(int i) {
+  int b = SHEEN_OFF + i * 3;
+  return vec3(uintBitsToFloat(blue_datos[b]),
+              uintBitsToFloat(blue_datos[b + 1]),
+              uintBitsToFloat(blue_datos[b + 2]));
+}
+
+// filas = rugosidad, columnas = mu; interpolacion bilineal como Blender
+vec3 sheen_params(float mu, float rough) {
+  float x = clamp(mu, 0.0, 1.0) * float(SHEEN_RES - 1);
+  float y = clamp(rough, 0.0, 1.0) * float(SHEEN_RES - 1);
+  int x0 = int(floor(x)), y0 = int(floor(y));
+  int x1 = min(x0 + 1, SHEEN_RES - 1), y1 = min(y0 + 1, SHEEN_RES - 1);
+  float tx = x - float(x0), ty = y - float(y0);
+  vec3 a0 = mix(sheen_tab(y0 * SHEEN_RES + x0), sheen_tab(y0 * SHEEN_RES + x1), tx);
+  vec3 a1 = mix(sheen_tab(y1 * SHEEN_RES + x0), sheen_tab(y1 * SHEEN_RES + x1), tx);
+  return mix(a0, a1, ty);
+}
+
+// marco local con la direccion de VISTA como eje (asi lo hace Blender)
+void sheen_base(vec3 n, vec3 v, out vec3 T, out vec3 B) {
+  vec3 t = v - n * dot(n, v);
+  float l = length(t);
+  if (l < 1e-6) t = abs(n.z) < 0.9 ? normalize(cross(n, vec3(0, 0, 1))) : normalize(cross(n, vec3(1, 0, 0)));
+  else t /= l;
+  T = t;
+  B = cross(n, T);
+}
+
+// BRDF*cos (que es tambien la pdf del lobe) para la direccion de luz L
+float sheen_eval(vec3 n, vec3 V, vec3 L, float rough) {
+  vec3 T, B;
+  sheen_base(n, V, T, B);
+  vec3 o = vec3(dot(L, T), dot(L, B), dot(L, n));
+  vec3 p = sheen_params(max(dot(n, V), 0.0), rough);
+  float a = p.x, b = p.y;
+  float lenSqr = pow(a * o.x + b * o.z, 2.0) + pow(a * o.y, 2.0) + pow(o.z, 2.0);
+  float val = (1.0 / PI) * max(o.z, 0.0) * pow(a / max(lenSqr, 1e-8), 2.0);
+  return val * p.z;
+}
+
+vec2 sample_disk(vec2 u) {
+  float r = sqrt(clamp(u.x, 0.0, 1.0));
+  float ang = 2.0 * PI * u.y;
+  return vec2(r * cos(ang), r * sin(ang));
+}
+
+// muestrea el lobe de sheen; devuelve la direccion y el peso peso_brdf (tint*alb*weight)
+vec3 sheen_sample(vec3 n, vec3 V, float rough, vec2 u, out float factor) {
+  vec3 T, B;
+  sheen_base(n, V, T, B);
+  vec3 p = sheen_params(max(dot(n, V), 0.0), rough);
+  float a = p.x, b = p.y;
+  vec2 disk = sample_disk(u);
+  float diskZ = sqrt(max(0.0, 1.0 - dot(disk, disk)));
+  vec3 lo = normalize(vec3(disk.x - diskZ * b, disk.y, diskZ * a));
+  factor = p.z;                       // f*cos/pdf = albedo (la LTC ya es pdf)
+  return normalize(T * lo.x + B * lo.y + n * lo.z);
+}
+
 vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb,
                  vec3 alb, float rough, out vec3 esp_out) {
   vec3 acum = vec3(0);
@@ -678,6 +747,28 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       esp_t = D * G1v * G1l2 * F / (4.0 * NoV * max(1e-4, cos_s)) * cos_s;
       float pdf_esp = D * G1_smith(NoV, a2) / (4.0 * NoV);
       w_esp = 1.0;
+      // --- coat y sheen (BTR7) ---
+      // El coat es una capa dielectrica encima: refleja su parte (F) y deja
+      // pasar (1-F) a la base; el sheen es el lobe de fibras de la tela.
+      float aten = 1.0;
+      vec3 coat_t = vec3(0.0);
+      if (m.coat.x > 1e-4) {
+        float iorc = max(1.001, m.coat.z);
+        float NoV = max(1e-4, dot(n, V));
+        float ac = max(0.02, m.coat.y * m.coat.y);
+        vec3 Hc = normalize(V + dir);
+        float NoHc = max(0.0, dot(n, Hc));
+        float VoHc = max(0.0, dot(V, Hc));
+        float Fc = fresnel_diel(VoHc, 1.0 / iorc);
+        coat_t = m.ctint.rgb * (m.coat.x * D_ggx(NoHc, ac) * G1_smith(NoV, ac) *
+                                G1_smith(cos_s, ac) * Fc / (4.0 * NoV * max(1e-4, cos_s)) * cos_s);
+        aten = clamp(1.0 - m.coat.x * fresnel_diel(NoV, 1.0 / iorc), 0.0, 1.0);
+      }
+      float sheen_t = 0.0;
+      if (m.sheen.x > 1e-4)
+        sheen_t = m.sheen.x * sheen_eval(n, V, dir, clamp(m.sheen.y, 0.02, 1.0));
+      dif = dif * aten + m.stint.rgb * (sheen_t * aten);
+      esp_t = esp_t * aten + coat_t;
       bsdf = dif * w_dif + esp_t * w_esp;
       peso_mis = 1.0;
     }
@@ -934,26 +1025,55 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         // (nivel 0.5 -> 0.04, el valor tipico del Principled).
         float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
         float F0 = 0.08 * nivel;
-        if (rnd(rng) < 0.5) {
-          vec3 V = -d;
+        vec3 V0 = -d;
+        float NoV0 = max(1e-4, dot(n, V0));
+        float aten = 1.0;
+        if (m.coat.x > 1e-4)
+          aten = clamp(1.0 - m.coat.x * fresnel_diel(NoV0, 1.0 / max(1.001, m.coat.z)), 0.0, 1.0);
+        // Reparto de probabilidad entre los cuatro lobes del Principled.
+        float psh = clamp(m.sheen.x, 0.0, 1.0) * 0.5;
+        float pco = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+        float pr = max(0.05, 1.0 - psh - pco);
+        float rr = rnd(rng);
+        if (rr < psh) {
+          // sheen: muestreo exacto por LTC (f*cos/pdf = albedo)
+          float fac;
+          vec3 ldir = sheen_sample(n, V0, clamp(m.sheen.y, 0.02, 1.0), u2, fac);
+          peso *= m.stint.rgb * (m.sheen.x * fac * aten) / psh;
+          d = ldir;
+        } else if (rr < psh + pco) {
+          // coat: GGX dielectrico con su propio IOR y rugosidad
+          float ac = max(0.02, m.coat.y * m.coat.y);
           vec3 bt, bb;
           base_local(n, bt, bb);
-          vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, n));
+          vec3 Vl = vec3(dot(V0, bt), dot(V0, bb), dot(V0, n));
+          vec3 Hl = sample_vndf(Vl, ac, u2);
+          vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
+          vec3 Ld = reflect(-V0, H);
+          float NoL = dot(n, Ld);
+          if (NoL <= 0.0) break;
+          float Fc = fresnel_diel(max(0.0, dot(V0, H)), 1.0 / max(1.001, m.coat.z));
+          peso *= m.ctint.rgb * (m.coat.x * Fc * G1_smith(NoL, ac)) / pco;
+          d = normalize(Ld);
+        } else if (rnd(rng) < 0.5) {
+          vec3 bt, bb;
+          base_local(n, bt, bb);
+          vec3 Vl = vec3(dot(V0, bt), dot(V0, bb), dot(V0, n));
           float a2 = max(0.02, rough * rough);
           vec3 Hl = sample_vndf(Vl, a2, u2);
           vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
-          vec3 Ld = reflect(-V, H);
+          vec3 Ld = reflect(-V0, H);
           float NoL = dot(n, Ld);
           if (NoL <= 0.0) break;
-          float NoV = max(1e-4, dot(n, V));
-          float VoH = max(0.0, dot(V, H));
+          float NoV = max(1e-4, dot(n, V0));
+          float VoH = max(0.0, dot(V0, H));
           vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
           float G1l = G1_smith(NoL, a2);
-          peso *= 2.0 * F * G1l;
+          peso *= (2.0 / pr) * F * G1l * aten;
           d = normalize(Ld);
         } else {
           d = hemisferio(n, u2.x, u2.y);
-          peso *= 2.0 * alb * (1.0 - F0);
+          peso *= (2.0 / pr) * alb * (1.0 - F0) * aten;
         }
       }
     }

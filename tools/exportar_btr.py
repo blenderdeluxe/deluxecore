@@ -72,6 +72,9 @@ def material_de(mat):
     transmision = 0.0
     ior = 1.45
     spec_level = 0.5
+    # Coat y sheen del Principled: capa dielectrica encima y lobe de fibras.
+    coat_w, coat_rough, coat_ior, coat_tint = 0.0, 0.03, 1.5, (1.0, 1.0, 1.0)
+    sheen_w, sheen_rough, sheen_tint = 0.0, 0.5, (1.0, 1.0, 1.0)
     if mat and mat.use_nodes:
         bsdf = None
         for n in mat.node_tree.nodes:
@@ -105,7 +108,29 @@ def material_de(mat):
             sl = bsdf.inputs.get("Specular IOR Level")
             if sl:
                 spec_level = sl.default_value
-    return base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior, spec_level
+            cw = bsdf.inputs.get("Coat Weight")
+            if cw:
+                coat_w = cw.default_value
+            cr = bsdf.inputs.get("Coat Roughness")
+            if cr:
+                coat_rough = cr.default_value
+            ci = bsdf.inputs.get("Coat IOR")
+            if ci:
+                coat_ior = ci.default_value
+            ct = bsdf.inputs.get("Coat Tint")
+            if ct:
+                coat_tint = color_nodo(ct, (1, 1, 1))
+            sw = bsdf.inputs.get("Sheen Weight")
+            if sw:
+                sheen_w = sw.default_value
+            sr2 = bsdf.inputs.get("Sheen Roughness")
+            if sr2:
+                sheen_rough = sr2.default_value
+            st = bsdf.inputs.get("Sheen Tint")
+            if st:
+                sheen_tint = color_nodo(st, (1, 1, 1))
+    return (base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior, spec_level,
+            coat_w, coat_rough, coat_ior, coat_tint, sheen_w, sheen_rough, sheen_tint)
 
 
 
@@ -593,7 +618,7 @@ def main():
 
     temporal = salida + ".tmp"
     with open(temporal, "wb") as f:
-        f.write(b"BTR6")
+        f.write(b"BTR7")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -640,7 +665,8 @@ def main():
 
         f.write(struct.pack("<I", len(mats)))
         for mat in mats:
-            base, met, rough, emi, fuerza, sss, radio, transmision, ior, spec_level = material_de(mat)
+            base, met, rough, emi, fuerza, sss, radio, transmision, ior, spec_level, \
+                coat_w, coat_rough, coat_ior, coat_tint, sheen_w, sheen_rough, sheen_tint = material_de(mat)
             img = textura_de(mat)
             ti = tex_indice.get(img.name, -1) if img else -1
             if ti >= 0:
@@ -661,6 +687,11 @@ def main():
             f.write(struct.pack("<f", transmision))
             f.write(struct.pack("<f", ior))
             f.write(struct.pack("<f", spec_level))
+            # BTR7: coat (capa dielectrica) y sheen (fibras, LTC Zeltner 2022)
+            f.write(struct.pack("<3f", coat_w, coat_rough, coat_ior))
+            f.write(struct.pack("<3f", *coat_tint))
+            f.write(struct.pack("<2f", sheen_w, sheen_rough))
+            f.write(struct.pack("<3f", *sheen_tint))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))

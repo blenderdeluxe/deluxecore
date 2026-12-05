@@ -25,6 +25,7 @@
 #include "png.h"
 #include "shader_spv.h"
 #include "denoise_spv.h"
+#include "ltc_sheen.h"
 
 namespace fs = std::filesystem;
 
@@ -47,6 +48,11 @@ struct Material {
   float transmision = 0.0f;
   float ior = 1.45f;
   float spec_level = 0.5f;
+  // BTR7: capa de coat (dielectrico encima) y sheen (fibras)
+  float coat_w = 0.0f, coat_rough = 0.03f, coat_ior = 1.5f;
+  Vec3 coat_tint{1, 1, 1};
+  float sheen_w = 0.0f, sheen_rough = 0.5f;
+  Vec3 sheen_tint{1, 1, 1};
   int textura = -1;
   int normal_tex = -1;
   int rough_tex = -1;
@@ -124,6 +130,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   for (uint32_t i = 0; i < nm; i++) {
     float v[14];
     if (std::fread(v, 4, 14, f) != 14) break;
+    // BTR7: coat y sheen van entre los floats del material y los indices
+    float cy[11] = {0};
+    if (magic[3] >= '7' && std::fread(cy, 4, 11, f) != 11) { error = "bloque de materiales truncado"; return false; }
     int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
     if (std::fread(&tex_idx, 4, 1, f) != 1) break;
     if (std::fread(&nrm_idx, 4, 1, f) != 1) break;
@@ -139,6 +148,10 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].transmision = v[11];
     s.mats[i].ior = v[12];
     s.mats[i].spec_level = v[13];
+    s.mats[i].coat_w = cy[0]; s.mats[i].coat_rough = cy[1]; s.mats[i].coat_ior = cy[2];
+    s.mats[i].coat_tint = Vec3(cy[3], cy[4], cy[5]);
+    s.mats[i].sheen_w = cy[6]; s.mats[i].sheen_rough = cy[7];
+    s.mats[i].sheen_tint = Vec3(cy[8], cy[9], cy[10]);
     s.mats[i].textura = tex_idx;
     s.mats[i].normal_tex = nrm_idx;
     s.mats[i].rough_tex = r_idx;
@@ -1274,6 +1287,12 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   // blue noise 64x64 con 8 candidatos
   std::printf("Generando blue noise (Mitchell's best candidate)...\n");
   std::vector<uint8_t> blue = generar_blue_noise(64, 8, 12345);
+  // La tabla LTC del sheen viaja detras del blue noise en el mismo SSBO: son
+  // 32*32*3 floats que el shader lee con uintBitsToFloat. Evita un binding
+  // mas (la iGPU solo expone 11 storage buffers por stage).
+  const size_t blue_datos = blue.size();
+  blue.resize(blue_datos + sizeof(ltc_sheen_tab), 0);
+  std::memcpy(blue.data() + blue_datos, ltc_sheen_tab, sizeof(ltc_sheen_tab));
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
@@ -1284,7 +1303,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 32 * s.mats.size()),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 48 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
@@ -1353,14 +1372,19 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float *p = (float *)b_mats.map;
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
-      float v[32] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+      float v[48] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
                      m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, 0, 0, 0,
                      (float)m.normal_tex, 0, 0, 0,
                      (float)m.rough_tex, 0, 0, 0,
-                     (float)m.metal_tex, 0, 0, 0};
-      for (int k = 0; k < 32; k++) p[i * 32 + k] = v[k];
+                     (float)m.metal_tex, 0, 0, 0,
+                     // BTR7: coat y sheen (4 vec4 mas)
+                     m.coat_w, m.coat_rough, m.coat_ior, 0,
+                     m.coat_tint.x, m.coat_tint.y, m.coat_tint.z, 0,
+                     m.sheen_w, m.sheen_rough, 0, 0,
+                     m.sheen_tint.x, m.sheen_tint.y, m.sheen_tint.z, 0};
+      for (int k = 0; k < 48; k++) p[i * 48 + k] = v[k];
     }
   }
   for (int i = 0; i < NL; i++) {
