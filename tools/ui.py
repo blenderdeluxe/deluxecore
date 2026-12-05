@@ -194,7 +194,7 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px
 </div>
 <script>
 const $ = id => document.getElementById(id);
-let ocupado = false, t0 = 0;
+let ocupado = false, t0 = 0, eligio = false;
 
 function pintarEscenas(lista){
   const sel = $('escena');
@@ -209,6 +209,7 @@ function pintarEscenas(lista){
 async function cargarEscenas(){
   const r = await fetch('/api/escenas'); pintarEscenas(await r.json());
 }
+$('escena').addEventListener('change', () => { eligio = true; });
 $('archivo').addEventListener('change', async ev => {
   const f = ev.target.files[0]; if (!f) return;
   const r = await fetch('/api/subir?nombre=' + encodeURIComponent(f.name), {method:'POST', body: f});
@@ -223,7 +224,7 @@ $('render').addEventListener('click', async () => {
   if (ocupado) return;
   const escena = $('escena').value;
   if (!escena){ alert('Elige una escena .blend'); return; }
-  ocupado = true; t0 = Date.now();
+  ocupado = true; t0 = Date.now(); eligio = false;
   $('render').disabled = true; $('img').style.display = 'none';
   $('pista').style.display = 'block'; $('pista').textContent = 'Preparando…';
   $('log').textContent = '';
@@ -234,7 +235,7 @@ async function refrescar(){
   try{
     const e = await (await fetch('/api/estado')).json();
     $('log').textContent = e.log || '';
-    if (e.escena && $('escena').value !== e.escena &&
+    if (!eligio && e.escena && $('escena').value !== e.escena &&
         [...$('escena').options].some(o => o.value === e.escena)) {
       $('escena').value = e.escena;
     }
@@ -252,7 +253,7 @@ async function refrescar(){
       }
       img.style.display = 'block'; $('pista').style.display = 'none';
       $('tiempo').textContent = (e.fin - e.inicio).toFixed(1) + ' s';
-      if (ocupado){ ocupado = false; $('render').disabled = false; }
+      if (ocupado){ ocupado = false; eligio = false; $('render').disabled = false; }
     }
     if (e.fase === 'error' && ocupado){ ocupado = false; $('render').disabled = false;
       $('pista').style.display = 'block'; $('pista').textContent = e.error || 'Error'; }
