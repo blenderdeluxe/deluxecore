@@ -1712,8 +1712,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     }
   }
   {
-    float bloom = std::getenv("BTR_BLOOM") ? (float)std::atof(std::getenv("BTR_BLOOM")) : 0.25f;
-    float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 1.0f;
+    float bloom = std::getenv("BTR_BLOOM") ? (float)std::atof(std::getenv("BTR_BLOOM")) : 0.0f;
+    float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 2.0f;
     float rad = std::getenv("BTR_BLOOM_RADIO") ? (float)std::atof(std::getenv("BTR_BLOOM_RADIO")) : 3.0f;
     aplicar_bloom(hdr, w, h, bloom, umb, rad);
   }

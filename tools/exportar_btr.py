@@ -21,7 +21,7 @@ import math
 
 # Tope de resolucion al hornear una textura en el .btr. Las de ambientcg suelen
 # venir a 2048: recortarlas a 1024 era la mitad del detalle que se perdia.
-TEX_MAX = int(os.environ.get("BTR_TEX_MAX", "2048"))
+TEX_MAX = int(os.environ.get("BTR_TEX_MAX", "8192"))
 
 import bpy
 from mathutils import Vector

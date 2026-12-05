@@ -148,6 +148,11 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
   const char *hc_env = std::getenv("BTR_HC");
   float hc = hc_env ? (float)std::atof(hc_env) : 0.0f;   // 0 = apagado
 
+  // Saturacion (1.0 = neutra). Se aplica en lineal, antes del tonemap, para
+  // que el ACES/AgX no la vuelva a lavar.
+  const char *sat_env = std::getenv("BTR_SAT");
+  float sat = sat_env ? (float)std::atof(sat_env) : 1.0f;
+
   const char *tm = std::getenv("BTR_TONEMAP");
   bool usar_agx = tm && std::string(tm) == "agx";
   if (usar_agx) std::printf("Tone mapping: AgX\n");
@@ -156,6 +161,12 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
     float rr = hdr[i * canales] * expo;
     float gg = hdr[i * canales + 1] * expo;
     float bb = hdr[i * canales + 2] * expo;
+    if (sat > 0.01f && sat != 1.0f) {
+      float L = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
+      rr = L + (rr - L) * sat;
+      gg = L + (gg - L) * sat;
+      bb = L + (bb - L) * sat;
+    }
     if (hc > 1e-3f) {
       float L = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
       if (L > 1e-6f) {
