@@ -619,8 +619,13 @@ float sheen_eval(vec3 n, vec3 V, vec3 L, float rough) {
   vec3 o = vec3(dot(L, T), dot(L, B), dot(L, n));
   vec3 p = sheen_params(max(dot(n, V), 0.0), rough);
   float a = p.x, b = p.y;
-  float lenSqr = pow(a * o.x + b * o.z, 2.0) + pow(a * o.y, 2.0) + pow(o.z, 2.0);
-  float val = (1.0 / PI) * max(o.z, 0.0) * pow(a / max(lenSqr, 1e-8), 2.0);
+  // ojo: pow(x, 2.0) con x<0 es indefinido en GLSL y mete NaN; se eleva al
+  // cuadrado con multiplicacion
+  float lx = a * o.x + b * o.z;
+  float ly = a * o.y;
+  float lenSqr = lx * lx + ly * ly + o.z * o.z;
+  float ra = a / max(lenSqr, 1e-8);
+  float val = (1.0 / PI) * max(o.z, 0.0) * ra * ra;
   return val * p.z;
 }
 
