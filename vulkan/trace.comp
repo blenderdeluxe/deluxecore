@@ -629,6 +629,12 @@ float sheen_eval(vec3 n, vec3 V, vec3 L, float rough) {
   return val * p.z;
 }
 
+// Refractancia de la capa de sheen en ese angulo: la base se atenua por
+// (1 - peso*albedo) para no sumar energia de mas (layering de Cycles/OpenPBR).
+float sheen_albedo(vec3 n, vec3 V, float rough) {
+  return sheen_params(max(dot(n, V), 0.0), clamp(rough, 0.02, 1.0)).z;
+}
+
 vec2 sample_disk(vec2 u) {
   float r = sqrt(clamp(u.x, 0.0, 1.0));
   float ang = 2.0 * PI * u.y;
@@ -770,10 +776,14 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
         aten = clamp(1.0 - m.coat.x * fresnel_diel(NoV, 1.0 / iorc), 0.0, 1.0);
       }
       float sheen_t = 0.0;
-      if (m.sheen.x > 1e-4)
-        sheen_t = m.sheen.x * sheen_eval(n, V, dir, clamp(m.sheen.y, 0.02, 1.0));
-      dif = dif * aten + m.stint.rgb * (sheen_t * aten);
-      esp_t = esp_t * aten + coat_t;
+      float saten = 1.0;
+      if (m.sheen.x > 1e-4) {
+        float shr = clamp(m.sheen.y, 0.02, 1.0);
+        sheen_t = m.sheen.x * sheen_eval(n, V, dir, shr);
+        saten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V, shr), 0.0, 1.0);
+      }
+      dif = dif * (aten * saten) + m.stint.rgb * (sheen_t * aten);
+      esp_t = esp_t * (aten * saten) + coat_t;
       bsdf = dif * w_dif + esp_t * w_esp;
       peso_mis = 1.0;
     }
@@ -1035,6 +1045,9 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         float aten = 1.0;
         if (m.coat.x > 1e-4)
           aten = clamp(1.0 - m.coat.x * fresnel_diel(NoV0, 1.0 / max(1.001, m.coat.z)), 0.0, 1.0);
+        float saten = 1.0;
+        if (m.sheen.x > 1e-4)
+          saten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V0, clamp(m.sheen.y, 0.02, 1.0)), 0.0, 1.0);
         // Reparto de probabilidad entre los cuatro lobes del Principled.
         float psh = clamp(m.sheen.x, 0.0, 1.0) * 0.5;
         float pco = clamp(m.coat.x, 0.0, 1.0) * 0.5;
@@ -1074,11 +1087,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
           float VoH = max(0.0, dot(V0, H));
           vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
           float G1l = G1_smith(NoL, a2);
-          peso *= (2.0 / pr) * F * G1l * aten;
+          peso *= (2.0 / pr) * F * G1l * aten * saten;
           d = normalize(Ld);
         } else {
           d = hemisferio(n, u2.x, u2.y);
-          peso *= (2.0 / pr) * alb * (1.0 - F0) * aten;
+          peso *= (2.0 / pr) * alb * (1.0 - F0) * aten * saten;
         }
       }
     }
