@@ -4,9 +4,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; };
+struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
-struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; };
+struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; };
 struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
@@ -28,15 +28,17 @@ layout(std430, binding = 6) buffer Out { vec4 salida[]; };
 layout(std430, binding = 7) readonly buffer Blue { uint blue_datos[]; };
 layout(std430, binding = 8) writeonly buffer Alb { vec4 albedo[]; };
 layout(std430, binding = 9) writeonly buffer Nor { vec4 normal[]; };
-layout(std430, binding = 10) readonly buffer Cdf { float cdf[]; };
+layout(std430, binding = 10) readonly buffer Extra { float extra[]; };
 
 // elige una luz con probabilidad proporcional a su potencia (CDF en el host)
+float cdf_val(int i) { return extra[i]; }
+
 int elegir_luz(float u) {
   int n = int(params.counts.z);
   int lo = 0, hi = n - 1;
   while (lo < hi) {
     int mid = (lo + hi) >> 1;
-    if (cdf[mid] < u) lo = mid + 1; else hi = mid;
+    if (cdf_val(mid) < u) lo = mid + 1; else hi = mid;
   }
   return lo;
 }
@@ -251,7 +253,41 @@ vec3 base_local(vec3 n, out vec3 t, out vec3 b) {
   return t;
 }
 
-vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb) {
+
+// Muestreo bilineal con wrap, sin sampler. Todo vive en un solo SSBO:
+//   [0, nl)            CDF de luces
+//   [nl, nl+nt*4)      metadatos por textura (w, h, offset de pixeles, 0)
+//   [resto]            pixeles RGB
+vec4 meta_textura(int idx) {
+  int b = int(params.counts.z) + idx * 4;
+  return vec4(extra[b], extra[b + 1], extra[b + 2], extra[b + 3]);
+}
+
+vec3 muestrear_textura(int idx, vec2 uv) {
+  if (idx < 0) return vec3(1.0);
+  vec4 inf = meta_textura(idx);
+  int w = int(inf.x), h = int(inf.y), off = int(inf.z);
+  if (w <= 0 || h <= 0) return vec3(1.0);
+  vec2 t = fract(uv) * vec2(float(w), float(h)) - 0.5;
+  ivec2 i0 = ivec2(floor(t));
+  vec2 f = fract(t);
+  vec3 acc = vec3(0.0);
+  for (int dy = 0; dy < 2; dy++) {
+    for (int dx = 0; dx < 2; dx++) {
+      ivec2 q = i0 + ivec2(dx, dy);
+      q.x = ((q.x % w) + w) % w;
+      q.y = ((q.y % h) + h) % h;
+      int o = off + (q.y * w + q.x) * 3;
+      vec3 c = vec3(extra[o], extra[o + 1], extra[o + 2]);
+      float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+      float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+      acc += c * wx * wy;
+    }
+  }
+  return acc;
+}
+
+vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb, vec3 alb) {
   vec3 acum = vec3(0);
   int nluces = int(params.counts.z);
   if (nluces <= 0) return acum;
@@ -261,7 +297,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
   for (int k = 0; k < K; k++) {
     float u_sel = (float(k) + rnd(rng)) / float(K);
     int i = elegir_luz(u_sel);
-    float p_sel = max(1e-6, cdf[i] - (i > 0 ? cdf[i - 1] : 0.0));
+    float p_sel = max(1e-6, cdf_val(i) - (i > 0 ? cdf_val(i - 1) : 0.0));
     Light L = lights[i];
     vec3 dir;
     float dist = 0.0;
@@ -313,21 +349,21 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       vec3 H = normalize(V + dir);
       float NoH = max(0.0, dot(n, H));
       float VoH = max(0.0, dot(V, H));
-      vec3 F = m.base.rgb + (1.0 - m.base.rgb) * pow(1.0 - VoH, 5.0);
+      vec3 F = alb + (1.0 - alb) * pow(1.0 - VoH, 5.0);
       float D = D_ggx(NoH, a);
       float G1v2 = G1_smith(NoV, a);
       float G1l = G1_smith(NoL, a);
-      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(m.base.rgb, NoV, a);
+      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
       bsdf = D * G1v2 * G1l * F * comp / (4.0 * NoV * NoL);
       // pdf del muestreo VNDF (no la GGX clasica): sin esto el MIS no corta los fireflies
       float pdf_brdf = D * G1_smith(NoV, a) / max(1e-5, 4.0 * NoV);
       peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
     } else {
-      bsdf = m.base.rgb / PI * cos_s;
+      bsdf = alb / PI * cos_s;
       // SSS aproximado: la luz que llega por detras atraviesa la superficie
       if (m.props.z > 0.0) {
         float cs_t = dot(-n, dir);
-        if (cs_t > 0.0) bsdf += m.base.rgb / PI * cs_t * m.props.z;
+        if (cs_t > 0.0) bsdf += alb / PI * cs_t * m.props.z;
       }
       float pdf_brdf = cos_s / PI;
       peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
@@ -374,7 +410,7 @@ vec3 luz_medio(vec3 p, inout uint rng, ivec2 px, int reb) {
   for (int k = 0; k < K; k++) {
     float u_sel = (float(k) + rnd(rng)) / float(K);
     int i = elegir_luz(u_sel);
-    float p_sel = max(1e-6, cdf[i] - (i > 0 ? cdf[i - 1] : 0.0));
+    float p_sel = max(1e-6, cdf_val(i) - (i > 0 ? cdf_val(i - 1) : 0.0));
     Light L = lights[i];
     vec3 dir; float dist = 0.0; vec3 le; float area_luz = 0.0, cos_l = 1.0;
     if (L.props.w < 0.5) {
@@ -453,6 +489,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     if (dot(n, d) > 0.0) n = -n;
 
     Mat m = mats[tr.md.x];
+    vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+    vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
 
     // Vidrio: Fresnel dielectrico + reflexion o refraccion. Sin NEE (es especular).
     if (m.extra.x > 0.5) {
@@ -486,7 +524,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
         } else {
           d = normalize(rr);
           o = p + d * 1e-3;
-          peso *= m.base.rgb;
+          peso *= alb;
         }
       }
       continue;
@@ -495,7 +533,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     if (m.emi.w > 1e-4) aporte += peso * m.emi.rgb * m.emi.w;
 
     if (m.emi.w < 1.0)
-      aporte += peso * luz_directa(p, n, m, -d, m.props.x > 0.5, rng, px, reb);
+      aporte += peso * luz_directa(p, n, m, -d, m.props.x > 0.5, rng, px, reb, alb);
 
     vec2 u2 = bn(px, 1 + (reb & 1), reb);
     if (m.props.x > 0.5) {
@@ -511,19 +549,19 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
       if (NoL <= 0.0) break;
       float NoV = max(1e-4, dot(n, V));
       float VoH = max(0.0, dot(V, H));
-      vec3 F = m.base.rgb + (1.0 - m.base.rgb) * pow(1.0 - VoH, 5.0);
+      vec3 F = alb + (1.0 - alb) * pow(1.0 - VoH, 5.0);
       // Smith separable: G2/G1(V) = G1(L) <= 1. Con la version height-correlated
       // el cociente explotaba en angulos rasantes (fireflies por todos lados).
       float G1v = G1_smith(NoV, a);
       float G1l = G1_smith(NoL, a);
-      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(m.base.rgb, NoV, a);
+      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
       peso *= F * G1l * comp;
       d = normalize(Ld);
     } else {
       float pt = clamp(m.props.z, 0.0, 1.0) * 0.5;
       bool trans = (pt > 0.0) && (rnd(rng) < pt);
       d = trans ? -hemisferio(-n, u2.x, u2.y) : hemisferio(n, u2.x, u2.y);
-      peso *= m.base.rgb / (trans ? max(pt, 1e-3) : max(1.0 - pt, 1e-3));
+      peso *= alb / (trans ? max(pt, 1e-3) : max(1.0 - pt, 1e-3));
     }
     o = p + n * 1e-3;
 

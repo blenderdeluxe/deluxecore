@@ -19,6 +19,8 @@
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- escena
+struct Vec2 { float x = 0, y = 0; };
+
 struct Vec3 {
   float x = 0, y = 0, z = 0;
   Vec3() {}
@@ -34,10 +36,14 @@ struct Material {
   float sss_radio = 0.1f;
   float transmision = 0.0f;
   float ior = 1.45f;
+  int textura = -1;
 };
+
+struct TexMeta { int w = 0, h = 0, offset = 0, _pad = 0; };
 
 struct Tri {
   Vec3 a, b, c, na, nb, nc;
+  Vec2 ua, ub, uc;
   int mat = 0;
 };
 
@@ -60,13 +66,16 @@ struct Scene {
   std::vector<Material> mats;
   std::vector<Tri> tris;
   std::vector<Light> lights;
+  std::vector<float> tex_data;
+  std::vector<TexMeta> tex_metas;
 };
 
 static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR1", 4) != 0) {
+  if (std::fread(magic, 1, 4, f) != 4 ||
+      (std::memcmp(magic, "BTR1", 4) != 0 && std::memcmp(magic, "BTR2", 4) != 0)) {
     std::fclose(f); error = "no es un archivo BTR"; return false;
   }
   uint32_t cab[4];
@@ -89,6 +98,8 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   for (uint32_t i = 0; i < nm; i++) {
     float v[13];
     if (std::fread(v, 4, 13, f) != 13) break;
+    int32_t tex_idx = -1;
+    if (std::fread(&tex_idx, 4, 1, f) != 1) break;
     s.mats[i].base = Vec3(v[0], v[1], v[2]);
     s.mats[i].metallic = v[3];
     s.mats[i].rough = v[4];
@@ -98,6 +109,26 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].sss_radio = v[10];
     s.mats[i].transmision = v[11];
     s.mats[i].ior = v[12];
+    s.mats[i].textura = tex_idx;
+  }
+
+  // texturas: w, h y w*h*3 floats RGB
+  std::vector<TexMeta> metas;
+  if (std::memcmp(magic, "BTR2", 4) == 0) {
+    uint32_t nt = 0;
+    std::fread(&nt, 4, 1, f);
+    metas.resize(nt);
+    for (uint32_t i = 0; i < nt; i++) {
+      uint32_t tw = 0, th = 0;
+      std::fread(&tw, 4, 1, f);
+      std::fread(&th, 4, 1, f);
+      metas[i].w = (int)tw; metas[i].h = (int)th;
+      metas[i].offset = (int)s.tex_data.size();
+      s.tex_data.resize(s.tex_data.size() + size_t(tw) * th * 3);
+      if (std::fread(s.tex_data.data() + metas[i].offset, 4, size_t(tw) * th * 3, f) !=
+          size_t(tw) * th * 3) break;
+    }
+    s.tex_metas = metas;
   }
 
   uint32_t nmallas = 0;
@@ -106,11 +137,15 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     uint32_t nv = 0;
     std::fread(&nv, 4, 1, f);
     std::vector<Vec3> p(nv), n(nv);
+    std::vector<Vec2> uv(nv);
+    bool con_uv = (std::memcmp(magic, "BTR2", 4) == 0);
     for (uint32_t i = 0; i < nv; i++) {
-      float v[6];
-      if (std::fread(v, 4, 6, f) != 6) break;
+      float v[8] = {0, 0, 0, 0, 0, 1, 0, 0};
+      size_t cuantos = con_uv ? 8 : 6;
+      if (std::fread(v, 4, cuantos, f) != cuantos) break;
       p[i] = Vec3(v[0], v[1], v[2]);
       n[i] = Vec3(v[3], v[4], v[5]);
+      if (con_uv) uv[i] = Vec2{v[6], v[7]};
     }
     uint32_t nt = 0;
     std::fread(&nt, 4, 1, f);
@@ -121,6 +156,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       Tri tri;
       tri.a = p[t[0]]; tri.b = p[t[1]]; tri.c = p[t[2]];
       tri.na = n[t[0]]; tri.nb = n[t[1]]; tri.nc = n[t[2]];
+      tri.ua = uv[t[0]]; tri.ub = uv[t[1]]; tri.uc = uv[t[2]];
       tri.mat = (int)t[3];
       s.tris.push_back(tri);
     }
@@ -693,14 +729,14 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
-  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_cdf;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 28 * NT),
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 36 * NT),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * s.mats.size()),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 20 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
@@ -710,18 +746,34 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(b_blue.map, blue.data(), blue.size());
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_alb)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * std::max(1, NL)),
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_cdf)) return false;
+  // Un solo SSBO (la iGPU solo expone 11 bindings por stage):
+  //   [0, NL)            CDF de potencias
+  //   [NL, NL+nt*4)      metadatos por textura (w, h, offset absoluto, 0)
+  //   [resto]            pixeles RGB
   {
-    // CDF de potencias para elegir la luz por importancia
-    float *p = (float *)b_cdf.map;
+    std::vector<float> extra;
+    extra.resize((size_t)NL, 0.0f);
     float suma = 0.0f;
     for (int i = 0; i < NL; i++) suma += std::max(1e-6f, s.lights[i].power);
     float acc = 0.0f;
     for (int i = 0; i < NL; i++) {
       acc += std::max(1e-6f, s.lights[i].power) / suma;
-      p[i] = acc;
+      extra[i] = acc;
     }
+    size_t base_pix = (size_t)NL + s.tex_metas.size() * 4;
+    for (size_t i = 0; i < s.tex_metas.size(); i++) {
+      extra.push_back((float)s.tex_metas[i].w);
+      extra.push_back((float)s.tex_metas[i].h);
+      extra.push_back((float)(base_pix + (size_t)s.tex_metas[i].offset));
+      extra.push_back(0.0f);
+    }
+    extra.insert(extra.end(), s.tex_data.begin(), s.tex_data.end());
+    if (extra.empty()) extra.push_back(0.0f);
+    if (!crear_buffer(c, sizeof(float) * extra.size(),
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_extra)) return false;
+    std::memcpy(b_extra.map, extra.data(), sizeof(float) * extra.size());
+    std::fprintf(stderr, "[tex] extra: %zu floats (%d luces, %zu texturas)\n",
+                 extra.size(), NL, s.tex_metas.size());
   }
 
   // llenar tris: a,b,c,na,nb,nc + md(mat,0,0,0) = 7 vec4
@@ -729,14 +781,18 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float *p = (float *)b_tris.map;
     for (int i = 0; i < NT; i++) {
       const Tri &t = tris[i];
-      float v[28] = {t.a.x, t.a.y, t.a.z, 0, t.b.x, t.b.y, t.b.z, 0,
+      // orden en GPU: a,b,c,na,nb,nc (24) | md (4) | uv0 (4) | uv1 (4)
+      float v[36] = {t.a.x, t.a.y, t.a.z, 0, t.b.x, t.b.y, t.b.z, 0,
                      t.c.x, t.c.y, t.c.z, 0, t.na.x, t.na.y, t.na.z, 0,
-                     t.nb.x, t.nb.y, t.nb.z, 0, t.nc.x, t.nc.y, t.nc.z, 0};
-      for (int k = 0; k < 24; k++) p[i * 28 + k] = v[k];
-      ((uint32_t *)p)[i * 28 + 24] = (uint32_t)t.mat;
-      ((uint32_t *)p)[i * 28 + 25] = 0;
-      ((uint32_t *)p)[i * 28 + 26] = 0;
-      ((uint32_t *)p)[i * 28 + 27] = 0;
+                     t.nb.x, t.nb.y, t.nb.z, 0, t.nc.x, t.nc.y, t.nc.z, 0,
+                     0, 0, 0, 0,
+                     t.ua.x, t.ua.y, t.ub.x, t.ub.y,
+                     t.uc.x, t.uc.y, 0, 0};
+      for (int k = 0; k < 36; k++) p[i * 36 + k] = v[k];
+      ((uint32_t *)p)[i * 36 + 24] = (uint32_t)t.mat;
+      ((uint32_t *)p)[i * 36 + 25] = 0;
+      ((uint32_t *)p)[i * 36 + 26] = 0;
+      ((uint32_t *)p)[i * 36 + 27] = 0;
     }
   }
   std::memcpy(b_nodos.map, nodos.data(), sizeof(NodoBVH) * NN);
@@ -745,10 +801,11 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float *p = (float *)b_mats.map;
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
-      float v[16] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+      float v[20] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
-                     m.transmision, m.ior, 0, 0};
-      for (int k = 0; k < 16; k++) p[i * 16 + k] = v[k];
+                     m.transmision, m.ior, 0, 0,
+                     (float)m.textura, 0, 0, 0};
+      for (int k = 0; k < 20; k++) p[i * 20 + k] = v[k];
     }
   }
   for (int i = 0; i < NL; i++) {
@@ -782,7 +839,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
                                      {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE},
                                      {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE},
-                                     {b_cdf.buf, 0, VK_WHOLE_SIZE}};
+                                     {b_extra.buf, 0, VK_WHOLE_SIZE}};
   VkWriteDescriptorSet escrituras[11]{};
   for (int i = 0; i < 11; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

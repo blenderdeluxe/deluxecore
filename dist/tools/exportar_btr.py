@@ -103,6 +103,21 @@ def material_de(mat):
     return base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior
 
 
+def textura_de(mat):
+    """Imagen conectada a Base Color, si la hay."""
+    if not mat or not mat.use_nodes:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            ent = n.inputs.get("Base Color")
+            if ent and ent.is_linked:
+                origen = ent.links[0].from_node
+                if origen.type == "TEX_IMAGE" and origen.image:
+                    return origen.image
+            break
+    return None
+
+
 def main():
     salida, muestras_forzadas = args()
     escena = bpy.context.scene
@@ -149,6 +164,8 @@ def main():
                 indice[ms.material.name] = len(mats)
                 mats.append(ms.material)
 
+    texturas = []
+    tex_indice = {}
     mallas = []
     total_tris = 0
     for ob in escena.objects:
@@ -166,12 +183,9 @@ def main():
         mw = ev.matrix_world
         rot = mw.to_3x3().inverted().transposed()
 
+        uvo = me.uv_layers.active
         verts = []
-        for v in me.vertices:
-            p = mw @ v.co
-            n = (rot @ v.normal).normalized()
-            verts.append((p.x, p.y, p.z, n.x, n.y, n.z))
-
+        loop_a_vert = {}
         tris = []
         for lt in me.loop_triangles:
             mi = 0
@@ -179,7 +193,25 @@ def main():
                 pi = me.polygons[lt.polygon_index].material_index
                 if pi < len(ob.material_slots) and ob.material_slots[pi].material:
                     mi = indice.get(ob.material_slots[pi].material.name, 0)
-            tris.append((lt.vertices[0], lt.vertices[1], lt.vertices[2], mi))
+            idxs = []
+            for li in lt.loops:
+                if li not in loop_a_vert:
+                    loop_a_vert[li] = len(verts)
+                    v = me.vertices[me.loops[li].vertex_index]
+                    p = mw @ v.co
+                    try:
+                        nl = me.loops[li].normal
+                        n = (rot @ Vector((nl[0], nl[1], nl[2]))).normalized()
+                    except Exception:
+                        n = (rot @ v.normal).normalized()
+                    if uvo:
+                        uv = uvo.data[li].uv
+                        uv0, uv1 = uv[0], uv[1]
+                    else:
+                        uv0, uv1 = 0.0, 0.0
+                    verts.append((p.x, p.y, p.z, n.x, n.y, n.z, uv0, uv1))
+                idxs.append(loop_a_vert[li])
+            tris.append((idxs[0], idxs[1], idxs[2], mi))
 
         if tris:
             mallas.append((verts, tris))
@@ -205,7 +237,7 @@ def main():
         # SPOT se aproxima como punto
 
     with open(salida, "wb") as f:
-        f.write(b"BTR1")
+        f.write(b"BTR2")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -214,9 +246,28 @@ def main():
         f.write(struct.pack("<3f", *mundo))
         f.write(struct.pack("<f", fuerza_mundo))
 
+        for mat in mats:
+            img = textura_de(mat)
+            if img and img.name not in tex_indice:
+                copia = img.copy()
+                try:
+                    copia.colorspace_settings.name = "sRGB"
+                except Exception:
+                    pass
+                w0, h0 = copia.size
+                if max(w0, h0) > 512:
+                    f = 512.0 / max(w0, h0)
+                    copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
+                texturas.append(copia)
+                tex_indice[img.name] = len(texturas) - 1
+
         f.write(struct.pack("<I", len(mats)))
         for mat in mats:
             base, met, rough, emi, fuerza, sss, radio, transmision, ior = material_de(mat)
+            img = textura_de(mat)
+            ti = tex_indice.get(img.name, -1) if img else -1
+            if ti >= 0:
+                base = (1.0, 1.0, 1.0)   # el color lo pone la textura, no el promedio
             f.write(struct.pack("<3f", *base))
             f.write(struct.pack("<f", met))
             f.write(struct.pack("<f", rough))
@@ -226,12 +277,32 @@ def main():
             f.write(struct.pack("<f", radio))
             f.write(struct.pack("<f", transmision))
             f.write(struct.pack("<f", ior))
+            f.write(struct.pack("<i", ti))
+
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        f.write(struct.pack("<I", len(texturas)))
+        for img in texturas:
+            w, h = img.size
+            if np is not None:
+                px = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, 4)[:, :, :3]
+                datos = px.astype("<f4").tobytes()
+            else:
+                px = img.pixels[:]
+                datos = b"".join(struct.pack("<3f", px[i], px[i + 1], px[i + 2])
+                                 for i in range(0, len(px), 4))
+            f.write(struct.pack("<II", w, h))
+            f.write(datos)
+            if img.users == 0 or img.users == 1:
+                bpy.data.images.remove(img)
 
         f.write(struct.pack("<I", len(mallas)))
         for verts, tris in mallas:
             f.write(struct.pack("<I", len(verts)))
             for v in verts:
-                f.write(struct.pack("<6f", *v))
+                f.write(struct.pack("<8f", *v))
             f.write(struct.pack("<I", len(tris)))
             for t in tris:
                 f.write(struct.pack("<4I", *t))
