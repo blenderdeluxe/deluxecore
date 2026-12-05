@@ -36,8 +36,11 @@ struct Material {
   float sss_radio = 0.1f;
   float transmision = 0.0f;
   float ior = 1.45f;
+  float spec_level = 0.5f;
   int textura = -1;
   int normal_tex = -1;
+  int rough_tex = -1;
+  int metal_tex = -1;
 };
 
 struct TexMeta { int w = 0, h = 0, offset = 0, _pad = 0; };
@@ -75,9 +78,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR3", 4) != 0) {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR4", 4) != 0) {
     std::fclose(f);
-    error = "formato .btr viejo: reexporta la escena con tools/exportar_btr.py";
+    error = "formato .btr viejo (se espera BTR4): reexporta la escena con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -98,11 +101,13 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   std::fread(&nm, 4, 1, f);
   s.mats.resize(nm);
   for (uint32_t i = 0; i < nm; i++) {
-    float v[13];
-    if (std::fread(v, 4, 13, f) != 13) break;
-    int32_t tex_idx = -1, nrm_idx = -1;
+    float v[14];
+    if (std::fread(v, 4, 14, f) != 14) break;
+    int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
     if (std::fread(&tex_idx, 4, 1, f) != 1) break;
     if (std::fread(&nrm_idx, 4, 1, f) != 1) break;
+    if (std::fread(&r_idx, 4, 1, f) != 1) break;
+    if (std::fread(&m_idx, 4, 1, f) != 1) break;
     s.mats[i].base = Vec3(v[0], v[1], v[2]);
     s.mats[i].metallic = v[3];
     s.mats[i].rough = v[4];
@@ -112,8 +117,11 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].sss_radio = v[10];
     s.mats[i].transmision = v[11];
     s.mats[i].ior = v[12];
+    s.mats[i].spec_level = v[13];
     s.mats[i].textura = tex_idx;
     s.mats[i].normal_tex = nrm_idx;
+    s.mats[i].rough_tex = r_idx;
+    s.mats[i].metal_tex = m_idx;
   }
 
   // texturas: w, h y w*h*3 floats RGB
@@ -844,7 +852,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 24 * s.mats.size()),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 32 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
@@ -909,12 +917,14 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float *p = (float *)b_mats.map;
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
-      float v[24] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+      float v[32] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
-                     m.transmision, m.ior, 0, 0,
+                     m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, 0, 0, 0,
-                     (float)m.normal_tex, 0, 0, 0};
-      for (int k = 0; k < 24; k++) p[i * 24 + k] = v[k];
+                     (float)m.normal_tex, 0, 0, 0,
+                     (float)m.rough_tex, 0, 0, 0,
+                     (float)m.metal_tex, 0, 0, 0};
+      for (int k = 0; k < 32; k++) p[i * 32 + k] = v[k];
     }
   }
   for (int i = 0; i < NL; i++) {

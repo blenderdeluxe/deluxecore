@@ -1,4 +1,4 @@
-BLENDTRACE v1.7 - motor de render propio con Vulkan
+BLENDTRACE v1.8 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,22 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.8
+---------------------
+  - MATERIALES PROCEDURALES DE BLENDER: si el Base Color, la Rugosidad o el
+    Metallicico estan conectados a un arbol de nodos (Texture Coordinate,
+    Mapping, Noise Texture, Color Ramp, Mix Color, Image Texture...), el
+    exportador lo HORNEA con Cycles (bake EMIT) a una imagen de 512 px y la
+    lleva al .btr como textura. Asi se usan los nodos tal como se crean en
+    Blender, sin reimplementarlos.
+    Probado con: Generated -> Mapping -> Noise -> ColorRamp -> Base Color,
+    una rugosidad procedural y un Mix Color con noise.
+  - ESPECULAR DIELECTRICO del Principled: antes solo habia metal o difuso
+    puro, por eso la rugosidad no se notaba en plasticos. Ahora el difuso
+    lleva un lobe GGX con F0 = 0.08 * "Specular IOR Level" (0.04 por defecto),
+    con su propia pdf VNDF en el MIS.
+  - Formato .btr v4 (18 floats por material). Reexportar las escenas.
 
 Que hay nuevo en v1.7
 ---------------------
@@ -211,6 +227,8 @@ Que soporta
   - Instancing: la misma malla repetida se exporta una vez con matrices.
   - Glare/bloom multi-escala opcional en el post-procesado.
   - Causticas por photon mapping (opcional, CPU).
+  - Materiales procedurales de Blender horneados (noise, ramp, mix, mapping).
+  - Especular dielectrico del Principled (F0 configurable).
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.

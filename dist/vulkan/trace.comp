@@ -6,7 +6,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
-struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; };
+struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex; };
 struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
@@ -287,7 +287,7 @@ vec3 muestrear_textura(int idx, vec2 uv) {
   return acc;
 }
 
-vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb, vec3 alb) {
+vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb, vec3 alb, float rough) {
   vec3 acum = vec3(0);
   int nluces = int(params.counts.z);
   if (nluces <= 0) return acum;
@@ -343,7 +343,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     float peso_mis = 1.0;
     vec3 bsdf = vec3(0);
     if (esp) {
-      float a = max(0.02, m.props.y * m.props.y);
+      float a = max(0.02, rough * rough);
       float NoV = max(1e-4, dot(n, V));
       float NoL = cos_s;
       vec3 H = normalize(V + dir);
@@ -359,14 +359,31 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       float pdf_brdf = D * G1_smith(NoV, a) / max(1e-5, 4.0 * NoV);
       peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
     } else {
-      bsdf = alb / PI * cos_s;
-      // SSS aproximado: la luz que llega por detras atraviesa la superficie
+      // difuso con su MIS
+      float pdf_dif = cos_s / PI;
+      float w_dif = pdf_luz / (pdf_luz + pdf_dif);
+      vec3 dif = alb / PI * cos_s;
       if (m.props.z > 0.0) {
         float cs_t = dot(-n, dir);
-        if (cs_t > 0.0) bsdf += alb / PI * cs_t * m.props.z;
+        if (cs_t > 0.0) dif += alb / PI * cs_t * m.props.z;
       }
-      float pdf_brdf = cos_s / PI;
-      peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
+      // especular dielectrico del Principled, con SU pdf (VNDF) para el MIS
+      float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
+      float F0 = 0.08 * nivel;
+      vec3 Hh = normalize(V + dir);
+      float NoH = max(0.0, dot(n, Hh));
+      float VoH = max(0.0, dot(V, Hh));
+      float a2 = max(0.02, rough * rough);
+      float NoV = max(1e-4, dot(n, V));
+      float D = D_ggx(NoH, a2);
+      float G1v = G1_smith(NoV, a2);
+      float G1l2 = G1_smith(cos_s, a2);
+      vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
+      vec3 esp_t = D * G1v * G1l2 * F / (4.0 * NoV * max(1e-4, cos_s)) * cos_s;
+      float pdf_esp = D * G1_smith(NoV, a2) / (4.0 * NoV);
+      float w_esp = pdf_luz / (pdf_luz + max(1e-6, pdf_esp));
+      bsdf = dif * w_dif + esp_t * w_esp;
+      peso_mis = 1.0;
     }
     vec3 f_cos = (esp ? bsdf * cos_s : bsdf);
     acum += le * f_cos * peso_mis / (p_sel * float(K));
@@ -513,13 +530,15 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     }
     vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
+    float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t).r : m.props.y;
+    float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t).r : m.props.x;
 
     // Vidrio: Fresnel dielectrico + reflexion o refraccion. Sin NEE (es especular).
     if (m.extra.x > 0.5) {
       bool dentro = dot(d, n_geo) > 0.0;
       vec3 ng = dentro ? -n_geo : n_geo;
       float eta = dentro ? m.extra.y : 1.0 / max(1e-3, m.extra.y);
-      float a = max(0.005, m.props.y * m.props.y);
+      float a = max(0.005, rough * rough);
       vec3 V = -d;
       vec3 H;
       if (a < 0.02) {
@@ -555,15 +574,15 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     if (m.emi.w > 1e-4) aporte += peso * m.emi.rgb * m.emi.w;
 
     if (m.emi.w < 1.0)
-      aporte += peso * luz_directa(p, n, m, -d, m.props.x > 0.5, rng, px, reb, alb);
+      aporte += peso * luz_directa(p, n, m, -d, metal > 0.5, rng, px, reb, alb, rough);
 
     vec2 u2 = bn(px, 1 + (reb & 1), reb);
-    if (m.props.x > 0.5) {
+    if (metal > 0.5) {
       vec3 V = -d;
       vec3 bt, bb;
       base_local(n, bt, bb);
       vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, n));
-      float a = max(0.02, m.props.y * m.props.y);
+      float a = max(0.02, rough * rough);
       vec3 Hl = sample_vndf(Vl, a, u2);
       vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
       vec3 Ld = reflect(-V, H);
@@ -582,8 +601,36 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     } else {
       float pt = clamp(m.props.z, 0.0, 1.0) * 0.5;
       bool trans = (pt > 0.0) && (rnd(rng) < pt);
-      d = trans ? -hemisferio(-n, u2.x, u2.y) : hemisferio(n, u2.x, u2.y);
-      peso *= alb / (trans ? max(pt, 1e-3) : max(1.0 - pt, 1e-3));
+      if (trans) {
+        d = -hemisferio(-n, u2.x, u2.y);
+        peso *= alb / max(pt, 1e-3);
+      } else {
+        // Dielectrico: difuso + especular GGX. F0 = 0.08 * "Specular IOR Level"
+        // (nivel 0.5 -> 0.04, el valor tipico del Principled).
+        float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
+        float F0 = 0.08 * nivel;
+        if (rnd(rng) < 0.5) {
+          vec3 V = -d;
+          vec3 bt, bb;
+          base_local(n, bt, bb);
+          vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, n));
+          float a2 = max(0.02, rough * rough);
+          vec3 Hl = sample_vndf(Vl, a2, u2);
+          vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
+          vec3 Ld = reflect(-V, H);
+          float NoL = dot(n, Ld);
+          if (NoL <= 0.0) break;
+          float NoV = max(1e-4, dot(n, V));
+          float VoH = max(0.0, dot(V, H));
+          vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
+          float G1l = G1_smith(NoL, a2);
+          peso *= 2.0 * F * G1l;
+          d = normalize(Ld);
+        } else {
+          d = hemisferio(n, u2.x, u2.y);
+          peso *= 2.0 * alb * (1.0 - F0);
+        }
+      }
     }
     o = p + n * 1e-3;
 

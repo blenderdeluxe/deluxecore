@@ -70,6 +70,7 @@ def material_de(mat):
     radio = 0.1
     transmision = 0.0
     ior = 1.45
+    spec_level = 0.5
     if mat and mat.use_nodes:
         bsdf = None
         for n in mat.node_tree.nodes:
@@ -100,7 +101,121 @@ def material_de(mat):
             io = bsdf.inputs.get("IOR")
             if io:
                 ior = io.default_value
-    return base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior
+            sl = bsdf.inputs.get("Specular IOR Level")
+            if sl:
+                spec_level = sl.default_value
+    return base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior, spec_level
+
+
+
+HORNEADAS = {}
+
+
+def _principled(mat):
+    if not mat or not mat.use_nodes:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            return n
+    return None
+
+
+def necesita_horneado(mat):
+    """Base Color conectado a algo que no es una sola Image Texture."""
+    b = _principled(mat)
+    if not b:
+        return False
+    ent = b.inputs.get("Base Color")
+    if not ent or not ent.is_linked:
+        return False
+    origen = ent.links[0].from_node
+    return not (origen.type == "TEX_IMAGE" and origen.image)
+
+
+def hornear_socket(ob, mat, socket, tam=512):
+    """Hornea el arbol de Base Color (noise, ramps, mapping, mix...) a una imagen.
+
+    Se sustituye la salida por un Emission con el socket pedido y se hace un
+    bake EMIT: asi Blender evalua exactamente sus propios nodos.
+    """
+    copia = mat.copy()
+    nt = copia.node_tree
+    b = _principled(copia)
+    salida = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if not b or not salida:
+        return None
+    ent = b.inputs.get(socket)
+    if ent is None:
+        return None
+    emi = nt.nodes.new("ShaderNodeEmission")
+    if ent.is_linked:
+        nt.links.new(ent.links[0].from_socket, emi.inputs["Color"])
+    else:
+        emi.inputs["Color"].default_value = ent.default_value
+    nt.links.new(emi.outputs["Emission"], salida.inputs["Surface"])
+
+    img = bpy.data.images.new("bake_%s_%s" % (mat.name, socket), tam, tam, alpha=False)
+    nodo = nt.nodes.new("ShaderNodeTexImage")
+    nodo.image = img
+    nt.nodes.active = nodo
+
+    idx = None
+    for i, ms in enumerate(ob.material_slots):
+        if ms.material == mat:
+            idx = i
+            break
+    if idx is None:
+        return None
+    ob.material_slots[idx].material = copia
+
+    esc = bpy.context.scene
+    esc.render.engine = "CYCLES"
+    try:
+        esc.cycles.device = "CPU"
+        esc.cycles.samples = 1
+    except Exception:
+        pass
+    esc.render.bake.use_clear = True
+    esc.render.bake.margin = 4
+
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    ok = True
+    try:
+        bpy.ops.object.bake(type="EMIT")
+    except Exception as e:
+        print("BTR: bake fallo en", mat.name, e)
+        ok = False
+
+    ob.material_slots[idx].material = mat
+    if not ok:
+        bpy.data.images.remove(img)
+        return None
+    img.pack()
+    try:
+        import numpy as _np
+        px = _np.array(img.pixels[:], dtype=_np.float32).reshape(-1, 4)[:, :3]
+        print("BTR: bake %s/%s min=%.3f max=%.3f desv=%.4f" %
+              (mat.name, socket, px.min(), px.max(), px.std()))
+    except Exception as e:
+        print("BTR: no pude medir el bake", e)
+    return img
+
+
+def canal_de(mat, socket):
+    """Imagen horneada o Image Texture conectada a un socket escalar."""
+    if mat and HORNEADAS.get(mat.name, {}).get({"Roughness": "rough", "Metallic": "metal"}.get(socket, "")):
+        return HORNEADAS[mat.name][{"Roughness": "rough", "Metallic": "metal"}[socket]]
+    b = _principled(mat)
+    if not b:
+        return None
+    ent = b.inputs.get(socket)
+    if ent and ent.is_linked:
+        o = ent.links[0].from_node
+        if o.type == "TEX_IMAGE" and o.image:
+            return o.image
+    return None
 
 
 def normal_de(mat):
@@ -123,7 +238,9 @@ def normal_de(mat):
 
 
 def textura_de(mat):
-    """Imagen conectada a Base Color, si la hay."""
+    """Imagen de Base Color: horneada si el arbol es procedural."""
+    if mat and HORNEADAS.get(mat.name, {}).get("base"):
+        return HORNEADAS[mat.name]["base"]
     if not mat or not mat.use_nodes:
         return None
     for n in mat.node_tree.nodes:
@@ -182,6 +299,34 @@ def main():
             if ms.material and ms.material.name not in indice:
                 indice[ms.material.name] = len(mats)
                 mats.append(ms.material)
+
+    # hornear materiales procedurales (noise, ramp, mapping, mix...)
+    for ob in escena.objects:
+        if ob.type != "MESH":
+            continue
+        for ms in ob.material_slots:
+            mat = ms.material
+            if not mat or mat.name in HORNEADAS:
+                continue
+            if len(ob.data.uv_layers) == 0:
+                continue
+            b = _principled(mat)
+            if not b:
+                continue
+            hechos = HORNEADAS.setdefault(mat.name, {})
+            for socket, clave in (("Base Color", "base"), ("Roughness", "rough"), ("Metallic", "metal")):
+                if clave in hechos:
+                    continue
+                ent = b.inputs.get(socket)
+                if ent is None or not ent.is_linked:
+                    continue
+                origen = ent.links[0].from_node
+                if origen.type == "TEX_IMAGE" and origen.image:
+                    continue   # ya es una imagen: no hay que hornear
+                img = hornear_socket(ob, mat, socket)
+                if img:
+                    hechos[clave] = img
+                    print("BTR: horneado", mat.name, socket)
 
     texturas = []
     tex_indice = {}
@@ -269,7 +414,7 @@ def main():
         # SPOT se aproxima como punto
 
     with open(salida, "wb") as f:
-        f.write(b"BTR3")
+        f.write(b"BTR4")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -288,6 +433,15 @@ def main():
                     copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
                 texturas.append(copia)
                 tex_indice[nm.name] = len(texturas) - 1
+            for canal_img in (canal_de(mat, "Roughness"), canal_de(mat, "Metallic")):
+                if canal_img and canal_img.name not in tex_indice:
+                    copia = canal_img.copy()
+                    w0, h0 = copia.size
+                    if max(w0, h0) > 512:
+                        f = 512.0 / max(w0, h0)
+                        copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
+                    texturas.append(copia)
+                    tex_indice[canal_img.name] = len(texturas) - 1
             img = textura_de(mat)
             if img and img.name not in tex_indice:
                 copia = img.copy()
@@ -304,13 +458,17 @@ def main():
 
         f.write(struct.pack("<I", len(mats)))
         for mat in mats:
-            base, met, rough, emi, fuerza, sss, radio, transmision, ior = material_de(mat)
+            base, met, rough, emi, fuerza, sss, radio, transmision, ior, spec_level = material_de(mat)
             img = textura_de(mat)
             ti = tex_indice.get(img.name, -1) if img else -1
             if ti >= 0:
                 base = (1.0, 1.0, 1.0)   # el color lo pone la textura, no el promedio
             nm = normal_de(mat)
             ni = tex_indice.get(nm.name, -1) if nm else -1
+            rimg = canal_de(mat, "Roughness")
+            mimg = canal_de(mat, "Metallic")
+            ri = tex_indice.get(rimg.name, -1) if rimg else -1
+            mi = tex_indice.get(mimg.name, -1) if mimg else -1
             f.write(struct.pack("<3f", *base))
             f.write(struct.pack("<f", met))
             f.write(struct.pack("<f", rough))
@@ -320,8 +478,11 @@ def main():
             f.write(struct.pack("<f", radio))
             f.write(struct.pack("<f", transmision))
             f.write(struct.pack("<f", ior))
+            f.write(struct.pack("<f", spec_level))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
+            f.write(struct.pack("<i", ri))
+            f.write(struct.pack("<i", mi))
 
         try:
             import numpy as np
