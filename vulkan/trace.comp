@@ -934,6 +934,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     float t; int ti; float u, v;
     bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
     float tmax = hay_geo ? t : 1e30;
+    bool es_delta = false;   // el proximo rebote, especular puro?
 
     // medio: si la particula aparece antes que la geometria, dispersamos
     if (params.medio.x > 0.0) {
@@ -1002,6 +1003,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       float F = fresnel_diel(VoH, eta);
       if (rnd(rng) < F) {
         d = normalize(reflect(d, H));
+        es_delta = true;
         o = p + d * 1e-3;
       } else {
         vec3 rr = refract(d, H, eta);
@@ -1016,6 +1018,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
           if (dot(n_geo, d) < 0.0) peso *= alb;
         }
       }
+      delta_prev = true;   // vidrio: la refraccion/reflexion es especular
       continue;
     }
 
@@ -1079,6 +1082,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       float G1l = G1_smith(NoL, a);
       vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
       peso *= F * G1l * comp / pbase_m * caten * csaten;
+      es_delta = (rough < 0.03);
       d = normalize(Ld);
       }
     } else {
@@ -1087,6 +1091,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       if (trans) {
         d = hemisferio(-n, u2.x, u2.y);   // hacia adentro, sin invertir
         peso *= alb / max(pt, 1e-3);
+        es_delta = true;                  // transmision: NEE no la cubre
       } else {
         // Dielectrico: difuso + especular GGX. F0 = 0.08 * "Specular IOR Level"
         // (nivel 0.5 -> 0.04, el valor tipico del Principled).
@@ -1144,6 +1149,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
           vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
           float G1l = G1_smith(NoL, a2);
           peso *= (2.0 / pr) * F * G1l * aten * saten;
+          es_delta = (rough < 0.03);
           d = normalize(Ld);
         } else {
           d = hemisferio(n, u2.x, u2.y);
@@ -1154,6 +1160,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     // El offset va SIEMPRE en la direccion del rayo. Con p + n*1e-3 el rayo de
     // SSS (d = hemisferio(-n), hacia adentro) nacia fuera de la superficie y
     // volvia a golpear la misma cara.
+    delta_prev = es_delta;
     o = p + d * 1e-3;
 
     float pv = max(peso.x, max(peso.y, peso.z));
