@@ -497,6 +497,104 @@ struct VkCtx {
   std::vector<Buffer> buffers;
 };
 
+
+// Sube un buffer de escena a VRAM. Los SSBO de geometria/BVH/texturas se crean
+// HOST_VISIBLE y el shader los leia por PCIe en cada rayo; con DEVICE_LOCAL se
+// leen a ancho de banda de GDDR. El staging es temporal.
+static bool mover_a_vram(VkCtx &c, Buffer &b) {
+  if (!b.buf || b.size == 0) return true;
+
+  VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  ci.size = b.size;
+  ci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkBuffer dst = VK_NULL_HANDLE;
+  if (vkCreateBuffer(c.dev, &ci, nullptr, &dst) != VK_SUCCESS) return false;
+
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(c.dev, dst, &req);
+  VkPhysicalDeviceMemoryProperties props;
+  vkGetPhysicalDeviceMemoryProperties(c.phys, &props);
+  uint32_t tipo = UINT32_MAX;
+  for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+    if ((req.memoryTypeBits & (1u << i)) &&
+        (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+      tipo = i;
+      break;
+    }
+  }
+  if (tipo == UINT32_MAX) { vkDestroyBuffer(c.dev, dst, nullptr); return false; }
+
+  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai.allocationSize = req.size;
+  ai.memoryTypeIndex = tipo;
+  VkDeviceMemory mem = VK_NULL_HANDLE;
+  if (vkAllocateMemory(c.dev, &ai, nullptr, &mem) != VK_SUCCESS) {
+    vkDestroyBuffer(c.dev, dst, nullptr);
+    return false;
+  }
+  vkBindBufferMemory(c.dev, dst, mem, 0);
+
+  // staging con los datos que ya estan mapeados
+  VkBufferCreateInfo si{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  si.size = b.size;
+  si.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  si.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VkBuffer stg = VK_NULL_HANDLE;
+  vkCreateBuffer(c.dev, &si, nullptr, &stg);
+  VkMemoryRequirements rq2;
+  vkGetBufferMemoryRequirements(c.dev, stg, &rq2);
+  uint32_t t2 = UINT32_MAX;
+  for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+    if ((rq2.memoryTypeBits & (1u << i)) &&
+        (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+      t2 = i;
+      break;
+    }
+  }
+  VkMemoryAllocateInfo ai2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ai2.allocationSize = rq2.size;
+  ai2.memoryTypeIndex = t2;
+  VkDeviceMemory mem2 = VK_NULL_HANDLE;
+  vkAllocateMemory(c.dev, &ai2, nullptr, &mem2);
+  vkBindBufferMemory(c.dev, stg, mem2, 0);
+  void *m2 = nullptr;
+  vkMapMemory(c.dev, mem2, 0, b.size, 0, &m2);
+  std::memcpy(m2, b.map, (size_t)b.size);
+  vkUnmapMemory(c.dev, mem2);
+
+  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cbai.commandPool = c.pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  vkAllocateCommandBuffers(c.dev, &cbai, &cb);
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cb, &bi);
+  VkBufferCopy copia{0, 0, b.size};
+  vkCmdCopyBuffer(cb, stg, dst, 1, &copia);
+  vkEndCommandBuffer(cb);
+  VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  sub.commandBufferCount = 1;
+  sub.pCommandBuffers = &cb;
+  vkQueueSubmit(c.cola, 1, &sub, VK_NULL_HANDLE);
+  vkQueueWaitIdle(c.cola);
+  vkFreeCommandBuffers(c.dev, c.pool, 1, &cb);
+
+  vkDestroyBuffer(c.dev, stg, nullptr);
+  vkFreeMemory(c.dev, mem2, nullptr);
+  vkUnmapMemory(c.dev, b.mem);
+  vkDestroyBuffer(c.dev, b.buf, nullptr);
+  vkFreeMemory(c.dev, b.mem, nullptr);
+
+  b.buf = dst;
+  b.mem = mem;
+  b.map = nullptr;
+  return true;
+}
+
 static bool crear_buffer(VkCtx &c, VkDeviceSize tam, VkBufferUsageFlags uso, Buffer &b) {
   b.size = tam;
   VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -734,7 +832,7 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
   // distinta y NO se promedian (con 0.35 se borraban las manchas del wallpaper).
   static const float umbral_alb = []() {
     const char *e = getenv("BTR_DENOISE_ALB");
-    return e ? (float)atof(e) : 0.06f;
+    return e ? (float)atof(e) : 0.20f;
   }();
   std::vector<float> tmp(c.size());
   for (int it = 0; it < iters; it++) {
@@ -1051,6 +1149,10 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       for (int k = 0; k < 72; k++) f[28 + i * 72 + k] = s.mats[i].proc[k];
   }
 
+  // Geometria, BVH, materiales, luces y texturas a VRAM
+  for (Buffer *bb : {&b_tris, &b_nodos, &b_idx, &b_mats, &b_luces, &b_extra, &b_blue})
+    mover_a_vram(c, *bb);
+
   VkDescriptorBufferInfo infos[12] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
                                      {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
@@ -1081,7 +1183,9 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   VK_CHECK(vkCreateFence(c.dev, &fci, nullptr, &fence));
 
   uint32_t *pp = (uint32_t *)b_params.map;
-  int por_pasada = 1;
+  int por_pasada = std::getenv("BTR_POR_PASADA") ? std::atoi(std::getenv("BTR_POR_PASADA")) : 4;
+  if (por_pasada < 1) por_pasada = 1;
+  if (por_pasada > 32) por_pasada = 32;
   uint32_t pasadas = (uint32_t)((muestras + por_pasada - 1) / por_pasada);
   pp[2] = (uint32_t)por_pasada;
 
@@ -1130,7 +1234,27 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(aov_pos.data(), b_pos.map, aov_pos.size() * sizeof(float));
   {
     const char *dn = std::getenv("BTR_DENOISE");
-    if (!dn || std::atoi(dn) != 0) denoise_atrous(hdr, aov_alb, aov_nor, w, h, 4);
+    if (!dn || std::atoi(dn) != 0) {
+      // Demodulacion: se filtra la ILUMINACION (suave), no el color con la
+      // textura ya multiplicada. El detalle de alta frecuencia del material se
+      // conserva exacto y el filtro puede ser mas agresivo donde toca.
+      std::vector<float> ilum(hdr.size());
+      for (size_t i = 0; i < (size_t)w * h; i++) {
+        for (int k = 0; k < 3; k++) {
+          float a = aov_alb[i * 4 + k];
+          ilum[i * 4 + k] = hdr[i * 4 + k] / (a > 0.01f ? a : 0.01f);
+        }
+        ilum[i * 4 + 3] = hdr[i * 4 + 3];
+      }
+      denoise_atrous(ilum, aov_alb, aov_nor, w, h, 4);
+      for (size_t i = 0; i < (size_t)w * h; i++) {
+        for (int k = 0; k < 3; k++) {
+          float a = aov_alb[i * 4 + k];
+          hdr[i * 4 + k] = ilum[i * 4 + k] * (a > 0.01f ? a : 0.01f);
+        }
+        hdr[i * 4 + 3] = ilum[i * 4 + 3];
+      }
+    }
   }
   {
     int nf = std::getenv("BTR_CAUSTICS") ? std::atoi(std::getenv("BTR_CAUSTICS")) : 0;
