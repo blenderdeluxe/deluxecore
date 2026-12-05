@@ -75,9 +75,10 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 ||
-      (std::memcmp(magic, "BTR1", 4) != 0 && std::memcmp(magic, "BTR2", 4) != 0)) {
-    std::fclose(f); error = "no es un archivo BTR"; return false;
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR3", 4) != 0) {
+    std::fclose(f);
+    error = "formato .btr viejo: reexporta la escena con tools/exportar_btr.py";
+    return false;
   }
   uint32_t cab[4];
   if (std::fread(cab, 4, 4, f) != 4) { std::fclose(f); error = "cabecera corta"; return false; }
@@ -117,7 +118,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
 
   // texturas: w, h y w*h*3 floats RGB
   std::vector<TexMeta> metas;
-  if (std::memcmp(magic, "BTR2", 4) == 0) {
+  if (magic[3] >= '2') {
     uint32_t nt = 0;
     std::fread(&nt, 4, 1, f);
     metas.resize(nt);
@@ -141,7 +142,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     std::fread(&nv, 4, 1, f);
     std::vector<Vec3> p(nv), n(nv);
     std::vector<Vec2> uv(nv);
-    bool con_uv = (std::memcmp(magic, "BTR2", 4) == 0);
+    bool con_uv = (magic[3] >= '2');
     for (uint32_t i = 0; i < nv; i++) {
       float v[8] = {0, 0, 0, 0, 0, 1, 0, 0};
       size_t cuantos = con_uv ? 8 : 6;
@@ -152,16 +153,53 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     }
     uint32_t nt = 0;
     std::fread(&nt, 4, 1, f);
+    struct TLocal { uint32_t a, b, c, mat; };
+    std::vector<TLocal> tris(nt);
     for (uint32_t i = 0; i < nt; i++) {
-      uint32_t t[4];
-      if (std::fread(t, 4, 4, f) != 4) break;
-      if (t[0] >= nv || t[1] >= nv || t[2] >= nv) continue;
-      Tri tri;
-      tri.a = p[t[0]]; tri.b = p[t[1]]; tri.c = p[t[2]];
-      tri.na = n[t[0]]; tri.nb = n[t[1]]; tri.nc = n[t[2]];
-      tri.ua = uv[t[0]]; tri.ub = uv[t[1]]; tri.uc = uv[t[2]];
-      tri.mat = (int)t[3];
-      s.tris.push_back(tri);
+      uint32_t t4[4];
+      if (std::fread(t4, 4, 4, f) != 4) break;
+      tris[i] = {t4[0], t4[1], t4[2], t4[3]};
+    }
+
+    // instancias: una malla puede repetirse con distintas matrices
+    std::vector<float> mats;
+    uint32_t ninst = 1;
+    if (magic[3] >= '3') {
+      std::fread(&ninst, 4, 1, f);
+      if (ninst == 0) ninst = 1;
+      mats.resize(size_t(ninst) * 16);
+      if (std::fread(mats.data(), 4, mats.size(), f) != mats.size()) break;
+    }
+
+    for (uint32_t ins = 0; ins < ninst; ins++) {
+      float M[16];
+      if (ninst == 1 && mats.empty()) {
+        for (int k = 0; k < 16; k++) M[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+      } else {
+        for (int k = 0; k < 16; k++) M[k] = mats[ins * 16 + k];
+      }
+      auto xf = [&](const Vec3 &q) {
+        return Vec3(M[0] * q.x + M[1] * q.y + M[2] * q.z + M[3],
+                    M[4] * q.x + M[5] * q.y + M[6] * q.z + M[7],
+                    M[8] * q.x + M[9] * q.y + M[10] * q.z + M[11]);
+      };
+      auto xfn = [&](const Vec3 &q) {
+        Vec3 r(M[0] * q.x + M[1] * q.y + M[2] * q.z,
+               M[4] * q.x + M[5] * q.y + M[6] * q.z,
+               M[8] * q.x + M[9] * q.y + M[10] * q.z);
+        float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+        if (l > 1e-12f) { r.x /= l; r.y /= l; r.z /= l; }
+        return r;
+      };
+      for (const TLocal &tl : tris) {
+        if (tl.a >= nv || tl.b >= nv || tl.c >= nv) continue;
+        Tri tri;
+        tri.a = xf(p[tl.a]); tri.b = xf(p[tl.b]); tri.c = xf(p[tl.c]);
+        tri.na = xfn(n[tl.a]); tri.nb = xfn(n[tl.b]); tri.nc = xfn(n[tl.c]);
+        tri.ua = uv[tl.a]; tri.ub = uv[tl.b]; tri.uc = uv[tl.c];
+        tri.mat = (int)tl.mat;
+        s.tris.push_back(tri);
+      }
     }
   }
 

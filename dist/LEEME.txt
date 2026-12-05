@@ -1,4 +1,4 @@
-BLENDTRACE v1.4 - motor de render propio con Vulkan
+BLENDTRACE v1.5 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,17 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.5
+---------------------
+  - INSTANCING: las copias de una misma malla se exportan una sola vez y cada
+    una lleva su matriz. El .btr guarda vertices en espacio local y el motor
+    los transforma al cargar.
+    Medido con 200 cubos: .btr de 14 KB, exportacion en 1,07 s y 2414 tris.
+    Ahorra disco y tiempo de exportacion; la memoria de GPU es la misma
+    (las instancias se expanden al cargar).
+  - Formato BTR3. Los .btr viejos ahora se rechazan con un mensaje claro
+    ("reexporta la escena") en vez de fallar con bad_alloc.
 
 Que hay nuevo en v1.4
 ---------------------
@@ -171,6 +182,7 @@ Que soporta
   - Vidrio dielectrico con refraccion, TIR y Fresnel (Transmission Weight / IOR).
   - Texturas difusas por UV (imagen del Base Color, hasta 512 px).
   - Normal maps con TBN derivada de UV.
+  - Instancing: la misma malla repetida se exporta una vez con matrices.
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.

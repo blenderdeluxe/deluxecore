@@ -186,6 +186,7 @@ def main():
     texturas = []
     tex_indice = {}
     mallas = []
+    clave_indice = {}
     total_tris = 0
     for ob in escena.objects:
         if ob.type != "MESH":
@@ -200,7 +201,18 @@ def main():
             continue
         me.calc_loop_triangles()
         mw = ev.matrix_world
-        rot = mw.to_3x3().inverted().transposed()
+
+        nombres_mat = []
+        for ms in ob.material_slots:
+            nombres_mat.append(ms.material.name if ms.material else "")
+        clave = (me.name, tuple(nombres_mat))
+
+        matriz = tuple(float(mw[r][c]) for r in range(4) for c in range(4))
+        if clave in clave_indice:
+            mallas[clave_indice[clave]]["matrices"].append(matriz)
+            total_tris += len(mallas[clave_indice[clave]]["tris"])
+            ev.to_mesh_clear()
+            continue
 
         uvo = me.uv_layers.active
         verts = []
@@ -217,12 +229,12 @@ def main():
                 if li not in loop_a_vert:
                     loop_a_vert[li] = len(verts)
                     v = me.vertices[me.loops[li].vertex_index]
-                    p = mw @ v.co
+                    p = v.co
                     try:
                         nl = me.loops[li].normal
-                        n = (rot @ Vector((nl[0], nl[1], nl[2]))).normalized()
+                        n = Vector((nl[0], nl[1], nl[2])).normalized()
                     except Exception:
-                        n = (rot @ v.normal).normalized()
+                        n = v.normal.normalized()
                     if uvo:
                         uv = uvo.data[li].uv
                         uv0, uv1 = uv[0], uv[1]
@@ -233,7 +245,8 @@ def main():
             tris.append((idxs[0], idxs[1], idxs[2], mi))
 
         if tris:
-            mallas.append((verts, tris))
+            clave_indice[clave] = len(mallas)
+            mallas.append({"verts": verts, "tris": tris, "matrices": [matriz]})
             total_tris += len(tris)
         ev.to_mesh_clear()
 
@@ -256,7 +269,7 @@ def main():
         # SPOT se aproxima como punto
 
     with open(salida, "wb") as f:
-        f.write(b"BTR2")
+        f.write(b"BTR3")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -330,13 +343,17 @@ def main():
                 bpy.data.images.remove(img)
 
         f.write(struct.pack("<I", len(mallas)))
-        for verts, tris in mallas:
+        for m in mallas:
+            verts, tris = m["verts"], m["tris"]
             f.write(struct.pack("<I", len(verts)))
             for v in verts:
                 f.write(struct.pack("<8f", *v))
             f.write(struct.pack("<I", len(tris)))
             for t in tris:
                 f.write(struct.pack("<4I", *t))
+            f.write(struct.pack("<I", len(m["matrices"])))
+            for mat in m["matrices"]:
+                f.write(struct.pack("<16f", *mat))
 
         f.write(struct.pack("<I", len(luces)))
         for tipo, p, d, c, pot, tam, ang in luces:
