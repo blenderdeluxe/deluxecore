@@ -154,8 +154,21 @@ padding:9px 12px;border-radius:6px;margin-right:10px;cursor:pointer;font-size:14
 .campo label{margin:0 0 5px;font-size:12.5px}
 .barra i{display:block;height:100%;width:0;background:var(--acento);transition:width .25s}
 .estado{font-size:14px;color:var(--suave);margin-top:10px;display:flex;justify-content:space-between}
-.visor{min-height:320px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px}
-.visor img{max-width:100%;max-height:70vh;border-radius:8px;display:none}
+.visor{min-height:320px;display:flex;align-items:center;justify-content:center;flex-direction:column;
+gap:12px;overflow:auto;max-height:78vh;position:relative}
+.visor img{display:none;border-radius:8px}
+.visor.fit img{max-width:100%;max-height:70vh;margin:auto}
+.visor.real img{max-width:none;max-height:none;cursor:grab}
+.zoom{display:none;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center;
+position:sticky;top:0;background:var(--panel);padding:6px 0;z-index:2;border-bottom:1px solid var(--borde);width:100%}
+.zoom button{margin:0;width:auto;padding:8px 12px;min-height:38px;font-size:14px;
+background:#2c313a;color:var(--texto);font-weight:600}
+.zoom button.on{background:var(--acento);color:#20180a}
+.zoom span{font-size:13px;color:var(--suave);min-width:52px;text-align:center}
+.res{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px}
+.res button{margin:0;background:#2c313a;color:var(--texto);font-weight:600;padding:10px;min-height:42px;font-size:14px}
+.res button:hover{background:#3a404b}
+.res button.on{background:var(--acento);color:#20180a}
 .visor .pista{color:var(--suave);text-align:center;padding:40px 20px}
 pre{margin:14px 0 0;max-height:190px;overflow:auto;background:#0e1014;border:1px solid var(--borde);
 border-radius:8px;padding:12px;font-size:12.5px;color:#b9c0cb;white-space:pre-wrap}
@@ -178,14 +191,24 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px
       <div class="campo"><label>Alto</label>
         <input type="number" id="alto" value="720" min="64" max="4320"></div>
     </div>
-    <button id="preset" style="margin-top:10px;background:#2c313a;color:var(--texto);font-weight:600">
-      Ajustar alto a 16:9</button>
+    <div class="res">
+      <button data-res="720">720p</button>
+      <button data-res="1080">1080p</button>
+      <button data-res="2160">4K</button>
+    </div>
     <button id="render">Renderizar</button>
     <div class="barra"><i id="prog"></i></div>
     <div class="estado"><span id="fase">Listo para renderizar</span><span id="tiempo"></span></div>
   </div>
   <div class="tarjeta">
-    <div class="visor" id="visor">
+    <div class="zoom" id="zoom">
+      <button data-z="fit">Ajustar</button>
+      <button data-z="1">1:1</button>
+      <button data-z="menos">−</button>
+      <button data-z="mas">+</button>
+      <span id="zinfo">—</span>
+    </div>
+    <div class="visor fit" id="visor">
       <div class="pista" id="pista">Elige una escena y pulsa Renderizar.<br>El resultado aparecerá aquí.</div>
       <img id="img" alt="render">
     </div>
@@ -216,10 +239,18 @@ $('archivo').addEventListener('change', async ev => {
   const j = await r.json();
   if (j.ruta){ await cargarEscenas(); $('escena').value = j.ruta; }
 });
-$('preset').addEventListener('click', () => {
-  const w = parseInt($('ancho').value) || 1280;
-  $('alto').value = Math.round(w * 9 / 16);
-});
+function marcarRes(){
+  const h = parseInt($('alto').value) || 0;
+  document.querySelectorAll('[data-res]').forEach(b => b.classList.toggle('on', +b.dataset.res === h));
+}
+$('alto').addEventListener('input', marcarRes);
+marcarRes();
+document.querySelectorAll('[data-res]').forEach(b => b.addEventListener('click', () => {
+  $('alto').value = +b.dataset.res;
+  $('ancho').value = Math.round(+b.dataset.res * 16 / 9);
+  document.querySelectorAll('[data-res]').forEach(o => o.classList.remove('on'));
+  b.classList.add('on');
+}));
 $('render').addEventListener('click', async () => {
   if (ocupado) return;
   const escena = $('escena').value;
@@ -251,7 +282,8 @@ async function refrescar(){
       if (!img.src.endsWith(encodeURI(e.png))){
         img.src = '/api/imagen?ruta=' + encodeURIComponent(e.png) + '&t=' + Date.now();
       }
-      img.style.display = 'block'; $('pista').style.display = 'none';
+      if (img.style.display !== 'block'){ img.style.display = 'block'; barra.style.display = 'flex'; }
+      $('pista').style.display = 'none';
       $('tiempo').textContent = (e.fin - e.inicio).toFixed(1) + ' s';
       if (ocupado){ ocupado = false; eligio = false; $('render').disabled = false; }
     }
@@ -259,6 +291,60 @@ async function refrescar(){
       $('pista').style.display = 'block'; $('pista').textContent = e.error || 'Error'; }
   }catch(_){}
 }
+// ---- zoom de la imagen ----
+let zoom = 'fit';
+const visor = $('visor'), img = $('img'), barra = $('zoom');
+const PASOS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
+
+function aplicarZoom(){
+  if (zoom === 'fit'){
+    visor.classList.add('fit'); visor.classList.remove('real');
+    img.style.width = ''; img.style.maxWidth = ''; img.style.maxHeight = '';
+    $('zinfo').textContent = 'ajustar';
+  } else {
+    visor.classList.remove('fit'); visor.classList.add('real');
+    img.style.maxWidth = 'none'; img.style.maxHeight = 'none';
+    img.style.width = Math.round(img.naturalWidth * zoom) + 'px';
+    $('zinfo').textContent = Math.round(zoom * 100) + '%';
+  }
+  document.querySelectorAll('[data-z]').forEach(b => b.classList.remove('on'));
+  const activo = document.querySelector('[data-z="' + (zoom === 'fit' ? 'fit' : '1') + '"]');
+  if (activo && (zoom === 'fit' || zoom === 1)) activo.classList.add('on');
+}
+document.querySelectorAll('[data-z]').forEach(b => b.addEventListener('click', () => {
+  const v = b.dataset.z;
+  if (v === 'fit') zoom = 'fit';
+  else if (v === '1') zoom = 1;
+  else if (v === 'mas') {
+    zoom = PASOS.find(p => p > (zoom === 'fit' ? 1 : zoom)) || PASOS[PASOS.length - 1];
+  } else if (v === 'menos') {
+    const act = zoom === 'fit' ? 1 : zoom;
+    zoom = [...PASOS].reverse().find(p => p < act) || PASOS[0];
+  }
+  aplicarZoom();
+}));
+
+// arrastrar para moverse cuando está ampliada
+let pan = false, px = 0, py = 0, sl = 0, st = 0, movido = 0;
+visor.addEventListener('mousedown', e => {
+  if (zoom === 'fit') return;
+  pan = true; movido = 0; px = e.clientX; py = e.clientY;
+  sl = visor.scrollLeft; st = visor.scrollTop;
+  e.preventDefault();
+});
+window.addEventListener('mousemove', e => {
+  if (!pan) return;
+  movido += Math.abs(e.clientX - px) + Math.abs(e.clientY - py);
+  visor.scrollLeft = sl - (e.clientX - px);
+  visor.scrollTop = st - (e.clientY - py);
+});
+window.addEventListener('mouseup', () => { pan = false; });
+img.addEventListener('click', () => {
+  if (movido > 6) { movido = 0; return; }
+  zoom = (zoom === 'fit') ? 1 : 'fit';
+  aplicarZoom();
+});
+
 cargarEscenas(); setInterval(refrescar, 700);
 </script></body></html>
 """
