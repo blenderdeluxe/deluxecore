@@ -94,6 +94,7 @@ struct Scene {
   std::vector<float> tex_data;          // BTR5/6: RGBA8 empaquetado en 1 float
   std::vector<uint16_t> tex_data16;     // BTR9: tipos HDR, 4 medios float por texel
   std::vector<TexMeta> tex_metas;
+  int tex_entorno = -1;                 // indice de la textura equirect del mundo (BTRA)
 };
 
 static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
@@ -127,6 +128,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   if (std::fread(mundo, 4, 4, f) != 4) { std::fclose(f); error = "mundo corto"; return false; }
   s.world = Vec3(mundo[0], mundo[1], mundo[2]);
   s.world_pow = mundo[3];
+  // BTR10: indice de la textura equirect del mundo (-1 = fondo plano)
+  if (magic[3] >= 'A') {
+    int32_t ie = -1;
+    if (std::fread(&ie, 4, 1, f) != 1) { std::fclose(f); error = "entorno corto"; return false; }
+    s.tex_entorno = (int)ie;
+  }
   // BTR8: apertura del diafragma y distancia de foco
   if (magic[3] >= '8') {
     float dof[2] = {0.0f, 5.0f};
@@ -1881,6 +1888,79 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                   agregadas >= MAX_EMI ? " [tope: el resto no entra en NEE]" : "");
   }
 
+  // --- Entorno equirect (BTRA): luz de tipo 4 + CDF de importancia 64x32 ---
+  // La CDF va por luminancia * sin(theta) (angulo solido), en el mismo orden en
+  // que el shader indexa: celda = fila * 64 + columna, con la fila 0 abajo.
+  std::vector<float> cdf_entorno;
+  bool env_nee = true;
+  if (s.tex_entorno >= 0 && s.tex_entorno < (int)s.tex_metas.size() &&
+      s.tex_metas[s.tex_entorno].w > 0 && s.tex_metas[s.tex_entorno].h > 0) {
+    const TexMeta &em = s.tex_metas[s.tex_entorno];
+    preparar_tabla_srgb();
+    auto lum_texel = [&](int x, int y) -> double {
+      x = std::min(em.w - 1, std::max(0, x));
+      y = std::min(em.h - 1, std::max(0, y));
+      size_t k = (size_t)y * em.w + x;
+      double r, g, b;
+      if (em.tipo == 2) {
+        const uint16_t *p = s.tex_data16.data() + em.offset + k * 4;
+        r = medio_a_float(p[0]); g = medio_a_float(p[1]); b = medio_a_float(p[2]);
+      } else {
+        uint32_t p = ((const uint32_t *)(s.tex_data.data() + em.offset))[k];
+        int R = (int)(p & 255u), G = (int)((p >> 8) & 255u), B = (int)((p >> 16) & 255u);
+        if (em.tipo == 0) { r = srgb_lin[R]; g = srgb_lin[G]; b = srgb_lin[B]; }
+        else { r = R / 255.0; g = G / 255.0; b = B / 255.0; }
+      }
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const int GW = 64, GH = 32;
+    cdf_entorno.assign((size_t)GW * GH, 0.0f);
+    double total = 0.0, suma_sin = 0.0;
+    for (int cy = 0; cy < GH; cy++) {
+      double th = M_PI * (cy + 0.5) / GH;
+      double st = std::sin(th);
+      int y0 = (int)((double)cy * em.h / GH);
+      int y1 = std::max(y0 + 1, (int)((double)(cy + 1) * em.h / GH));
+      for (int cx = 0; cx < GW; cx++) {
+        int a0 = (int)((double)cx * em.w / GW), a1 = std::max(a0 + 1, (int)((double)(cx + 1) * em.w / GW));
+        double acc = 0.0;
+        int n = 0;
+        for (int y = y0; y < std::min(y1, em.h); y++)
+          for (int x = a0; x < std::min(a1, em.w); x++, n++) acc += lum_texel(x, y);
+        double lum = n ? acc / n : 0.0;
+        total += lum * st;
+        suma_sin += st;
+        cdf_entorno[(size_t)cy * GW + cx] = (float)total;
+      }
+    }
+    if (total > 1e-9) {
+      for (auto &v : cdf_entorno) v = (float)(v / total);
+    } else {
+      for (int c = 0; c < GW * GH; c++) cdf_entorno[c] = float(c + 1) / float(GW * GH);
+    }
+    double lum_media = (suma_sin > 1e-12) ? (total / suma_sin) : 0.0;
+    Light L;
+    L.tipo = 4;
+    L.pos = Vec3(0, 0, 0);
+    L.dir = Vec3(0, 0, 1);
+    L.color = Vec3(1, 1, 1);
+    L.rad = Vec3((float)lum_media, (float)lum_media, (float)lum_media);
+    L.size = 0.0f;
+    L.power = (float)(4.0 * M_PI * lum_media * M_PI);
+    // BTR_ENV_NEE=0 deja el entorno solo por muestreo de BSDF (A/B del MIS)
+    bool nee_entorno = !std::getenv("BTR_ENV_NEE") || std::atoi(std::getenv("BTR_ENV_NEE")) != 0;
+    env_nee = nee_entorno;
+    if (nee_entorno) {
+      // la luz NO entra en s.lights: el shader la muestrea como tecnica propia
+      // (una direccion por rebote), asi el MIS no depende de la CDF de luces
+      std::printf("Entorno: %dx%d (tipo %d), lum media %.4f, NEE por importancia 64x32\n",
+                  em.w, em.h, em.tipo, lum_media);
+    } else {
+      std::printf("Entorno: %dx%d (tipo %d), lum media %.4f, sin NEE (solo BSDF)\n",
+                  em.w, em.h, em.tipo, lum_media);
+    }
+  }
+
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
   Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra, b_pos, b_pases, b_luznodos;
@@ -1907,6 +1987,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   // Texturas a VkImage (una imagen array por tamaño/formato, con mips).
   std::vector<BucketTex> buckets;
   std::vector<int> bucket_de, capa_de;
+  int base_entorno = -1;   // base de la CDF del entorno dentro de `extra`
   if (!crear_texturas_vk(c, s, buckets, bucket_de, capa_de)) return false;
   {
     size_t texeles = 0;
@@ -1935,6 +2016,11 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       extra.push_back(vale ? (float)s.tex_metas[i].h : 0.0f);
       extra.push_back(vale ? (float)capa_de[i] : 0.0f);
       extra.push_back(vale ? (float)bucket_de[i] : 0.0f);
+    }
+    // la CDF del entorno va al final; su base viaja en params.entorno.z
+    if (!cdf_entorno.empty()) {
+      base_entorno = (int)extra.size();
+      extra.insert(extra.end(), cdf_entorno.begin(), cdf_entorno.end());
     }
     if (extra.empty()) extra.push_back(0.0f);
     if (!crear_buffer(c, sizeof(float) * extra.size(),
@@ -2020,8 +2106,13 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // cam2.w: sesgo de LOD de texturas en octavas (0 = sin sesgo; +1 = un mip
     // mas borroso). Sirve para calibrar el footprint y para pedir mas nitidez.
     f[31] = std::getenv("BTR_TEX_LOD") ? (float)std::atof(std::getenv("BTR_TEX_LOD")) : 0.0f;
+    // entorno: indice de textura, fuerza, base de la CDF y bandera
+    f[32] = (float)s.tex_entorno;
+    f[33] = s.world_pow;
+    f[34] = (float)(base_entorno >= 0 ? base_entorno : 0);
+    f[35] = (base_entorno >= 0) ? (env_nee ? 2.0f : 1.0f) : 0.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
-      for (int k = 0; k < 72; k++) f[32 + i * 72 + k] = s.mats[i].proc[k];
+      for (int k = 0; k < 72; k++) f[36 + i * 72 + k] = s.mats[i].proc[k];
   }
 
   // ---- Light BVH: hojas = luces, agrupadas por mediana en el eje mayor ----

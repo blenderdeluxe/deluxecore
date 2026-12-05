@@ -461,11 +461,20 @@ def main():
     # mundo
     mundo = (0.05, 0.05, 0.06)
     fuerza_mundo = 1.0
+    img_entorno = None
     if escena.world and escena.world.use_nodes:
         for n in escena.world.node_tree.nodes:
             if n.type == "BACKGROUND":
-                c = n.inputs["Color"].default_value
-                mundo = (c[0], c[1], c[2])
+                # si el color viene de una textura de entorno, va como textura
+                # equirect (tipo 2 si es HDR) y el fondo deja de ser plano
+                enlace = n.inputs["Color"].links[0] if n.inputs["Color"].is_linked else None
+                if enlace:
+                    src = enlace.from_node
+                    if src.type in ("TEX_ENVIRONMENT", "TEX_IMAGE") and getattr(src, "image", None):
+                        img_entorno = src.image
+                if not enlace:
+                    c = n.inputs["Color"].default_value
+                    mundo = (c[0], c[1], c[2])
                 fuerza_mundo = n.inputs["Strength"].default_value
                 break
 
@@ -633,9 +642,26 @@ def main():
                           d.energy, d.size, 0.0))
         # SPOT se aproxima como punto
 
+    # textura de entorno (equirect) del mundo, si el fondo no es un color plano
+    entorno_tex = None
+    if img_entorno is not None:
+        copia = img_entorno.copy()
+        w0, h0 = copia.size
+        tope = int(os.environ.get("BTR_ENV_MAX", "2048"))
+        if max(w0, h0) > tope:
+            esc_e = float(tope) / max(w0, h0)
+            copia.scale(max(1, int(w0 * esc_e)), max(1, int(h0 * esc_e)))
+        entorno_tex = copia
+
     temporal = salida + ".tmp"
     with open(temporal, "wb") as f:
-        f.write(b"BTR9")
+        # el entorno va primero para que su indice sea 0 y no dependa de los
+        # materiales; el bucle de escritura decide si es HDR por el contenido
+        idx_entorno = -1
+        if entorno_tex is not None:
+            texturas.append((entorno_tex, 2))
+            idx_entorno = len(texturas) - 1
+        f.write(b"BTRA")   # BTR10: agrega el indice de la textura de entorno
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -646,6 +672,7 @@ def main():
         f.write(struct.pack("<3f", up_prev.x, up_prev.y, up_prev.z))
         f.write(struct.pack("<3f", *mundo))
         f.write(struct.pack("<f", fuerza_mundo))
+        f.write(struct.pack("<i", idx_entorno))
         # BTR8: camara de lente delgada (radio del diafragma y distancia de foco)
         dof = cam.data.dof
         apertura, foco = 0.0, 5.0

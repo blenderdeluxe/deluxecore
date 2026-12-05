@@ -18,6 +18,7 @@ struct Params {
   vec4 camUp;     // xyz up, w = fov
   vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
   vec4 cam2;      // x = radio de apertura (m), y = foco (m), z = clamp, w = sesgo LOD
+  vec4 entorno;   // x = indice de textura del entorno, y = fuerza, z = base de la CDF, w = hay
   vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
 };
 
@@ -617,6 +618,104 @@ vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
   return vec3(1.0);
 }
 
+// ---------------------------------------------------------------- entorno
+// Mapa equirect con la convencion de Blender: el centro de la imagen mira a
+// +X, la fila 0 (abajo) es el nadir, y u = atan2(-y, x)/2pi + 0.5. Verificado
+// contra Cycles con un entorno de cuadrantes: con atan2(y, x) y v = acos(z)/pi
+// el cielo salia espejado y cabeza abajo.
+const int ENV_GW = 64;
+const int ENV_GH = 32;
+
+bool hay_entorno() { return params.entorno.w > 0.5; }
+
+vec2 entorno_uv(vec3 d) {
+  float u = atan(-d.y, d.x) * (0.5 / PI) + 0.5;
+  float v = 1.0 - acos(clamp(d.z, -1.0, 1.0)) / PI;
+  return vec2(u, v);
+}
+
+// radiancia del entorno en la direccion d. Los gradientes son una estimacion
+// del footprint (el entorno se ve a traves de un rayo, no hay dFdx).
+vec3 entorno(vec3 d) {
+  if (!hay_entorno()) return vec3(0.0);
+  vec2 uv = entorno_uv(d);
+  float fp = g_fp_pixel * 1.5;
+  vec2 gu = vec2(fp * 0.5 / PI, 0.0);
+  vec2 gv = vec2(0.0, fp / PI);
+  return muestrear_textura(int(params.entorno.x), uv, gu, gv) * params.entorno.y;
+}
+
+// pdf (por angulo solido) del muestreo por importancia del entorno. Devuelve 0
+// si la NEE del entorno esta apagada (BTR_ENV_NEE=0): en ese caso el rayo de
+// BSDF que se escapa lleva peso 1, porque no hay tecnica complementaria.
+float pdf_entorno(vec3 d) {
+  if (!hay_entorno() || params.entorno.w < 1.5) return 0.0;
+  vec2 uv = entorno_uv(d);
+  int cx = clamp(int(uv.x * float(ENV_GW)), 0, ENV_GW - 1);
+  int cy = clamp(int(uv.y * float(ENV_GH)), 0, ENV_GH - 1);
+  int c = cy * ENV_GW + cx;
+  int base = int(params.entorno.z);
+  float p = extra[base + c] - (c > 0 ? extra[base + c - 1] : 0.0);
+  float theta = uv.y * PI;
+  // dW = 2 pi^2 sin(theta) du dv ; la celda tiene densidad uniforme
+  return p * float(ENV_GW * ENV_GH) / (2.0 * PI * PI * max(1e-3, sin(theta)));
+}
+
+// elige una direccion del entorno con probabilidad proporcional a
+// luminancia * sin(theta) (CDF 64x32 construida en el host)
+vec3 muestrear_entorno(float u1, float u2, float u3, out float pdf) {
+  int base = int(params.entorno.z);
+  int n = ENV_GW * ENV_GH;
+  int lo = 0, hi = n - 1;
+  for (int it = 0; it < 12; it++) {
+    if (lo >= hi) break;
+    int mid = (lo + hi) >> 1;
+    if (extra[base + mid] <= u1) lo = mid + 1; else hi = mid;
+  }
+  int celda = clamp(lo, 0, n - 1);
+  float p_celda = extra[base + celda] - (celda > 0 ? extra[base + celda - 1] : 0.0);
+  float cu = (float(celda % ENV_GW) + u2) / float(ENV_GW);
+  float cv = (float(celda / ENV_GW) + u3) / float(ENV_GH);
+  float theta = (1.0 - cv) * PI;      // v = 0 es el nadir
+  float phi = (cu - 0.5) * 2.0 * PI;
+  float st = sin(theta);
+  pdf = max(1e-6, p_celda * float(n) / (2.0 * PI * PI * max(1e-3, st)));
+  return vec3(st * cos(phi), -st * sin(phi), cos(theta));
+}
+
+// Densidad del muestreo de BSDF del rebote para una direccion concreta: es la
+// mezcla de lobulos que usa traza() al elegir la direccion. Se usa en el MIS
+// contra el entorno (en la NEE y en el rayo que se escapa al cielo).
+float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough) {
+  float NoL = dot(n, L);
+  if (NoL <= 0.0) return 0.0;
+  float NoV = max(1e-4, dot(n, V));
+  vec3 H = normalize(V + L);
+  float NoH = max(0.0, dot(n, H));
+  float a2 = max(0.02, rough * rough);
+  float D = D_ggx(NoH, a2);
+  float pdf_spec = D * G1_smith(NoV, a2) / max(1e-5, 4.0 * NoV);
+  float pdf_dif = NoL / PI;
+  if (m.props.x > 0.5) {                    // metal
+    float pco_m = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+    float ac = max(0.02, m.coat.y * m.coat.y);
+    float Dc = D_ggx(NoH, ac);
+    float pdf_coat = Dc * G1_smith(NoV, ac) / max(1e-5, 4.0 * NoV);
+    return pco_m * pdf_coat + max(0.1, 1.0 - pco_m) * pdf_spec;
+  }
+  float psh = clamp(m.sheen.x, 0.0, 1.0) * 0.5;
+  float pco = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+  float pbase = max(0.10, 1.0 - psh - pco);
+  float suma = psh + pco + pbase;
+  psh /= suma; pco /= suma;
+  float pr = pbase / suma;
+  float ac = max(0.02, m.coat.y * m.coat.y);
+  float pdf_coat = D_ggx(NoH, ac) * G1_smith(NoV, ac) / max(1e-5, 4.0 * NoV);
+  // sheen: se muestrea por LTC, cuya pdf no es analitica; se aproxima con la
+  // del difuso (solo afecta al MIS cuando hay sheen y entorno a la vez)
+  return psh * pdf_dif + pco * pdf_coat + pr * (0.5 * pdf_spec + 0.5 * pdf_dif);
+}
+
 // Pases separados para composicion. La suma de los cinco es el beauty.
 struct Pases {
   vec3 dif_dir;
@@ -710,22 +809,39 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
   vec3 acum = vec3(0);
   esp_out = vec3(0);
   int nluces = int(params.counts.z);
-  if (nluces <= 0) return acum;
+  bool con_env = hay_entorno() && params.entorno.w > 1.5;
+  if (nluces <= 0 && !con_env) return acum;
   // K luces por muestra, estratificadas sobre la CDF de potencias.
   // En el primer rebote importa la calidad (8). En los rebotes secundarios el
   // aporte es menor y con 200 luces cada rayo de sombra cuesta: 2 alcanza.
   int K = min(reb == 0 ? 8 : 2, nluces);
-  for (int k = 0; k < K; k++) {
-    float u_sel = (float(k) + rnd(rng)) / float(K);
-    float p_sel = 0.0;
-    int i = elegir_luz_bvh(p, n, u_sel, p_sel);
-    if (p_sel <= 0.0) p_sel = max(1e-6, cdf_val(i) - (i > 0 ? cdf_val(i - 1) : 0.0));
-    Light L = lights[i];
+  // El entorno es una tecnica propia: una muestra por rebote, siempre, con su
+  // propia densidad (asi el MIS contra el BSDF no depende de la CDF de luces).
+  int total = K + (con_env ? 1 : 0);
+  for (int k = 0; k < total; k++) {
+    bool es_ent = (k == K && con_env);
+    float p_sel = 1.0;
+    int i = -1;
+    if (!es_ent) {
+      float u_sel = (float(k) + rnd(rng)) / float(K);
+      i = elegir_luz_bvh(p, n, u_sel, p_sel);
+      if (p_sel <= 0.0) p_sel = max(1e-6, cdf_val(i) - (i > 0 ? cdf_val(i - 1) : 0.0));
+    }
+    if (!es_ent && nluces <= 0) { break; }
+    Light L = es_ent ? lights[0] : lights[i];
     vec3 dir;
     float dist = 0.0;
     vec3 le;
     float area_luz = 0.0, cos_l = 1.0;
-    if (L.props.w < 0.5) {          // area
+    float pdf_ent = 0.0;
+    if (es_ent) {                   // entorno equirect: direccion por importancia
+      dir = muestrear_entorno(rnd(rng), rnd(rng), rnd(rng), pdf_ent);
+      // el cielo no esta a distancia infinita "sin geometria": hay que tirar el
+      // rayo de sombra igual, o la esfera no ocluye nada y todo sale de mas
+      if (ocluido(p + n * 1e-3, dir, 1e29)) continue;
+      le = entorno(dir) / max(1e-6, pdf_ent);   // el 1/pdf va en le, como en las luces
+      dist = 1e30;
+    } else if (L.props.w < 0.5) {          // area
       float radio = max(0.001, L.props.y * 0.5);
       vec3 nL = normalize(L.dir.xyz);
       vec3 t1 = abs(nL.z) < 0.9 ? normalize(cross(nL, vec3(0, 0, 1))) : normalize(cross(nL, vec3(1, 0, 0)));
@@ -752,7 +868,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       dir = normalize(-L.dir.xyz);
       le = L.color.rgb * L.props.x;
       dist = 1e30;
-    } else {                        // triangulo emisivo (tipo 3)
+    } else if (L.props.w < 3.5) {    // triangulo emisivo (tipo 3)
       vec3 v0 = L.pos.xyz, v1 = L.dir.xyz, v2 = L.color.xyz;
       float area_t = L.pos.w;
       vec2 uu = bn(px, 3 + (i & 1), reb);
@@ -772,12 +888,16 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     if (cos_s <= 0.0) continue;
     if (dist < 1e29 && ocluido(p + n * 1e-3, dir, dist * 0.9999)) continue;
 
-    // densidad de probabilidad del muestreo de la luz (angulo solido)
-    float pdf_luz = 1.0;
-    if (area_luz > 0.0) pdf_luz = (dist * dist) / max(1e-6, area_luz * cos_l);
-    pdf_luz /= p_sel;
-
+    // densidad de probabilidad del muestreo de la luz (angulo solido). El
+    // entorno ya trae su 1/pdf dentro de `le`, pero el MIS necesita la pdf.
     float peso_mis = 1.0;
+    if (es_ent) {
+      float pb = pdf_bsdf(n, V, dir, m, rough);
+      peso_mis = pdf_ent / max(1e-9, pdf_ent + pb);
+      // en el ultimo rebote no hay rayo de BSDF que pueda muestrear el cielo:
+      // la tecnica complementaria no existe y el peso tiene que ser 1
+      if (reb >= int(params.dims.w) - 1) peso_mis = 1.0;
+    }
     vec3 bsdf = vec3(0);
     vec3 dif = vec3(0), esp_t = vec3(0);   // se llenan en el caso difuso
     float w_dif = 1.0, w_esp = 1.0;
@@ -816,12 +936,9 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       float G1l = G1_smith(NoL, a);
       vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
       bsdf = D * G1v2 * G1l * F * comp / (4.0 * NoV * NoL);
-      // pdf del muestreo VNDF (no la GGX clasica): sin esto el MIS no corta los fireflies
-      float pdf_brdf = D * G1_smith(NoV, a) / max(1e-5, 4.0 * NoV);
       // Las luces analiticas NO son geometria en tris[]: ningun rayo de BSDF
-      // puede golpearlas, asi que el termino complementario del MIS no existe.
-      // Aplicarlo descartaba energia. Mientras no sean intersectables: 1.0.
-      peso_mis = 1.0;
+      // puede golpearlas. El unico muestreable por el BSDF es el entorno, y ese
+      // MIS ya se aplico arriba con pdf_bsdf().
     } else {
       // difuso con su MIS
       float pdf_dif = cos_s / PI;
@@ -852,9 +969,9 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       dif = dif * (aten * saten) + m.stint.rgb * (sheen_t * aten);
       esp_t = esp_t * (aten * saten) + coat_t;
       bsdf = dif * w_dif + esp_t * w_esp;
-      peso_mis = 1.0;
     }
-    float inv = peso_mis / (p_sel * float(K));
+    float kk = es_ent ? 1.0 : float(K);      // el entorno es su propia tecnica
+    float inv = peso_mis / (p_sel * kk);
     if (esp) {
       esp_out += le * (bsdf * (aten * saten) * cos_s + coat_t) * inv;
       acum += le * (m.stint.rgb * (sheen_t * aten)) * inv;
@@ -976,6 +1093,10 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
   // cubre el muestreo de luces, asi que solo se suma en el rayo de camara o
   // cuando el rebote anterior fue especular (espejo: NEE no puede hacerlo).
   bool delta_prev = true;
+  vec3 n_ant = vec3(0.0, 0.0, 1.0);   // superficie del rebote anterior: MIS con el entorno
+  vec3 V_ant = vec3(0.0, 0.0, 1.0);
+  Mat m_ant = mats[0];
+  float rough_ant = 0.5;
   for (int reb = 0; reb < int(params.dims.w); reb++) {
     float t; int ti; float u, v;
     bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
@@ -995,6 +1116,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         d = esfera_uniforme(rnd(rng), rnd(rng));
         o = x + d * 1e-4;
         peso *= params.medio.y;
+        delta_prev = true;   // el entorno no se muestrea desde el medio
         continue;
       }
     }
@@ -1002,12 +1124,27 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     if (!hay_geo) {
       // El cielo es emision: si solo va a `aporte`, main lo descarta al
       // reconstruir el beauty como suma de los cinco pases (salia negro).
-      vec3 cielo = peso * params.mundo.rgb * params.mundo.w;
+      vec3 cielo;
+      if (hay_entorno()) {
+        // MIS: la NEE del entorno tambien muestrea esas direcciones. Si el
+        // rebote anterior fue delta (espejo, vidrio) la luz no puede generar
+        // esa direccion: el peso es 1.
+        float w = 1.0;
+        if (!delta_prev) {
+          float pb = pdf_bsdf(n_ant, V_ant, d, m_ant, rough_ant);
+          float pe = pdf_entorno(d);
+          w = pb / max(1e-9, pb + pe);
+        }
+        cielo = peso * entorno(d) * w;
+      } else {
+        cielo = peso * params.mundo.rgb * params.mundo.w;
+      }
       aporte += cielo;
       ps.emi += cielo;
       break;
     }
     Tri tr = tris[ti];
+    vec3 d_entrada = d;   // direccion con la que llegamos (para el MIS del entorno)
     vec3 p = o + d * t;
     vec3 n_geo = normal_tri(tr, u, v);
     vec3 n = n_geo;
@@ -1209,6 +1346,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     // SSS (d = hemisferio(-n), hacia adentro) nacia fuera de la superficie y
     // volvia a golpear la misma cara.
     delta_prev = es_delta;
+    // lo que necesita el MIS del entorno si este rayo se escapa al cielo
+    n_ant = n;
+    V_ant = -d_entrada;
+    m_ant = m;
+    rough_ant = rough;
     o = p + d * 1e-3;
 
     float pv = max(peso.x, max(peso.y, peso.z));

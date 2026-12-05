@@ -179,6 +179,12 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
       pix[i * 3] = a_srgb(rr);
       pix[i * 3 + 1] = a_srgb(gg);
       pix[i * 3 + 2] = a_srgb(bb);
+    } else if (std::string(tm ? tm : "") == "lineal") {
+      // sin curva: solo clamp. Sirve para comparar contra otro motor con
+      // view_transform Standard (los valores lineales quedan 1:1).
+      pix[i * 3] = a_srgb(std::min(1.0f, std::max(0.0f, rr)));
+      pix[i * 3 + 1] = a_srgb(std::min(1.0f, std::max(0.0f, gg)));
+      pix[i * 3 + 2] = a_srgb(std::min(1.0f, std::max(0.0f, bb)));
     } else {
       // aces_curve(x, expo) multiplica por 0.6*expo; aca el valor ya viene
       // expuesto, asi que se aplica solo la curva
