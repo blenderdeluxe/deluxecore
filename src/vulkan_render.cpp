@@ -72,6 +72,7 @@ struct Light {
   int tipo = 1;
   Vec3 pos, dir{0, 0, -1}, color{1, 1, 1};
   float power = 100, size = 1, angle = 0.1f;
+  Vec3 rad{0, 0, 0};   // solo tipo 3: radiancia del triangulo emisivo
 };
 
 struct Camera {
@@ -1274,7 +1275,7 @@ static void aplicar_bloom(std::vector<float> &hdr, int w, int h, float fuerza,
 
 #include "causticas.h"
 
-static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, int ah) {
+static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) {
   int w = aw > 0 ? aw : s.w;
   int h = ah > 0 ? ah : s.h;
   int muestras = spp > 0 ? spp : s.spp;
@@ -1302,6 +1303,37 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   const size_t blue_datos = blue.size();
   blue.resize(blue_datos + sizeof(ltc_sheen_tab), 0);
   std::memcpy(blue.data() + blue_datos, ltc_sheen_tab, sizeof(ltc_sheen_tab));
+
+  // --- Mallas emisivas como luces triangulares (tipo 3) ---
+  // Sin esto, un emisor solo se encuentra por rebote de BSDF: es la fuente de
+  // ruido alrededor de la esfera emisiva. Se muestrea el area del triangulo y
+  // la emision de los impactos difusos se descarta (NEE, sin doble conteo).
+  {
+    int agregadas = 0;
+    const int MAX_EMI = 512;
+    for (size_t i = 0; i < s.tris.size() && agregadas < MAX_EMI; i++) {
+      const Tri &tr = s.tris[i];
+      if (tr.mat < 0 || tr.mat >= (int)s.mats.size()) continue;
+      const Material &mm = s.mats[tr.mat];
+      if (mm.emi_pow <= 1e-4f) continue;
+      float e1x = tr.b.x - tr.a.x, e1y = tr.b.y - tr.a.y, e1z = tr.b.z - tr.a.z;
+      float e2x = tr.c.x - tr.a.x, e2y = tr.c.y - tr.a.y, e2z = tr.c.z - tr.a.z;
+      float nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+      float area = 0.5f * std::sqrt(nx * nx + ny * ny + nz * nz);
+      if (area < 1e-9f) continue;
+      Light L;
+      L.tipo = 3;
+      L.pos = tr.a; L.dir = tr.b; L.color = tr.c;
+      L.size = area;
+      L.rad = Vec3(mm.emi.x * mm.emi_pow, mm.emi.y * mm.emi_pow, mm.emi.z * mm.emi_pow);
+      float lum = 0.2126f * L.rad.x + 0.7152f * L.rad.y + 0.0722f * L.rad.z;
+      if (lum <= 1e-6f) continue;
+      L.power = area * 3.14159265f * lum;
+      s.lights.push_back(L);
+      agregadas++;
+    }
+    if (agregadas) std::printf("Luces de malla emisiva: %d (tris totales %zu)\n", agregadas, s.tris.size());
+  }
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
@@ -1399,9 +1431,13 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   for (int i = 0; i < NL; i++) {
     float *p = (float *)b_luces.map + i * 16;
     const Light &L = s.lights[i];
-    float v[16] = {L.pos.x, L.pos.y, L.pos.z, 0, L.dir.x, L.dir.y, L.dir.z, 0,
+    float v[16] = {L.pos.x, L.pos.y, L.pos.z, (float)L.tipo >= 2.5f ? L.size : 0.0f,
+                   L.dir.x, L.dir.y, L.dir.z, 0,
                    L.color.x, L.color.y, L.color.z, 0,
-                   L.power, L.size, L.angle, (float)L.tipo};
+                   (float)L.tipo >= 2.5f ? L.rad.x : L.power,
+                   (float)L.tipo >= 2.5f ? L.rad.y : L.size,
+                   (float)L.tipo >= 2.5f ? L.rad.z : L.angle,
+                   (float)L.tipo};
     for (int k = 0; k < 16; k++) p[k] = v[k];
   }
   {
@@ -1462,6 +1498,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       for (int i = a; i < b; i++) {
         const Light &L = s.lights[ord[i]];
         if (L.tipo >= 0.5f && L.tipo < 1.5f) { omni = true; continue; }
+        if (L.tipo >= 2.5f) { omni = true; continue; }   // triangulo: sin cono
         float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
         if (l < 1e-6f) { omni = true; continue; }
         float w = std::max(1e-6f, L.power);
@@ -1477,6 +1514,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
         for (int i = a; i < b; i++) {
           const Light &L = s.lights[ord[i]];
           if (L.tipo >= 0.5f && L.tipo < 1.5f) continue;   // punto: sin direccion
+          if (L.tipo >= 2.5f) continue;                    // triangulo: sin cono
           float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
           if (l < 1e-6f) continue;
           float c = (L.dir.x * n.eje[0] + L.dir.y * n.eje[1] + L.dir.z * n.eje[2]) / l;
