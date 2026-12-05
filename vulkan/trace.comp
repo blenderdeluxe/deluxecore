@@ -520,6 +520,7 @@ vec3 muestrear_textura(int idx, vec2 uv) {
   vec4 inf = meta_textura(idx);
   int w = int(inf.x), h = int(inf.y), off = int(inf.z);
   if (w <= 0 || h <= 0) return vec3(1.0);
+  int tipo = int(inf.w);              // 0 = color sRGB, 1 = dato lineal
   vec2 t = fract(uv) * vec2(float(w), float(h)) - 0.5;
   ivec2 i0 = ivec2(floor(t));
   vec2 f = fract(t);
@@ -529,8 +530,15 @@ vec3 muestrear_textura(int idx, vec2 uv) {
       ivec2 q = i0 + ivec2(dx, dy);
       q.x = ((q.x % w) + w) % w;
       q.y = ((q.y % h) + h) % h;
-      int o = off + (q.y * w + q.x) * 3;
-      vec3 c = vec3(extra[o], extra[o + 1], extra[o + 2]);
+      // 1 float por texel con RGBA8 empaquetado (BTR6)
+      int o = off + (q.y * w + q.x);
+      uint bits = floatBitsToUint(extra[o]);
+      vec3 c = vec3(float(bits & 255u), float((bits >> 8) & 255u),
+                    float((bits >> 16) & 255u)) * (1.0 / 255.0);
+      if (tipo == 0) {
+        // sRGB -> lineal (las de color se guardaron codificadas)
+        c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+      }
       float wx = (dx == 0) ? (1.0 - f.x) : f.x;
       float wy = (dy == 0) ? (1.0 - f.y) : f.y;
       acc += c * wx * wy;

@@ -399,6 +399,23 @@ def main():
     lens = cam.data.lens
     fov = 2.0 * __import__("math").atan((sensor * 0.5) / lens)
 
+    # Camara del frame anterior, para el pase de motion vector. Si la escena no
+    # tiene animacion, es la misma y el motion sale en cero (correcto).
+    pos_prev, target_prev, up_prev = pos.copy(), target.copy(), up.copy()
+    f_actual = escena.frame_current
+    if f_actual > 1 or cam.animation_data is not None:
+        try:
+            escena.frame_set(max(1, f_actual - 1))
+            bpy.context.view_layer.update()
+            m2 = cam.matrix_world
+            pos_prev = m2.translation.copy()
+            target_prev = pos_prev + (m2.to_3x3() @ Vector((0.0, 0.0, -1.0)))
+            up_prev = (m2.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+            escena.frame_set(f_actual)
+            bpy.context.view_layer.update()
+        except Exception as e:
+            print("BTR: no pude leer el frame anterior:", e)
+
     # mundo
     mundo = (0.05, 0.05, 0.06)
     fuerza_mundo = 1.0
@@ -576,12 +593,15 @@ def main():
 
     temporal = salida + ".tmp"
     with open(temporal, "wb") as f:
-        f.write(b"BTR5")
+        f.write(b"BTR6")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
         f.write(struct.pack("<3f", up.x, up.y, up.z))
         f.write(struct.pack("<f", fov))
+        f.write(struct.pack("<3f", pos_prev.x, pos_prev.y, pos_prev.z))
+        f.write(struct.pack("<3f", target_prev.x, target_prev.y, target_prev.z))
+        f.write(struct.pack("<3f", up_prev.x, up_prev.y, up_prev.z))
         f.write(struct.pack("<3f", *mundo))
         f.write(struct.pack("<f", fuerza_mundo))
 
@@ -593,7 +613,7 @@ def main():
                 if max(w0, h0) > 1024:
                     esc = 1024.0 / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
-                texturas.append(copia)
+                texturas.append((copia, 1))   # normal: dato lineal
                 tex_indice[nm.name] = len(texturas) - 1
             for canal_img in (canal_de(mat, "Roughness"), canal_de(mat, "Metallic")):
                 if canal_img and canal_img.name not in tex_indice:
@@ -602,7 +622,7 @@ def main():
                     if max(w0, h0) > 1024:
                         esc = 1024.0 / max(w0, h0)
                         copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
-                    texturas.append(copia)
+                    texturas.append((copia, 1))   # roughness/metallic: dato
                     tex_indice[canal_img.name] = len(texturas) - 1
             img = textura_de(mat)
             if img and img.name not in tex_indice:
@@ -615,7 +635,7 @@ def main():
                 if max(w0, h0) > 1024:
                     esc = 1024.0 / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
-                texturas.append(copia)
+                texturas.append((copia, 0))   # base color: color sRGB
                 tex_indice[img.name] = len(texturas) - 1
 
         f.write(struct.pack("<I", len(mats)))
@@ -655,16 +675,33 @@ def main():
         except ImportError:
             np = None
         f.write(struct.pack("<I", len(texturas)))
-        for img in texturas:
+        for img, tipo_tex in texturas:
             w, h = img.size
             if np is not None:
                 px = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, 4)[:, :, :3]
-                datos = px.astype("<f4").tobytes()
+                px = np.clip(px, 0.0, 1.0)
+                if tipo_tex == 0:
+                    # el .pixels de Blender es lineal: se codifica a sRGB para
+                    # que 8 bits no hagan banding en las sombras
+                    px = np.where(px <= 0.0031308, px * 12.92,
+                                  1.055 * np.power(px, 1.0 / 2.4) - 0.055)
+                q = (np.clip(px, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint32)
+                emp = q[:, :, 0] | (q[:, :, 1] << 8) | (q[:, :, 2] << 16) | (255 << 24)
+                datos = emp.astype("<u4").tobytes()
             else:
                 px = img.pixels[:]
-                datos = b"".join(struct.pack("<3f", px[i], px[i + 1], px[i + 2])
-                                 for i in range(0, len(px), 4))
-            f.write(struct.pack("<II", w, h))
+                trozos = []
+                for i in range(0, len(px), 4):
+                    vals = []
+                    for k in range(3):
+                        v = min(1.0, max(0.0, px[i + k]))
+                        if tipo_tex == 0:
+                            v = v * 12.92 if v <= 0.0031308 else 1.055 * (v ** (1 / 2.4)) - 0.055
+                        vals.append(min(255, max(0, int(v * 255.0 + 0.5))))
+                    bits = vals[0] | (vals[1] << 8) | (vals[2] << 16) | (255 << 24)
+                    trozos.append(struct.pack("<I", bits))
+                datos = b"".join(trozos)
+            f.write(struct.pack("<III", w, h, tipo_tex))
             f.write(datos)
             if img.users == 0 or img.users == 1:
                 bpy.data.images.remove(img)

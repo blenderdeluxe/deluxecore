@@ -52,7 +52,7 @@ struct Material {
   float proc[72] = {0};
 };
 
-struct TexMeta { int w = 0, h = 0, offset = 0, _pad = 0; };
+struct TexMeta { int w = 0, h = 0, offset = 0, tipo = 0; };   // tipo: 0 color sRGB, 1 dato
 
 struct Tri {
   Vec3 a, b, c, na, nb, nc;
@@ -74,6 +74,7 @@ struct Camera {
 struct Scene {
   int w = 800, h = 600, spp = 64, bounces = 8;
   Camera cam;
+  Camera cam_prev;      // para motion vector (frame anterior)
   Vec3 world{0.05f, 0.05f, 0.06f};
   float world_pow = 1;
   std::vector<Material> mats;
@@ -87,9 +88,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR5", 4) != 0) {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5') {
     std::fclose(f);
-    error = "formato .btr viejo (se espera BTR5): reexporta la escena con tools/exportar_btr.py";
+    error = "formato .btr viejo (se espera BTR6): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -101,6 +102,15 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   s.cam.target = Vec3(cam[3], cam[4], cam[5]);
   s.cam.up = Vec3(cam[6], cam[7], cam[8]);
   s.cam.fov = cam[9];
+  float camp[9];
+  if (std::fread(camp, 4, 9, f) == 9) {
+    s.cam_prev.pos = Vec3(camp[0], camp[1], camp[2]);
+    s.cam_prev.target = Vec3(camp[3], camp[4], camp[5]);
+    s.cam_prev.up = Vec3(camp[6], camp[7], camp[8]);
+    s.cam_prev.fov = s.cam.fov;
+  } else {
+    s.cam_prev = s.cam;
+  }
   float mundo[4];
   if (std::fread(mundo, 4, 4, f) != 4) { std::fclose(f); error = "mundo corto"; return false; }
   s.world = Vec3(mundo[0], mundo[1], mundo[2]);
@@ -148,14 +158,24 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     std::fread(&nt, 4, 1, f);
     metas.resize(nt);
     for (uint32_t i = 0; i < nt; i++) {
-      uint32_t tw = 0, th = 0;
+      uint32_t tw = 0, th = 0, tipo = 1;
       std::fread(&tw, 4, 1, f);
       std::fread(&th, 4, 1, f);
       metas[i].w = (int)tw; metas[i].h = (int)th;
       metas[i].offset = (int)s.tex_data.size();
-      s.tex_data.resize(s.tex_data.size() + size_t(tw) * th * 3);
-      if (std::fread(s.tex_data.data() + metas[i].offset, 4, size_t(tw) * th * 3, f) !=
-          size_t(tw) * th * 3) break;
+      if (magic[3] >= '6') {
+        std::fread(&tipo, 4, 1, f);
+        metas[i].tipo = (int)tipo;
+        // BTR6: w*h uint32 empaquetados RGBA8 (1 float por texel, mismos bytes)
+        std::vector<uint32_t> emp((size_t)tw * th);
+        if (std::fread(emp.data(), 4, emp.size(), f) != emp.size()) break;
+        s.tex_data.resize(s.tex_data.size() + emp.size());
+        std::memcpy(s.tex_data.data() + metas[i].offset, emp.data(), emp.size() * 4);
+      } else {
+        s.tex_data.resize(s.tex_data.size() + size_t(tw) * th * 3);
+        if (std::fread(s.tex_data.data() + metas[i].offset, 4, size_t(tw) * th * 3, f) !=
+            size_t(tw) * th * 3) break;
+      }
     }
     s.tex_metas = metas;
   }
@@ -884,7 +904,8 @@ static bool escribir_exr(const char *ruta, int w, int h,
                          const std::vector<float> &alb,
                          const std::vector<float> &nor,
                          const std::vector<float> &pos,
-                         const std::vector<float> &pases) {
+                         const std::vector<float> &pases,
+                         const std::vector<float> &motion) {
   using namespace Imf;
   using namespace Imath;
   try {
@@ -964,8 +985,11 @@ static bool escribir_exr(const char *ruta, int w, int h,
     fb.insert("ao.R", Slice(HALF, (char *)hao.data(), px, sizeof(half) * w));
     fb.insert("depth.Z", Slice(HALF, (char *)hz.data(), px, sizeof(half) * w));
     fb.insert("alpha.A", Slice(HALF, (char *)hal.data(), px, sizeof(half) * w));
-    // motion en cero: el motor renderiza un frame estatico, no hay delta temporal
-    std::vector<half> hmx(n, half(0.0f)), hmy(n, half(0.0f));
+    std::vector<half> hmx(n), hmy(n);
+    for (size_t i = 0; i < n; i++) {
+      hmx[i] = half(motion[i * 2 + 0]);
+      hmy[i] = half(motion[i * 2 + 1]);
+    }
     fb.insert("motion.X", Slice(HALF, (char *)hmx.data(), px, sizeof(half) * w));
     fb.insert("motion.Y", Slice(HALF, (char *)hmy.data(), px, sizeof(half) * w));
     fb.insert("diffuse_direct.R", Slice(FLOAT, (char *)(hpd.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
@@ -1125,7 +1149,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       extra.push_back((float)s.tex_metas[i].w);
       extra.push_back((float)s.tex_metas[i].h);
       extra.push_back((float)(base_pix + (size_t)s.tex_metas[i].offset));
-      extra.push_back(0.0f);
+      extra.push_back((float)s.tex_metas[i].tipo);
     }
     extra.insert(extra.end(), s.tex_data.begin(), s.tex_data.end());
     if (extra.empty()) extra.push_back(0.0f);
@@ -1397,8 +1421,49 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float rad = std::getenv("BTR_BLOOM_RADIO") ? (float)std::atof(std::getenv("BTR_BLOOM_RADIO")) : 3.0f;
     aplicar_bloom(hdr, w, h, bloom, umb, rad);
   }
+  // Motion vector de camara: se proyecta la posicion world con la camara actual
+  // y con la del frame anterior. En un render estatico el delta es cero.
+  std::vector<float> motion((size_t)w * h * 2, 0.0f);
+  {
+    auto proyectar = [](const Camera &c, const Vec3 &p, int w, int h, float &u, float &v) {
+      Vec3 fw{c.target.x - c.pos.x, c.target.y - c.pos.y, c.target.z - c.pos.z};
+      float lf = std::sqrt(fw.x * fw.x + fw.y * fw.y + fw.z * fw.z);
+      if (lf < 1e-8f) return false;
+      fw.x /= lf; fw.y /= lf; fw.z /= lf;
+      Vec3 rt{fw.y * c.up.z - fw.z * c.up.y, fw.z * c.up.x - fw.x * c.up.z,
+              fw.x * c.up.y - fw.y * c.up.x};
+      float lr = std::sqrt(rt.x * rt.x + rt.y * rt.y + rt.z * rt.z);
+      if (lr < 1e-8f) return false;
+      rt.x /= lr; rt.y /= lr; rt.z /= lr;
+      Vec3 up2{rt.y * fw.z - rt.z * fw.y, rt.z * fw.x - rt.x * fw.z,
+               rt.x * fw.y - rt.y * fw.x};
+      Vec3 d{p.x - c.pos.x, p.y - c.pos.y, p.z - c.pos.z};
+      float z = d.x * fw.x + d.y * fw.y + d.z * fw.z;
+      if (z <= 1e-6f) return false;
+      float th = std::tan(c.fov * 0.5f);
+      float asp = (float)w / (float)h;
+      float x = (d.x * rt.x + d.y * rt.y + d.z * rt.z) / (z * th * asp);
+      float y = (d.x * up2.x + d.y * up2.y + d.z * up2.z) / (z * th);
+      u = x * 0.5f + 0.5f;
+      v = 1.0f - (y * 0.5f + 0.5f);
+      return true;
+    };
+    int movidos = 0;
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      float uc, vc, up_, vp;
+      Vec3 p{aov_pos[i * 4], aov_pos[i * 4 + 1], aov_pos[i * 4 + 2]};
+      if (aov_pos[i * 4 + 3] <= 0.0f) continue;
+      if (!proyectar(s.cam, p, w, h, uc, vc)) continue;
+      if (!proyectar(s.cam_prev, p, w, h, up_, vp)) continue;
+      motion[i * 2 + 0] = (uc - up_) * (float)w;
+      motion[i * 2 + 1] = (vc - vp) * (float)h;
+      if (std::fabs(motion[i * 2 + 0]) + std::fabs(motion[i * 2 + 1]) > 0.01f) movidos++;
+    }
+    std::printf("Motion: %d pixeles con desplazamiento\n", movidos);
+  }
+
   if (!g_ruta_exr.empty()) {
-    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, aov_alb, aov_nor, aov_pos, aov_pases);
+    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, aov_alb, aov_nor, aov_pos, aov_pases, motion);
     std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
   }
   std::vector<uint8_t> pix;
