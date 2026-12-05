@@ -17,6 +17,7 @@ Formato (little endian):
 import struct
 import os
 import sys
+import math
 
 import bpy
 from mathutils import Vector
@@ -421,8 +422,20 @@ def main():
     target = pos + (m.to_3x3() @ Vector((0.0, 0.0, -1.0)))
     up = (m.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
     sensor = cam.data.sensor_width
+    sensor_h = cam.data.sensor_height
     lens = cam.data.lens
-    fov = 2.0 * __import__("math").atan((sensor * 0.5) / lens)
+    fit = cam.data.sensor_fit          # AUTO, HORIZONTAL o VERTICAL
+    # El motor espera el FOV VERTICAL. Blender con sensor_fit AUTO ajusta el
+    # sensor al lado mayor de la imagen, asi que en 16:9 hay que convertir.
+    if fit == "VERTICAL":
+        fov_y = 2.0 * math.atan((sensor_h * 0.5) / lens)
+    else:
+        fov_x = 2.0 * math.atan((sensor * 0.5) / lens)
+        if fit == "AUTO" and alto > ancho:
+            fov_y = fov_x              # AUTO en vertical: el sensor mapea el alto
+        else:
+            fov_y = 2.0 * math.atan(math.tan(fov_x * 0.5) * (float(alto) / float(ancho)))
+    fov = fov_y
 
     # Camara del frame anterior, para el pase de motion vector. Si la escena no
     # tiene animacion, es la misma y el motion sale en cero (correcto).
