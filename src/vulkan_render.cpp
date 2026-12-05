@@ -1296,7 +1296,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pos)) return false;
   if (!crear_buffer(c, (size_t)w * h * 5 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
-  if (!crear_buffer(c, std::max<size_t>(12 * 4, 12 * 4 * (s.lights.size() * 2 + 1)),
+  if (!crear_buffer(c, std::max<size_t>(16 * 4, 16 * 4 * (s.lights.size() * 2 + 1)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luznodos)) return false;
   // Un solo SSBO (la iGPU solo expone 11 bindings por stage):
   //   [0, NL)            CDF de potencias
@@ -1396,6 +1396,8 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     struct NodoLuz {
       float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
       float pot = 0.0f;
+      float eje[3] = {0.0f, 0.0f, 1.0f};   // eje de emision promedio del nodo
+      float cos_t = -1.0f;                 // apertura del cono (-1 = sin cono)
       int izq = -1, der = -1, luz = -1;
     };
     std::vector<NodoLuz> arbol;
@@ -1413,6 +1415,38 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
           n.mx[k] = std::max(n.mx[k], c[k]);
         }
         n.pot += L.power;
+      }
+      // Eje de emision promedio y cono que cubre TODAS las hojas del nodo.
+      // Una luz de area emite en un hemisferio (apertura 90 grados) y una de
+      // punto en todas las direcciones (sin cono): sin esto la importancia
+      // elegia luces que apuntan al otro lado y solo gastaba rayos de sombra.
+      double ax = 0, ay = 0, az = 0;
+      bool omni = false;
+      for (int i = a; i < b; i++) {
+        const Light &L = s.lights[ord[i]];
+        if (L.tipo >= 0.5f && L.tipo < 1.5f) { omni = true; continue; }
+        float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
+        if (l < 1e-6f) { omni = true; continue; }
+        float w = std::max(1e-6f, L.power);
+        ax += w * L.dir.x / l; ay += w * L.dir.y / l; az += w * L.dir.z / l;
+      }
+      float la = (float)std::sqrt(ax * ax + ay * ay + az * az);
+      if (omni || la < 1e-9f) {
+        n.cos_t = -1.0f;
+      } else {
+        n.eje[0] = (float)(ax / la); n.eje[1] = (float)(ay / la); n.eje[2] = (float)(az / la);
+        // semiapertura = max(angulo al eje + semiapertura propia de cada hoja)
+        float mitad = 0.0f;
+        for (int i = a; i < b; i++) {
+          const Light &L = s.lights[ord[i]];
+          if (L.tipo >= 0.5f && L.tipo < 1.5f) continue;   // punto: sin direccion
+          float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
+          if (l < 1e-6f) continue;
+          float c = (L.dir.x * n.eje[0] + L.dir.y * n.eje[1] + L.dir.z * n.eje[2]) / l;
+          float propia = (L.tipo < 0.5f) ? 1.5707963f : 0.0f;   // area: hemisferio
+          mitad = std::max(mitad, std::acos(std::min(1.0f, std::max(-1.0f, c))) + propia);
+        }
+        n.cos_t = std::cos(std::min(mitad, 3.14159265f));
       }
       int id = (int)arbol.size();
       arbol.push_back(n);
@@ -1450,13 +1484,15 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       arbol.push_back(n);
     }
 
-    std::vector<float> datos(arbol.size() * 12, 0.0f);
+    std::vector<float> datos(arbol.size() * 16, 0.0f);
     for (size_t i = 0; i < arbol.size(); i++) {
-      float *d = &datos[i * 12];
+      float *d = &datos[i * 16];
       d[0] = arbol[i].mn[0]; d[1] = arbol[i].mn[1]; d[2] = arbol[i].mn[2];
       d[3] = arbol[i].pot;
       d[4] = arbol[i].mx[0]; d[5] = arbol[i].mx[1]; d[6] = arbol[i].mx[2];
+      d[7] = arbol[i].cos_t;
       d[8] = (float)arbol[i].izq; d[9] = (float)arbol[i].der; d[10] = (float)arbol[i].luz;
+      d[12] = arbol[i].eje[0]; d[13] = arbol[i].eje[1]; d[14] = arbol[i].eje[2];
     }
     std::memcpy(b_luznodos.map, datos.data(),
                 std::min((size_t)b_luznodos.size, datos.size() * sizeof(float)));
@@ -1578,7 +1614,8 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       double ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0).count();
       std::printf("Denoise: %s, 4 iteraciones, %.1f ms%s\n",
-                  okd ? "GPU" : "CPU", ms, okd ? "" : " (fallback)");
+                  okd ? "GPU" : "CPU", ms,
+                  cpu ? " (forzado por BTR_DENOISE_CPU)" : (okd ? "" : " (fallback)"));
       for (size_t i = 0; i < (size_t)w * h; i++) {
         for (int k = 0; k < 3; k++) {
           float a = aov_alb[i * 4 + k];
