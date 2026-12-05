@@ -510,25 +510,21 @@ static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n
 }
 
 static bool crear_pipeline(VkCtx &c) {
-  VkDescriptorSetLayoutBinding binds[8]{};
-  for (int i = 0; i < 7; i++) {
+  VkDescriptorSetLayoutBinding binds[10]{};
+  for (int i = 0; i < 10; i++) {
     binds[i].binding = i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
     binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   }
-  binds[7].binding = 7;
-  binds[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  binds[7].descriptorCount = 1;
-  binds[7].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 8;
+  li.bindingCount = 10;
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
   VkDescriptorPoolSize tamanos[2] = {
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 1;
@@ -620,6 +616,50 @@ static bool iniciar_vulkan(VkCtx &c) {
 }
 
 // ---------------------------------------------------------------- render
+// Filtro a-trous (wavelet) guiado por albedo y normal. Sin historial temporal:
+// quita el ruido de Monte Carlo conservando bordes de geometria y de material.
+static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
+                           const std::vector<float> &nor, int w, int h, int iters) {
+  static const float kern[5][5] = {{1, 4, 6, 4, 1}, {4, 16, 24, 16, 4}, {6, 24, 36, 24, 6},
+                                   {4, 16, 24, 16, 4}, {1, 4, 6, 4, 1}};
+  std::vector<float> tmp(c.size());
+  for (int it = 0; it < iters; it++) {
+    int paso = 1 << it;
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        size_t p = ((size_t)y * w + x) * 4;
+        float lum_p = 0.2126f * c[p] + 0.7152f * c[p + 1] + 0.0722f * c[p + 2];
+        float s0 = 0, s1 = 0, s2 = 0, ws = 0;
+        for (int dy = -2; dy <= 2; dy++) {
+          int qy = y + dy * paso;
+          if (qy < 0 || qy >= h) continue;
+          for (int dx = -2; dx <= 2; dx++) {
+            int qx = x + dx * paso;
+            if (qx < 0 || qx >= w) continue;
+            size_t q = ((size_t)qy * w + qx) * 4;
+            float nd = nor[p] * nor[q] + nor[p + 1] * nor[q + 1] + nor[p + 2] * nor[q + 2];
+            if (nd < 0.9f) continue;
+            float da = fabsf(alb[p] - alb[q]) + fabsf(alb[p + 1] - alb[q + 1]) +
+                       fabsf(alb[p + 2] - alb[q + 2]);
+            if (da > 0.35f) continue;
+            float lq = 0.2126f * c[q] + 0.7152f * c[q + 1] + 0.0722f * c[q + 2];
+            float dc = fabsf(lum_p - lq) / (0.12f * lum_p + 0.02f);
+            float wgt = kern[dy + 2][dx + 2] * expf(-dc);
+            s0 += wgt * c[q]; s1 += wgt * c[q + 1]; s2 += wgt * c[q + 2];
+            ws += wgt;
+          }
+        }
+        if (ws > 1e-6f) {
+          tmp[p] = s0 / ws; tmp[p + 1] = s1 / ws; tmp[p + 2] = s2 / ws; tmp[p + 3] = c[p + 3];
+        } else {
+          tmp[p] = c[p]; tmp[p + 1] = c[p + 1]; tmp[p + 2] = c[p + 2]; tmp[p + 3] = c[p + 3];
+        }
+      }
+    }
+    c.swap(tmp);
+  }
+}
+
 static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, int ah) {
   int w = aw > 0 ? aw : s.w;
   int h = ah > 0 ? ah : s.h;
@@ -645,7 +685,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
-  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue;
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 28 * NT),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
@@ -660,6 +700,8 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_out)) return false;
   if (!crear_buffer(c, blue.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_blue)) return false;
   std::memcpy(b_blue.map, blue.data(), blue.size());
+  if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_alb)) return false;
+  if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
 
   // llenar tris: a,b,c,na,nb,nc + md(mat,0,0,0) = 7 vec4
   {
@@ -707,12 +749,13 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     f[20] = s.cam.up.x; f[21] = s.cam.up.y; f[22] = s.cam.up.z; f[23] = s.cam.fov;
   }
 
-  VkDescriptorBufferInfo infos[8] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
+  VkDescriptorBufferInfo infos[10] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
                                      {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
-                                     {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet escrituras[8]{};
-  for (int i = 0; i < 8; i++) {
+                                     {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE},
+                                     {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet escrituras[10]{};
+  for (int i = 0; i < 10; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     escrituras[i].dstSet = c.dset;
     escrituras[i].dstBinding = (uint32_t)i;
@@ -720,7 +763,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     escrituras[i].pBufferInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(c.dev, 8, escrituras, 0, nullptr);
+  vkUpdateDescriptorSets(c.dev, 10, escrituras, 0, nullptr);
 
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cbai.commandPool = c.pool;
@@ -776,6 +819,16 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(hdr.data(), b_out.map, hdr.size() * sizeof(float));
   float inv = 1.0f / (float)muestras;
   for (auto &v : hdr) v *= inv;
+  // denoiser guiado por albedo y normal
+  {
+    const char *dn = std::getenv("BTR_DENOISE");
+    if (!dn || std::atoi(dn) != 0) {
+      std::vector<float> alb((size_t)w * h * 4), nor((size_t)w * h * 4);
+      std::memcpy(alb.data(), b_alb.map, alb.size() * sizeof(float));
+      std::memcpy(nor.data(), b_nor.map, nor.size() * sizeof(float));
+      denoise_atrous(hdr, alb, nor, w, h, 4);
+    }
+  }
   std::vector<uint8_t> pix;
   float forzada = std::getenv("BTR_EXPOSURE") ? (float)std::atof(std::getenv("BTR_EXPOSURE")) : 0.0f;
   tonemap_a_bytes(hdr, w, h, 4, forzada, pix);

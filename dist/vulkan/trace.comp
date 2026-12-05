@@ -25,6 +25,8 @@ layout(std430, binding = 4) readonly buffer Lights { Light lights[]; };
 layout(std430, binding = 5) readonly buffer P { Params params; };
 layout(std430, binding = 6) buffer Out { vec4 salida[]; };
 layout(std430, binding = 7) readonly buffer Blue { uint blue_datos[]; };
+layout(std430, binding = 8) writeonly buffer Alb { vec4 albedo[]; };
+layout(std430, binding = 9) writeonly buffer Nor { vec4 normal[]; };
 
 const float PI = 3.14159265359;
 const int BLUE = 64;
@@ -158,6 +160,21 @@ vec3 normal_tri(Tri tr, float u, float v) {
   float lc = length(fc);
   return lc > 1e-12 ? fc / lc : vec3(0.0, 0.0, 1.0);
 }
+// AOV del primer impacto: albedo y normal, para el denoiser
+void aov(vec3 o, vec3 d, out vec3 alb, out vec3 nor) {
+  float tt; int ti; float u, v;
+  if (!trazar(o, d, 1e30, tt, ti, u, v)) {
+    alb = vec3(0.0);
+    nor = vec3(0.0, 0.0, 1.0);
+    return;
+  }
+  Tri tr = tris[ti];
+  nor = normal_tri(tr, u, v);
+  if (dot(nor, d) > 0.0) nor = -nor;
+  alb = mats[tr.md.x].base.rgb;
+}
+
+
 
 // ---------------------------------------------------------------- sombreado
 // --- microfacetas GGX (Heitz 2018, muestreo VNDF) ---
@@ -357,4 +374,15 @@ void main() {
     color *= 16.0 / lum;
   }
   salida[i] += vec4(color, 0.0);
+
+  // AOV (determinista, no depende de la muestra)
+  vec2 j0 = bn(px, 0, 0);
+  vec2 uv0 = (vec2(px) + j0) / vec2(params.dims.xy);
+  float sx0 = (2.0 * uv0.x - 1.0) * mitad * aspecto;
+  float sy0 = (1.0 - 2.0 * uv0.y) * mitad;
+  vec3 dir0 = normalize(fw + rt * sx0 + up * sy0);
+  vec3 alb, nor;
+  aov(params.camPos.xyz, dir0, alb, nor);
+  albedo[i] = vec4(alb, 1.0);
+  normal[i] = vec4(nor, 0.0);
 }

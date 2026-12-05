@@ -1,4 +1,4 @@
-BLENDTRACE v0.3 - motor de render propio con Vulkan
+BLENDTRACE v0.4 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -28,6 +28,13 @@ Requisitos en Windows
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
 
+Que hay nuevo en v0.4
+---------------------
+  - Denoiser a-trous propio (wavelet), guiado por albedo y normal: 16 muestras
+    con denoise se ven casi como 64 sin el. Sin dependencias externas.
+    Se apaga con la variable BTR_DENOISE=0.
+  - El shader escribe AOVs de albedo y normal en buffers aparte.
+
 Que hay nuevo en v0.3
 ---------------------
   - BVH con Surface Area Heuristic (12 cortes por eje): 2,6x mas rapido que
@@ -54,7 +61,8 @@ La tabla se recorre en tiles de 64 px, asi que el patron se repite cada 64.
 
 Velocidad medida (laptop, Intel UHD 620 integrada)
 --------------------------------------------------
-  Cornell box 480x360, 64 muestras: 3,9 s (antes 10 s con BVH de mediana).
+  Cornell box 480x360, 16 muestras + denoiser: 2,7 s (calidad tipo 64 spp).
+  Cornell box 480x360, 64 muestras sin denoise: 3,9 s.
   Metales 640x480, 128 muestras: 6,8 s. 320x240, 32 muestras: ~1,5 s.
 En una GPU dedicada (RTX) es bastante mas rapido. El motor divide el trabajo
 en pasadas de 1 muestra porque un dispatch gigante cuelga el driver de la iGPU.
@@ -72,8 +80,9 @@ Que NO tiene
 ------------
   - No lee el .blend de forma nativa: Blender 5 cambio el formato de archivo
     (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
-  - Sin denoiser, sin vidrio/refraccion, sin volumetria, sin animacion,
-    sin instancias, sin displacement.
+  - Denoiser sin historial temporal (puede suavizar algo en movimiento).
+  - Sin vidrio/refraccion, sin volumetria, sin animacion, sin instancias,
+    sin displacement, sin espectral, sin causticas.
   - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
   - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
 
