@@ -98,7 +98,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   char magic[4];
   if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5') {
     std::fclose(f);
-    error = "formato .btr viejo (se espera BTR6): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTR7): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -181,7 +181,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       if (magic[3] >= '6') {
         std::fread(&tipo, 4, 1, f);
         metas[i].tipo = (int)tipo;
-        // BTR6: w*h uint32 empaquetados RGBA8 (1 float por texel, mismos bytes)
+        // BTR5/6/7: w*h uint32 empaquetados RGBA8 (1 float por texel, mismos bytes)
         std::vector<uint32_t> emp((size_t)tw * th);
         if (std::fread(emp.data(), 4, emp.size(), f) != emp.size()) break;
         s.tex_data.resize(s.tex_data.size() + emp.size());
