@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -716,8 +718,8 @@ static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n
 }
 
 static bool crear_pipeline(VkCtx &c) {
-  VkDescriptorSetLayoutBinding binds[13]{};
-  for (int i = 0; i < 13; i++) {
+  VkDescriptorSetLayoutBinding binds[14]{};
+  for (int i = 0; i < 14; i++) {
     binds[i].binding = i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
@@ -725,7 +727,7 @@ static bool crear_pipeline(VkCtx &c) {
   }
 
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 13;
+  li.bindingCount = 14;
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
@@ -1083,7 +1085,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
-  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra, b_pos, b_pases;
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra, b_pos, b_pases, b_luznodos;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 36 * NT),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
@@ -1102,6 +1104,8 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pos)) return false;
   if (!crear_buffer(c, (size_t)w * h * 5 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
+  if (!crear_buffer(c, std::max<size_t>(12 * 4, 12 * 4 * (s.lights.size() * 2 + 1)),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luznodos)) return false;
   // Un solo SSBO (la iGPU solo expone 11 bindings por stage):
   //   [0, NL)            CDF de potencias
   //   [NL, NL+nt*4)      metadatos por textura (w, h, offset absoluto, 0)
@@ -1195,19 +1199,91 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       for (int k = 0; k < 72; k++) f[28 + i * 72 + k] = s.mats[i].proc[k];
   }
 
+  // ---- Light BVH: hojas = luces, agrupadas por mediana en el eje mayor ----
+  {
+    struct NodoLuz {
+      float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+      float pot = 0.0f;
+      int izq = -1, der = -1, luz = -1;
+    };
+    std::vector<NodoLuz> arbol;
+    std::vector<int> ord(s.lights.size());
+    std::iota(ord.begin(), ord.end(), 0);
+    arbol.reserve(s.lights.size() * 2 + 1);
+
+    std::function<int(int, int)> construir = [&](int a, int b) -> int {
+      NodoLuz n;
+      for (int i = a; i < b; i++) {
+        const Light &L = s.lights[ord[i]];
+        float c[3] = {L.pos.x, L.pos.y, L.pos.z};
+        for (int k = 0; k < 3; k++) {
+          n.mn[k] = std::min(n.mn[k], c[k]);
+          n.mx[k] = std::max(n.mx[k], c[k]);
+        }
+        n.pot += L.power;
+      }
+      int id = (int)arbol.size();
+      arbol.push_back(n);
+      if (b - a <= 1) {
+        arbol[id].luz = (a < b) ? ord[a] : 0;
+        return id;
+      }
+      int eje = 0;
+      float mejor = -1.0f;
+      for (int k = 0; k < 3; k++) {
+        float e = arbol[id].mx[k] - arbol[id].mn[k];
+        if (e > mejor) { mejor = e; eje = k; }
+      }
+      int mid = (a + b) / 2;
+      std::nth_element(ord.begin() + a, ord.begin() + mid, ord.begin() + b,
+                       [&](int x, int y) {
+                         const Light &A = s.lights[x];
+                         const Light &B = s.lights[y];
+                         float cx = eje == 0 ? A.pos.x : (eje == 1 ? A.pos.y : A.pos.z);
+                         float cy = eje == 0 ? B.pos.x : (eje == 1 ? B.pos.y : B.pos.z);
+                         return cx < cy;
+                       });
+      int iz = construir(a, mid);
+      int de = construir(mid, b);
+      arbol[id].izq = iz;
+      arbol[id].der = de;
+      return id;
+    };
+
+    if (!s.lights.empty()) {
+      construir(0, (int)s.lights.size());
+    } else {
+      NodoLuz n;
+      n.luz = 0;
+      arbol.push_back(n);
+    }
+
+    std::vector<float> datos(arbol.size() * 12, 0.0f);
+    for (size_t i = 0; i < arbol.size(); i++) {
+      float *d = &datos[i * 12];
+      d[0] = arbol[i].mn[0]; d[1] = arbol[i].mn[1]; d[2] = arbol[i].mn[2];
+      d[3] = arbol[i].pot;
+      d[4] = arbol[i].mx[0]; d[5] = arbol[i].mx[1]; d[6] = arbol[i].mx[2];
+      d[8] = (float)arbol[i].izq; d[9] = (float)arbol[i].der; d[10] = (float)arbol[i].luz;
+    }
+    std::memcpy(b_luznodos.map, datos.data(),
+                std::min((size_t)b_luznodos.size, datos.size() * sizeof(float)));
+    std::printf("Light BVH: %zu luces, %zu nodos\n", s.lights.size(), arbol.size());
+  }
+
   // Geometria, BVH, materiales, luces y texturas a VRAM
-  for (Buffer *bb : {&b_tris, &b_nodos, &b_idx, &b_mats, &b_luces, &b_extra, &b_blue})
+  for (Buffer *bb : {&b_tris, &b_nodos, &b_idx, &b_mats, &b_luces, &b_extra, &b_blue, &b_luznodos})
     mover_a_vram(c, *bb);
 
-  VkDescriptorBufferInfo infos[13] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
+  VkDescriptorBufferInfo infos[14] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
                                      {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
                                      {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE},
                                      {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE},
                                      {b_extra.buf, 0, VK_WHOLE_SIZE}, {b_pos.buf, 0, VK_WHOLE_SIZE},
-                                     {b_pases.buf, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet escrituras[13]{};
-  for (int i = 0; i < 13; i++) {
+                                     {b_pases.buf, 0, VK_WHOLE_SIZE}, {b_luznodos.buf, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet escrituras[14]{};
+  for (int i = 0; i < 14; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     escrituras[i].dstSet = c.dset;
     escrituras[i].dstBinding = (uint32_t)i;
@@ -1215,7 +1291,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     escrituras[i].pBufferInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(c.dev, 13, escrituras, 0, nullptr);
+  vkUpdateDescriptorSets(c.dev, 14, escrituras, 0, nullptr);
 
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cbai.commandPool = c.pool;
