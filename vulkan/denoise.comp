@@ -9,6 +9,8 @@ layout(std430, binding = 0) readonly buffer Src { vec4 src[]; };
 layout(std430, binding = 1) writeonly buffer Dst { vec4 dst[]; };
 layout(std430, binding = 2) readonly buffer Alb { vec4 alb[]; };
 layout(std430, binding = 3) readonly buffer Nor { vec4 nor[]; };
+// varianza relativa por pixel (desviacion/media) que deja el render: 0 = limpio.
+layout(std430, binding = 4) readonly buffer Var { float var[]; };
 
 layout(push_constant) uniform P {
   ivec4 dims;      // x=ancho, y=alto, z=paso
@@ -105,7 +107,10 @@ void main() {
       // clamp no debe arrastrar el pixel entero
       vec3 vq = clamp(src[q].rgb, cp.rgb * 0.25 - 0.02, cp.rgb * 4.0 + 0.05);
       float lq = dot(vq, LUMA);
-      float dc = abs(lum_p - lq) / (0.12 * lum_p + 0.02);
+      // Tolerancia segun la varianza real del pixel: donde el render ya converge
+      // el vecino tiene que parecerse mucho; donde hay grano se acepta mas.
+      float cv = clamp(var[p], 0.0, 4.0);
+      float dc = abs(lum_p - lq) / (0.12 * lum_p * (1.0 + cv) + 0.02);
       float wgt = k1[dy + 2] * k1[dx + 2] * exp(-dc);
       s += wgt * vq;
       ws += wgt;

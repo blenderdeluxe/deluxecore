@@ -562,6 +562,44 @@ def main():
     mallas = []
     clave_indice = {}
     total_tris = 0
+    # Bordes biselados: en la vida real ninguna arista es infinitamente filosa y
+    # una esquina redondeada atrapa un reflejo especular que es de las mejores
+    # pistas de fotorrealismo. Se hace con un modificador Bevel limitado por
+    # angulo (en una esfera suave no toca nada) y se evalua con el resto de la
+    # pila. BTR_BEVEL en metros; 0 = apagado.
+    bevel = float(os.environ.get("BTR_BEVEL", "0"))
+    if bevel > 0.0:
+        seg = int(os.environ.get("BTR_BEVEL_SEG", "2"))
+        ang = math.radians(float(os.environ.get("BTR_BEVEL_ANG", "30")))
+        n = 0
+        for ob in escena.objects:
+            if ob.type != "MESH" or ob.data.shape_keys:
+                continue
+            if any(m.type == "BEVEL" for m in ob.modifiers):
+                continue
+            m = ob.modifiers.new("BTR_bevel", "BEVEL")
+            m.width = bevel
+            m.segments = max(1, seg)
+            m.limit_method = "ANGLE"
+            m.angle_limit = ang
+            m.harden_normals = False
+            m.use_clamp_overlap = True
+            # El bisel solo se ve bien con sombreado suave por angulo: las caras
+            # planas del box siguen planas y la franja del bisel interpola la
+            # normal (sin esto son dos facetas y la arista se lee como un filo
+            # oscuro en vez de un reflejo).
+            try:
+                with bpy.context.temp_override(object=ob, active_object=ob,
+                                               selected_objects=[ob],
+                                               selected_editable_objects=[ob]):
+                    bpy.ops.object.shade_auto_smooth(angle=ang)
+            except Exception as e:
+                print("BTR: sin smooth por angulo en", ob.name, "-", e)
+            n += 1
+        if n:
+            print("BTR: bisel %.4f m (%d segmentos) en %d mallas" % (bevel, seg, n))
+            bpy.context.view_layer.update()
+            deps = bpy.context.evaluated_depsgraph_get()
     for ob in escena.objects:
         if ob.type != "MESH":
             continue

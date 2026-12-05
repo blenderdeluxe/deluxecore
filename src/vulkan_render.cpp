@@ -1441,26 +1441,34 @@ static bool iniciar_vulkan(VkCtx &c) {
 // antes (dividir por albedo) y remodula despues, igual que la version CPU.
 // Ruta de escape: BTR_DENOISE_CPU=1 fuerza la version de CPU.
 static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
-                        std::vector<float> &ilum, int w, int h, int iters) {
+                        std::vector<float> &ilum, int w, int h, int iters,
+                        const std::vector<float> *varianza = nullptr) {
   Buffer a, b;
   if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, a)) return false;
   if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b)) return false;
   std::memcpy(a.map, ilum.data(), ilum.size() * sizeof(float));
+  // sin varianza el shader lee ceros (var buffer obligatorio: el layout tiene 5)
+  Buffer varb;
+  std::vector<float> ceros;
+  if (!varianza) ceros.assign((size_t)w * h, 0.0f);
+  const std::vector<float> &vv = varianza ? *varianza : ceros;
+  if (!crear_buffer(c, vv.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, varb)) return false;
+  std::memcpy(varb.map, vv.data(), vv.size() * sizeof(float));
 
-  VkDescriptorSetLayoutBinding binds[4]{};
-  for (int i = 0; i < 4; i++) {
+  VkDescriptorSetLayoutBinding binds[5]{};
+  for (int i = 0; i < 5; i++) {
     binds[i].binding = (uint32_t)i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
     binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   }
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 4;
+  li.bindingCount = 5;
   li.pBindings = binds;
   VkDescriptorSetLayout dlayout = VK_NULL_HANDLE;
   if (vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &dlayout) != VK_SUCCESS) return false;
 
-  VkDescriptorPoolSize tam{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+  VkDescriptorPoolSize tam{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 2;
   pi.poolSizeCount = 1;
@@ -1478,13 +1486,14 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
 
   // set 0: a -> b / set 1: b -> a (asi no hay que reescribir descriptores)
   for (int s = 0; s < 2; s++) {
-    VkDescriptorBufferInfo infos[4] = {
+    VkDescriptorBufferInfo infos[5] = {
         {s == 0 ? a.buf : b.buf, 0, VK_WHOLE_SIZE},
         {s == 0 ? b.buf : a.buf, 0, VK_WHOLE_SIZE},
         {alb_buf.buf, 0, VK_WHOLE_SIZE},
-        {nor_buf.buf, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet esc[4]{};
-    for (int i = 0; i < 4; i++) {
+        {nor_buf.buf, 0, VK_WHOLE_SIZE},
+        {varb.buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet esc[5]{};
+    for (int i = 0; i < 5; i++) {
       esc[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       esc[i].dstSet = sets[s];
       esc[i].dstBinding = (uint32_t)i;
@@ -1492,7 +1501,7 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
       esc[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       esc[i].pBufferInfo = &infos[i];
     }
-    vkUpdateDescriptorSets(c.dev, 4, esc, 0, nullptr);
+    vkUpdateDescriptorSets(c.dev, 5, esc, 0, nullptr);
   }
 
   VkPushConstantRange rango{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
@@ -1579,13 +1588,15 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   vkDestroyDescriptorSetLayout(c.dev, dlayout, nullptr);
   vkDestroyBuffer(c.dev, a.buf, nullptr); vkFreeMemory(c.dev, a.mem, nullptr);
   vkDestroyBuffer(c.dev, b.buf, nullptr); vkFreeMemory(c.dev, b.mem, nullptr);
+  vkDestroyBuffer(c.dev, varb.buf, nullptr); vkFreeMemory(c.dev, varb.mem, nullptr);
   return ok;
 }
 
 // Filtro a-trous (wavelet) guiado por albedo y normal. Sin historial temporal:
 // quita el ruido de Monte Carlo conservando bordes de geometria y de material.
 static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
-                           const std::vector<float> &nor, int w, int h, int iters) {
+                           const std::vector<float> &nor, int w, int h, int iters,
+                           const std::vector<float> *varianza = nullptr) {
   static const float kern[5][5] = {{1, 4, 6, 4, 1}, {4, 16, 24, 16, 4}, {6, 24, 36, 24, 6},
                                    {4, 16, 24, 16, 4}, {1, 4, 6, 4, 1}};
   // Umbral de albedo: si dos pixeles tienen albedo distinto son material/textura
@@ -1669,7 +1680,10 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
                        fabsf(alb[p + 2] - alb[q + 2]);
             if (da > umbral_alb) continue;
             float lq = 0.2126f * c[q] + 0.7152f * c[q + 1] + 0.0722f * c[q + 2];
-            float dc = fabsf(lum_p - lq) / (0.12f * lum_p + 0.02f);
+            float cv = 0.0f;
+            if (varianza && p / 4 < varianza->size())
+              cv = std::min(4.0f, std::max(0.0f, (*varianza)[p / 4]));
+            float dc = fabsf(lum_p - lq) / (0.12f * lum_p * (1.0f + cv) + 0.02f);
             float wgt = kern[dy + 2][dx + 2] * expf(-dc);
             s0 += wgt * c[q]; s1 += wgt * c[q + 1]; s2 += wgt * c[q + 2];
             ws += wgt;
@@ -2181,10 +2195,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // asi que la NEE sigue siendo la buena y el umbral queda como perilla de
     // experimento, apagado por defecto.
     // y = rugosidad minima en rebotes secundarios (path simplification, 0 = off),
-    // z = jitter gaussiano del pixel (FIS), w = libre.
+    // z = jitter gaussiano del pixel (FIS) encendido, w = libre.
     f[36] = std::getenv("BTR_EMI_GLOSSY") ? (float)std::atof(std::getenv("BTR_EMI_GLOSSY")) : 0.0f;
     f[37] = std::getenv("BTR_ROUGH_MIN") ? (float)std::atof(std::getenv("BTR_ROUGH_MIN")) : 0.0f;
-    f[38] = std::getenv("BTR_JITTER_GAUSS") ? (float)std::atof(std::getenv("BTR_JITTER_GAUSS")) : 0.0f;
+    f[38] = std::getenv("BTR_JITTER_GAUSS") ? (float)std::atof(std::getenv("BTR_JITTER_GAUSS")) : 1.0f;
     f[39] = 0.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
@@ -2446,6 +2460,17 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     inv = 1.0f / (float)(pasadas * (uint32_t)por_pasada);
   for (auto &v : hdr) v *= inv;
   std::vector<float> hdr_crudo = hdr;   // sin denoise: es lo que va al EXR
+  // Varianza real por pixel: el shader acumula L y L^2 en el mismo vec4, asi que
+  // mean(L^2)-mean(L)^2 es la varianza de Monte Carlo sin gastar otro buffer por
+  // pixel durante el render. coeff. de variacion = sigma/media, acotado a 4.
+  std::vector<float> varianza((size_t)w * h, 0.0f);
+  const char *dv = std::getenv("BTR_DENOISE_VAR");
+  bool usar_var = !(dv && std::atoi(dv) == 0);
+  for (size_t i = 0; i < (size_t)w * h && usar_var; i++) {
+    float L = 0.2126f * hdr[i * 4] + 0.7152f * hdr[i * 4 + 1] + 0.0722f * hdr[i * 4 + 2];
+    float v = hdr[i * 4 + 3] - L * L;
+    varianza[i] = (L > 1e-5f && v > 0.0f) ? std::min(4.0f, std::sqrt(v) / L) : 0.0f;
+  }
   // AOVs del primer impacto (se usan para el denoiser y para el EXR)
   std::vector<float> aov_alb((size_t)w * h * 4), aov_nor((size_t)w * h * 4);
   std::memcpy(aov_alb.data(), b_alb.map, aov_alb.size() * sizeof(float));
@@ -2458,39 +2483,88 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   {
     const char *dn = std::getenv("BTR_DENOISE");
     if (!dn || std::atoi(dn) != 0) {
-      // Demodulacion: se filtra la ILUMINACION (suave), no el color con la
-      // textura ya multiplicada. El detalle de alta frecuencia del material se
-      // conserva exacto y el filtro puede ser mas agresivo donde toca.
-      std::vector<float> ilum(hdr.size());
-      for (size_t i = 0; i < (size_t)w * h; i++) {
-        for (int k = 0; k < 3; k++) {
-          float a = aov_alb[i * 4 + k];
-          ilum[i * 4 + k] = hdr[i * 4 + k] / (a > 0.01f ? a : 0.01f);
-        }
-        ilum[i * 4 + 3] = hdr[i * 4 + 3];
-      }
-      bool cpu = std::getenv("BTR_DENOISE_CPU") && std::atoi(std::getenv("BTR_DENOISE_CPU")) != 0;
-      bool okd = false;
-      auto t0 = std::chrono::steady_clock::now();
+      const char *cpu_e = std::getenv("BTR_DENOISE_CPU");
+      bool cpu = cpu_e && std::atoi(cpu_e) != 0;
       const char *it_e = std::getenv("BTR_DENOISE_ITER");
       int iters_dn = it_e ? std::atoi(it_e) : 5;
       if (iters_dn < 1) iters_dn = 1;
-      if (!cpu) okd = denoise_gpu(c, b_alb, b_nor, ilum, w, h, iters_dn);
-      if (!okd) denoise_atrous(ilum, aov_alb, aov_nor, w, h, iters_dn);
+      // Difusa y especular por separado: la difusa es suave y aguanta la cadena
+      // completa; un reflejo nitido (el metal del backroom, un vidrio) se borronea
+      // si se le aplican las mismas 5 iteraciones. La emision viaja con la
+      // especular: un emisor visto por un rebote es un reflejo.
+      bool separar = !(std::getenv("BTR_DENOISE_JUNTO") &&
+                       std::atoi(std::getenv("BTR_DENOISE_JUNTO")) != 0);
+      auto t0 = std::chrono::steady_clock::now();
+      bool okd = true;
+      if (separar) {
+        std::vector<float> dif(hdr.size(), 0.0f), esp(hdr.size(), 0.0f);
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+          for (int k = 0; k < 3; k++) {
+            const float *p = &aov_pases[i * 20 + k];
+            float d = p[0] + p[4];          // dif_dir + dif_ind
+            float a = aov_alb[i * 4 + k];
+            dif[i * 4 + k] = d / (a > 0.01f ? a : 0.01f);   // demodulada
+            esp[i * 4 + k] = p[8] + p[12] + p[16];          // esp_dir + esp_ind + emi
+          }
+          dif[i * 4 + 3] = esp[i * 4 + 3] = hdr[i * 4 + 3];
+        }
+        Buffer b_alb_uno;
+        bool hay_blanco = false;
+        if (!cpu && crear_buffer(c, dif.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                 b_alb_uno)) {
+          std::vector<float> uno((size_t)w * h * 4, 1.0f);
+          std::memcpy(b_alb_uno.map, uno.data(), uno.size() * sizeof(float));
+          hay_blanco = true;
+        }
+        // difusa: cadena completa; especular: 2 iteraciones y sin guia de albedo
+        // (el reflejo no se modula por el color base, ahi solo manda la normal)
+        int it_esp = std::max(1, (int)(iters_dn * 0.4f));
+        okd = (!cpu && hay_blanco)
+                  ? denoise_gpu(c, b_alb, b_nor, dif, w, h, iters_dn, &varianza) : false;
+        if (!okd) denoise_atrous(dif, aov_alb, aov_nor, w, h, iters_dn, &varianza);
+        bool okd2 = (!cpu && hay_blanco)
+                        ? denoise_gpu(c, b_alb_uno, b_nor, esp, w, h, it_esp, &varianza) : false;
+        if (!okd2) denoise_atrous(esp, aov_alb, aov_nor, w, h, it_esp, &varianza);
+        if (hay_blanco) {
+          vkDestroyBuffer(c.dev, b_alb_uno.buf, nullptr);
+          vkFreeMemory(c.dev, b_alb_uno.mem, nullptr);
+        }
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+          for (int k = 0; k < 3; k++) {
+            float a = aov_alb[i * 4 + k];
+            hdr[i * 4 + k] = dif[i * 4 + k] * (a > 0.01f ? a : 0.01f) + esp[i * 4 + k];
+          }
+        }
+        okd = okd && okd2;
+      } else {
+        // camino de antes: todo junto y demodulado por albedo
+        std::vector<float> ilum(hdr.size());
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+          for (int k = 0; k < 3; k++) {
+            float a = aov_alb[i * 4 + k];
+            ilum[i * 4 + k] = hdr[i * 4 + k] / (a > 0.01f ? a : 0.01f);
+          }
+          ilum[i * 4 + 3] = hdr[i * 4 + 3];
+        }
+        okd = (!cpu) ? denoise_gpu(c, b_alb, b_nor, ilum, w, h, iters_dn, &varianza) : false;
+        if (!okd) denoise_atrous(ilum, aov_alb, aov_nor, w, h, iters_dn, &varianza);
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+          for (int k = 0; k < 3; k++) {
+            float a = aov_alb[i * 4 + k];
+            hdr[i * 4 + k] = ilum[i * 4 + k] * (a > 0.01f ? a : 0.01f);
+          }
+          hdr[i * 4 + 3] = ilum[i * 4 + 3];
+        }
+      }
       double ms = std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0).count();
       const char *ff_e = std::getenv("BTR_FIREFLY");
       bool con_ff = !(ff_e && std::atoi(ff_e) == 0);
-      std::printf("Denoise: %s, %d iteraciones%s, %.1f ms%s\n",
-                  okd ? "GPU" : "CPU", iters_dn, con_ff ? " + prepaso anti-firefly" : "", ms,
+      std::printf("Denoise: %s, %d iteraciones%s%s, %.1f ms%s\n",
+                  okd ? "GPU" : "CPU", iters_dn,
+                  separar ? " (difusa) + especular aparte" : "",
+                  con_ff ? " + prepaso anti-firefly" : "", ms,
                   cpu ? " (forzado por BTR_DENOISE_CPU)" : (okd ? "" : " (fallback)"));
-      for (size_t i = 0; i < (size_t)w * h; i++) {
-        for (int k = 0; k < 3; k++) {
-          float a = aov_alb[i * 4 + k];
-          hdr[i * 4 + k] = ilum[i * 4 + k] * (a > 0.01f ? a : 0.01f);
-        }
-        hdr[i * 4 + 3] = ilum[i * 4 + 3];
-      }
     }
   }
   {

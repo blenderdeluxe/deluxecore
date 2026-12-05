@@ -1468,7 +1468,11 @@ void main() {
     color = vec3(0.0);
     esc = 0.0;
   }
-  salida[i] += vec4(color, 0.0);
+  // El componente w acumula la luminancia al cuadrado: con eso el host estima la
+  // varianza real por pixel (mean(L^2) - mean(L)^2) y el denoiser filtra mas
+  // donde hay mas ruido y menos donde la imagen ya esta limpia. El alpha del EXR
+  // sale de la normal, no de aca, asi que ese canal estaba libre.
+  salida[i] += vec4(color, lum * lum);
   // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
   pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, 1.0);
   pases_salida[i * 5 + 1] += vec4(pases_px.dif_ind * esc, 1.0);
