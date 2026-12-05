@@ -510,8 +510,8 @@ static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n
 }
 
 static bool crear_pipeline(VkCtx &c) {
-  VkDescriptorSetLayoutBinding binds[10]{};
-  for (int i = 0; i < 10; i++) {
+  VkDescriptorSetLayoutBinding binds[11]{};
+  for (int i = 0; i < 11; i++) {
     binds[i].binding = i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
@@ -519,12 +519,12 @@ static bool crear_pipeline(VkCtx &c) {
   }
 
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 10;
+  li.bindingCount = 11;
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
   VkDescriptorPoolSize tamanos[2] = {
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 1;
@@ -685,7 +685,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
-  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor;
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_cdf;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 28 * NT),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
@@ -702,6 +702,19 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(b_blue.map, blue.data(), blue.size());
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_alb)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * std::max(1, NL)),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_cdf)) return false;
+  {
+    // CDF de potencias para elegir la luz por importancia
+    float *p = (float *)b_cdf.map;
+    float suma = 0.0f;
+    for (int i = 0; i < NL; i++) suma += std::max(1e-6f, s.lights[i].power);
+    float acc = 0.0f;
+    for (int i = 0; i < NL; i++) {
+      acc += std::max(1e-6f, s.lights[i].power) / suma;
+      p[i] = acc;
+    }
+  }
 
   // llenar tris: a,b,c,na,nb,nc + md(mat,0,0,0) = 7 vec4
   {
@@ -749,13 +762,14 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     f[20] = s.cam.up.x; f[21] = s.cam.up.y; f[22] = s.cam.up.z; f[23] = s.cam.fov;
   }
 
-  VkDescriptorBufferInfo infos[10] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
+  VkDescriptorBufferInfo infos[11] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
                                      {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
                                      {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE},
-                                     {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet escrituras[10]{};
-  for (int i = 0; i < 10; i++) {
+                                     {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE},
+                                     {b_cdf.buf, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet escrituras[11]{};
+  for (int i = 0; i < 11; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     escrituras[i].dstSet = c.dset;
     escrituras[i].dstBinding = (uint32_t)i;
@@ -763,7 +777,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     escrituras[i].pBufferInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(c.dev, 10, escrituras, 0, nullptr);
+  vkUpdateDescriptorSets(c.dev, 11, escrituras, 0, nullptr);
 
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cbai.commandPool = c.pool;

@@ -1,4 +1,4 @@
-BLENDTRACE v0.4 - motor de render propio con Vulkan
+BLENDTRACE v0.5 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,14 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v0.5
+---------------------
+  - Muestreo de luces por importancia: cada muestra elige 8 luces
+    estratificadas sobre una CDF de potencias, en vez de recorrer todas.
+    Con 65 luces: 4,1 s -> 2,3 s a 320x240 y 8 spp, con ruido similar.
+  - Ojo: elegir UNA sola luz por muestra es 2x mas rapido pero mucho mas
+    ruidoso; la reutilizacion de reservorios (ReSTIR DI) es el paso que falta.
 
 Que hay nuevo en v0.4
 ---------------------
@@ -61,6 +69,7 @@ La tabla se recorre en tiles de 64 px, asi que el patron se repite cada 64.
 
 Velocidad medida (laptop, Intel UHD 620 integrada)
 --------------------------------------------------
+  Escena con 65 luces 320x240, 8 muestras: 2,3 s (antes 4,1 s recorriendo todas).
   Cornell box 480x360, 16 muestras + denoiser: 2,7 s (calidad tipo 64 spp).
   Cornell box 480x360, 64 muestras sin denoise: 3,9 s.
   Metales 640x480, 128 muestras: 6,8 s. 320x240, 32 muestras: ~1,5 s.
@@ -85,6 +94,7 @@ Que NO tiene
     sin displacement, sin espectral, sin causticas.
   - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
   - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
+  - Sin ReSTIR: no hay reservorios ni reutilizacion entre pixeles/pasadas.
 
 Archivos
 --------
@@ -97,6 +107,7 @@ Archivos
   vulkan\trace.spv      shader compilado
   tools\exportar_btr.py exportador que corre dentro de Blender
   tools\escena_metales.py escena de prueba de rugosidades
+  tools\escena_muchas_luces.py escena de 65 luces para medir muestreo
   libvulkan-1.a         import lib para compilar con MinGW
   ejemplo_*.png         renders de prueba
 
