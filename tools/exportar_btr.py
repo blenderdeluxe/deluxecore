@@ -574,7 +574,8 @@ def main():
                           d.energy, d.size, 0.0))
         # SPOT se aproxima como punto
 
-    with open(salida, "wb") as f:
+    temporal = salida + ".tmp"
+    with open(temporal, "wb") as f:
         f.write(b"BTR5")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
@@ -590,8 +591,8 @@ def main():
                 copia = nm.copy()
                 w0, h0 = copia.size
                 if max(w0, h0) > 512:
-                    f = 512.0 / max(w0, h0)
-                    copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
+                    esc = 512.0 / max(w0, h0)
+                    copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                 texturas.append(copia)
                 tex_indice[nm.name] = len(texturas) - 1
             for canal_img in (canal_de(mat, "Roughness"), canal_de(mat, "Metallic")):
@@ -599,8 +600,8 @@ def main():
                     copia = canal_img.copy()
                     w0, h0 = copia.size
                     if max(w0, h0) > 512:
-                        f = 512.0 / max(w0, h0)
-                        copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
+                        esc = 512.0 / max(w0, h0)
+                        copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                     texturas.append(copia)
                     tex_indice[canal_img.name] = len(texturas) - 1
             img = textura_de(mat)
@@ -612,8 +613,8 @@ def main():
                     pass
                 w0, h0 = copia.size
                 if max(w0, h0) > 512:
-                    f = 512.0 / max(w0, h0)
-                    copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
+                    esc = 512.0 / max(w0, h0)
+                    copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                 texturas.append(copia)
                 tex_indice[img.name] = len(texturas) - 1
 
@@ -688,6 +689,8 @@ def main():
             f.write(struct.pack("<3f", d.x, d.y, d.z))
             f.write(struct.pack("<3f", *c))
             f.write(struct.pack("<3f", pot, tam, ang))
+
+    os.replace(temporal, salida)
 
     print("BTR: %s | %dx%d | %d muestras | %d materiales | %d mallas | %d tris | %d luces"
           % (salida, ancho, alto, muestras, len(mats), len(mallas), total_tris, len(luces)))
