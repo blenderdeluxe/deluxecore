@@ -1,11 +1,11 @@
-BLENDTRACE v0.2 - motor de render propio con Vulkan
+BLENDTRACE v0.3 - motor de render propio con Vulkan
 ===================================================
 
 Que es
 ------
 Un motor de render escrito desde cero: path tracing en GPU con Vulkan compute,
-BVH propio, muestreo directo de luces y blue noise (Mitchell's best candidate)
-para el jitter de pixel y las direcciones de rebote.
+BVH con SAH, microfacetas GGX con muestreo VNDF, NEE con MIS, y blue noise
+(Mitchell's best candidate) para el jitter de pixel y las direcciones.
 
 No usa Cycles, ni OptiX, ni librerias de render: el trazado lo hace este codigo.
 Lo unico externo es Blender, que se usa para leer el .blend y exportarlo a un
@@ -28,6 +28,18 @@ Requisitos en Windows
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
 
+Que hay nuevo en v0.3
+---------------------
+  - BVH con Surface Area Heuristic (12 cortes por eje): 2,6x mas rapido que
+    partir por la mediana, con la imagen identica pixel a pixel.
+  - Materiales metalicos reales: GGX con muestreo VNDF (Heitz 2018). La
+    rugosidad ahora se ve: reflejo nitido en 0.02, difuso en 0.8.
+  - NEE con Multiple Importance Sampling para superficies especulares y
+    difusas, con la pdf correcta del muestreo VNDF.
+  - Rusia roulette con piso de probabilidad (0.05) y clamp de fireflies, para
+    que un camino raro no arruine el pixel.
+  - Normales protegidas contra triangulos degenerados (polos de esferas).
+
 Blue noise
 ----------
 Se genera al arrancar con el algoritmo de Mitchell: se parte de un punto al
@@ -42,8 +54,8 @@ La tabla se recorre en tiles de 64 px, asi que el patron se repite cada 64.
 
 Velocidad medida (laptop, Intel UHD 620 integrada)
 --------------------------------------------------
-  Cornell box 480x360, 64 muestras: 10 s en GPU (vs ~40 s el CPU del mismo
-  motor). 320x240, 32 muestras: 3,8 s.
+  Cornell box 480x360, 64 muestras: 3,9 s (antes 10 s con BVH de mediana).
+  Metales 640x480, 128 muestras: 6,8 s. 320x240, 32 muestras: ~1,5 s.
 En una GPU dedicada (RTX) es bastante mas rapido. El motor divide el trabajo
 en pasadas de 1 muestra porque un dispatch gigante cuelga el driver de la iGPU.
 
@@ -51,6 +63,7 @@ Que soporta
 -----------
   - Mallas trianguladas con normales suaves.
   - Principled BSDF: color base, metallic, roughness, emision.
+  - Metal y dielectrico difuso. GGX con VNDF para el especular.
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES, PNG.
@@ -61,24 +74,26 @@ Que NO tiene
     (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
   - Sin denoiser, sin vidrio/refraccion, sin volumetria, sin animacion,
     sin instancias, sin displacement.
-  - Sin BVH con SAH ni traversal empaquetado: es la siguiente mejora.
+  - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
+  - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
 
 Archivos
 --------
   blendtrace.exe        motor Vulkan (GPU)
   blendtrace_cpu.exe    motor CPU de respaldo
   RENDERIZAR.bat        arrastrar y soltar
-  build.bat             recompilar (MinGW-w64 o Visual Studio)
+  build.bat             recompilar (MinGW-w64)
   src\                  codigo C++ (motor Vulkan y CPU)
   vulkan\trace.comp     shader GLSL del path tracer
   vulkan\trace.spv      shader compilado
   tools\exportar_btr.py exportador que corre dentro de Blender
+  tools\escena_metales.py escena de prueba de rugosidades
   libvulkan-1.a         import lib para compilar con MinGW
   ejemplo_*.png         renders de prueba
 
 Recompilar
 ----------
   build.bat  (MinGW: usa libvulkan-1.a del ZIP)
-  Si cambias el shader hace falta glslangValidator:
-    glslangValidator -V vulkan\trace.comp -o vulkan\trace.spv
+  Si cambias el shader hace falta glslang:
+    glslang -V vulkan\trace.comp -o vulkan\trace.spv
   y regenerar src\shader_spv.h (el SPIR-V va embebido en el ejecutable).

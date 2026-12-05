@@ -154,6 +154,19 @@ static void caja_tri(const Tri &t, float mn[3], float mx[3]) {
   mx[2] = std::max(t.a.z, std::max(t.b.z, t.c.z));
 }
 
+static inline float centro_eje(const Tri &t, int eje) {
+  return eje == 0 ? (t.a.x + t.b.x + t.c.x) / 3.0f
+       : eje == 1 ? (t.a.y + t.b.y + t.c.y) / 3.0f
+                  : (t.a.z + t.b.z + t.c.z) / 3.0f;
+}
+
+static inline float area_caja(const float mn[3], const float mx[3]) {
+  float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
+  if (dx < 0 || dy < 0 || dz < 0) return 0.0f;
+  return 2.0f * (dx * dy + dy * dz + dz * dx);
+}
+
+// BVH con Surface Area Heuristic y binning de 12 cortes por eje.
 static int construir_bvh(std::vector<Tri> &tris, std::vector<int> &idx, std::vector<NodoBVH> &nodos,
                          int inicio, int fin) {
   int nodo = (int)nodos.size();
@@ -173,15 +186,98 @@ static int construir_bvh(std::vector<Tri> &tris, std::vector<int> &idx, std::vec
 
   if (fin - inicio <= 4) return nodo;
 
-  float ex = mx[0] - mn[0], ey = mx[1] - mn[1], ez = mx[2] - mn[2];
-  int eje = (ey > ex && ey >= ez) ? 1 : (ez > ex && ez > ey ? 2 : 0);
+  const int B = 12;
+  float mejor_costo = 1e30f;
+  int mejor_eje = -1, mejor_bin = -1;
+  float mejor_mn = 0, mejor_mx = 0;
+
+  for (int eje = 0; eje < 3; eje++) {
+    float cmn = 1e30f, cmx = -1e30f;
+    for (int i = inicio; i < fin; i++) {
+      float c = centro_eje(tris[idx[i]], eje);
+      cmn = std::min(cmn, c);
+      cmx = std::max(cmx, c);
+    }
+    if (cmx - cmn < 1e-9f) continue;
+
+    int cnt[B] = {0};
+    float bmn[B][3], bmx[B][3];
+    for (int b = 0; b < B; b++) {
+      bmn[b][0] = bmn[b][1] = bmn[b][2] = 1e30f;
+      bmx[b][0] = bmx[b][1] = bmx[b][2] = -1e30f;
+    }
+    for (int i = inicio; i < fin; i++) {
+      const Tri &tr = tris[idx[i]];
+      float c = centro_eje(tr, eje);
+      int b = (int)((c - cmn) / (cmx - cmn) * B);
+      if (b < 0) b = 0;
+      if (b >= B) b = B - 1;
+      cnt[b]++;
+      float a[3], bb[3];
+      caja_tri(tr, a, bb);
+      for (int k = 0; k < 3; k++) {
+        bmn[b][k] = std::min(bmn[b][k], a[k]);
+        bmx[b][k] = std::max(bmx[b][k], bb[k]);
+      }
+    }
+
+    float area_izq[B];int n_izq[B];
+    float area_der[B];int n_der[B];
+    {
+      float amn[3] = {1e30f, 1e30f, 1e30f}, amx[3] = {-1e30f, -1e30f, -1e30f};
+      int n = 0;
+      for (int b = 0; b < B; b++) {
+        if (cnt[b]) {
+          for (int k = 0; k < 3; k++) { amn[k] = std::min(amn[k], bmn[b][k]); amx[k] = std::max(amx[k], bmx[b][k]); }
+          n += cnt[b];
+        }
+        area_izq[b] = n ? area_caja(amn, amx) : 0.0f;
+        n_izq[b] = n;
+      }
+      float zmn[3] = {1e30f, 1e30f, 1e30f}, zmx[3] = {-1e30f, -1e30f, -1e30f};
+      n = 0;
+      for (int b = B - 1; b >= 0; b--) {
+        if (cnt[b]) {
+          for (int k = 0; k < 3; k++) { zmn[k] = std::min(zmn[k], bmn[b][k]); zmx[k] = std::max(zmx[k], bmx[b][k]); }
+          n += cnt[b];
+        }
+        area_der[b] = n ? area_caja(zmn, zmx) : 0.0f;
+        n_der[b] = n;
+      }
+    }
+
+    for (int s = 0; s < B - 1; s++) {
+      if (n_izq[s] == 0 || n_der[s + 1] == 0) continue;
+      float costo = area_izq[s] * n_izq[s] + area_der[s + 1] * n_der[s + 1];
+      if (costo < mejor_costo) {
+        mejor_costo = costo; mejor_eje = eje; mejor_bin = s;
+        mejor_mn = cmn; mejor_mx = cmx;
+      }
+    }
+  }
+
   int medio = (inicio + fin) / 2;
-  std::nth_element(idx.begin() + inicio, idx.begin() + medio, idx.begin() + fin, [&](int a, int b) {
-    const Tri &ta = tris[a], &tb = tris[b];
-    float ca = eje == 0 ? ta.a.x : eje == 1 ? ta.a.y : ta.a.z;
-    float cb = eje == 0 ? tb.a.x : eje == 1 ? tb.a.y : tb.a.z;
-    return ca < cb;
-  });
+  if (mejor_eje >= 0) {
+    float rango = mejor_mx - mejor_mn;
+    int eje = mejor_eje, corte = mejor_bin;
+    auto it = std::partition(idx.begin() + inicio, idx.begin() + fin, [&](int i) {
+      float c = centro_eje(tris[i], eje);
+      int b = (int)((c - mejor_mn) / rango * B);
+      if (b < 0) b = 0;
+      if (b >= B) b = B - 1;
+      return b <= corte;
+    });
+    medio = (int)(it - idx.begin());
+    if (medio <= inicio || medio >= fin) {
+      medio = (inicio + fin) / 2;
+      std::nth_element(idx.begin() + inicio, idx.begin() + medio, idx.begin() + fin,
+                       [&](int a, int b) { return centro_eje(tris[a], eje) < centro_eje(tris[b], eje); });
+    }
+  } else {
+    std::nth_element(idx.begin() + inicio, idx.begin() + medio, idx.begin() + fin,
+                     [&](int a, int b) { return centro_eje(tris[a], 0) < centro_eje(tris[b], 0); });
+  }
+
   nodos[nodo].hijos[1] = 0;
   int izq = construir_bvh(tris, idx, nodos, inicio, medio);
   int der = construir_bvh(tris, idx, nodos, medio, fin);
@@ -587,7 +683,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
       float v[12] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
-                     0.0f, m.rough, 0, 0};  // DIAGNOSTICO: sin metal
+                     m.metallic, m.rough, 0, 0};
       for (int k = 0; k < 12; k++) p[i * 12 + k] = v[k];
     }
   }

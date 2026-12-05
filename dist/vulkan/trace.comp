@@ -150,17 +150,56 @@ bool ocluido(vec3 o, vec3 d, float dist) {
 
 vec3 normal_tri(Tri tr, float u, float v) {
   float w = 1.0 - u - v;
-  return normalize(tr.na.xyz * w + tr.nb.xyz * u + tr.nc.xyz * v);
+  vec3 nn = tr.na.xyz * w + tr.nb.xyz * u + tr.nc.xyz * v;
+  float l = length(nn);
+  if (l > 1e-8) return nn / l;
+  // normales canceladas (costuras, malla sin normales): usar la cara
+  vec3 fc = cross(tr.b.xyz - tr.a.xyz, tr.c.xyz - tr.a.xyz);
+  float lc = length(fc);
+  return lc > 1e-12 ? fc / lc : vec3(0.0, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------- sombreado
-vec3 luz_directa(vec3 p, vec3 n, Mat m, inout uint rng, ivec2 px, int reb) {
+// --- microfacetas GGX (Heitz 2018, muestreo VNDF) ---
+float D_ggx(float NoH, float a) {
+  float a2 = a * a;
+  float d = NoH * NoH * (a2 - 1.0) + 1.0;
+  return a2 / max(1e-8, PI * d * d);
+}
+float G1_smith(float NoV, float a) {
+  float a2 = a * a;
+  return 2.0 * NoV / max(1e-6, NoV + sqrt(a2 + (1.0 - a2) * NoV * NoV));
+}
+// Devuelve la normal del microfaceta en espacio local (N = +Z).
+vec3 sample_vndf(vec3 Ve, float a, vec2 u) {
+  vec3 Vh = normalize(vec3(a * Ve.x, a * Ve.y, Ve.z));
+  float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+  vec3 T1 = lensq > 0.0 ? vec3(-Vh.y, Vh.x, 0.0) / sqrt(lensq) : vec3(1.0, 0.0, 0.0);
+  vec3 T2 = cross(Vh, T1);
+  float r = sqrt(u.x);
+  float phi = 2.0 * PI * u.y;
+  float t = r * cos(phi);
+  float s = r * sin(phi);
+  float d = 0.5 * (1.0 + Vh.z);
+  s = (1.0 - d) * sqrt(max(0.0, 1.0 - t * t)) + d * s;
+  vec3 Nh = T1 * t + T2 * s + Vh * sqrt(max(0.0, 1.0 - t * t - s * s));
+  return normalize(vec3(a * Nh.x, a * Nh.y, max(1e-6, Nh.z)));
+}
+vec3 base_local(vec3 n, out vec3 t, out vec3 b) {
+  t = abs(n.z) < 0.9 ? normalize(cross(n, vec3(0.0, 0.0, 1.0)))
+                     : normalize(cross(n, vec3(1.0, 0.0, 0.0)));
+  b = cross(n, t);
+  return t;
+}
+
+vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb) {
   vec3 acum = vec3(0);
   for (int i = 0; i < int(params.counts.z); i++) {
     Light L = lights[i];
     vec3 dir;
     float dist = 0.0;
     vec3 le;
+    float area_luz = 0.0, cos_l = 1.0;
     if (L.props.w < 0.5) {          // area
       float radio = max(0.001, L.props.y * 0.5);
       vec3 nL = normalize(L.dir.xyz);
@@ -174,10 +213,10 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, inout uint rng, ivec2 px, int reb) {
       dist = length(dq);
       if (dist < 1e-6) continue;
       dir = dq / dist;
-      float cos_l = dot(nL, -dir);
+      cos_l = dot(nL, -dir);
       if (cos_l <= 0.0) continue;
-      float area = PI * radio * radio;
-      le = L.color.rgb * (L.props.x / (area * PI)) * (area * cos_l / (dist * dist));
+      area_luz = PI * radio * radio;
+      le = L.color.rgb * (L.props.x / (area_luz * PI)) * (area_luz * cos_l / (dist * dist));
     } else if (L.props.w < 1.5) {   // punto
       vec3 dq = L.pos.xyz - p;
       dist = length(dq);
@@ -192,7 +231,34 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, inout uint rng, ivec2 px, int reb) {
     float cos_s = dot(n, dir);
     if (cos_s <= 0.0) continue;
     if (dist < 1e29 && ocluido(p + n * 1e-3, dir, dist)) continue;
-    acum += le * (m.base.rgb / PI) * cos_s;
+
+    // densidad de probabilidad del muestreo de la luz (angulo solido)
+    float pdf_luz = 1.0;
+    if (area_luz > 0.0) pdf_luz = (dist * dist) / max(1e-6, area_luz * cos_l);
+
+    float peso_mis = 1.0;
+    vec3 bsdf = vec3(0);
+    if (esp) {
+      float a = max(0.02, m.props.y * m.props.y);
+      float NoV = max(1e-4, dot(n, V));
+      float NoL = cos_s;
+      vec3 H = normalize(V + dir);
+      float NoH = max(0.0, dot(n, H));
+      float VoH = max(0.0, dot(V, H));
+      vec3 F = m.base.rgb + (1.0 - m.base.rgb) * pow(1.0 - VoH, 5.0);
+      float D = D_ggx(NoH, a);
+      float G1v2 = G1_smith(NoV, a);
+      float G1l = G1_smith(NoL, a);
+      bsdf = D * G1v2 * G1l * F / (4.0 * NoV * NoL);
+      // pdf del muestreo VNDF (no la GGX clasica): sin esto el MIS no corta los fireflies
+      float pdf_brdf = D * G1_smith(NoV, a) / max(1e-5, 4.0 * NoV);
+      peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
+    } else {
+      bsdf = m.base.rgb / PI;
+      float pdf_brdf = cos_s / PI;
+      peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
+    }
+    acum += le * bsdf * cos_s * peso_mis;
   }
   return acum;
 }
@@ -217,18 +283,31 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
 
     if (m.emi.w > 1e-4) aporte += peso * m.emi.rgb * m.emi.w;
 
-    if (m.emi.w < 1.0 && m.props.x < 0.9)
-      aporte += peso * luz_directa(p, n, m, rng, px, reb);
+    if (m.emi.w < 1.0)
+      aporte += peso * luz_directa(p, n, m, -d, m.props.x > 0.5, rng, px, reb);
 
+    vec2 u2 = bn(px, 1 + (reb & 1), reb);
     if (m.props.x > 0.5) {
-      vec3 r = reflect(d, n);
-      vec2 u2 = bn(px, 1, reb + 3);
-      vec3 rr = normalize(r + esfera_dir(u2.x, u2.y) * (m.props.y * m.props.y));
-      if (dot(rr, n) < 0.0) rr = reflect(rr, n);
-      d = rr;
-      peso *= m.base.rgb;
+      vec3 V = -d;
+      vec3 bt, bb;
+      base_local(n, bt, bb);
+      vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, n));
+      float a = max(0.02, m.props.y * m.props.y);
+      vec3 Hl = sample_vndf(Vl, a, u2);
+      vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
+      vec3 Ld = reflect(-V, H);
+      float NoL = dot(n, Ld);
+      if (NoL <= 0.0) break;
+      float NoV = max(1e-4, dot(n, V));
+      float VoH = max(0.0, dot(V, H));
+      vec3 F = m.base.rgb + (1.0 - m.base.rgb) * pow(1.0 - VoH, 5.0);
+      // Smith separable: G2/G1(V) = G1(L) <= 1. Con la version height-correlated
+      // el cociente explotaba en angulos rasantes (fireflies por todos lados).
+      float G1v = G1_smith(NoV, a);
+      float G1l = G1_smith(NoL, a);
+      peso *= F * G1l;
+      d = normalize(Ld);
     } else {
-      vec2 u2 = bn(px, 1 + (reb & 1), reb);
       d = hemisferio(n, u2.x, u2.y);
       peso *= m.base.rgb;
     }
@@ -236,8 +315,10 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
 
     float pv = max(peso.x, max(peso.y, peso.z));
     if (reb > 2) {
-      if (rnd(rng) > pv) break;
-      peso *= 1.0 / max(1e-3, pv);
+      // piso 0.05: sin el, un material oscuro da 1/pv enorme y aparecen fireflies
+      float pr = clamp(pv, 0.05, 0.95);
+      if (rnd(rng) > pr) break;
+      peso /= pr;
     }
     if (pv < 1e-4) break;
   }
@@ -267,5 +348,13 @@ void main() {
   }
 
   int i = px.y * int(params.dims.x) + px.x;
+  // clamp de fireflies y proteccion contra NaN/Inf: un solo path anomalo
+  // arruina el pixel y el tonemap lo pinta blanco.
+  float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  if (!(lum >= 0.0) || isinf(lum)) {
+    color = vec3(0.0);
+  } else if (lum > 16.0) {
+    color *= 16.0 / lum;
+  }
   salida[i] += vec4(color, 0.0);
 }
