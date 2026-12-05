@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 
 #include "png.h"
 #include "shader_spv.h"
+#include "denoise_spv.h"
 
 namespace fs = std::filesystem;
 
@@ -860,6 +862,142 @@ static bool iniciar_vulkan(VkCtx &c) {
 }
 
 // ---------------------------------------------------------------- render
+// Denoiser a-trous en GPU: el mismo filtro que denoise_atrous(), pero en 4
+// dispatches con paso 1,2,4,8 y ping-pong entre dos buffers. El host demodula
+// antes (dividir por albedo) y remodula despues, igual que la version CPU.
+// Ruta de escape: BTR_DENOISE_CPU=1 fuerza la version de CPU.
+static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
+                        std::vector<float> &ilum, int w, int h, int iters) {
+  Buffer a, b;
+  if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, a)) return false;
+  if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b)) return false;
+  std::memcpy(a.map, ilum.data(), ilum.size() * sizeof(float));
+
+  VkDescriptorSetLayoutBinding binds[4]{};
+  for (int i = 0; i < 4; i++) {
+    binds[i].binding = (uint32_t)i;
+    binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[i].descriptorCount = 1;
+    binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  }
+  VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+  li.bindingCount = 4;
+  li.pBindings = binds;
+  VkDescriptorSetLayout dlayout = VK_NULL_HANDLE;
+  if (vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &dlayout) != VK_SUCCESS) return false;
+
+  VkDescriptorPoolSize tam{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = 2;
+  pi.poolSizeCount = 1;
+  pi.pPoolSizes = &tam;
+  VkDescriptorPool dpool = VK_NULL_HANDLE;
+  if (vkCreateDescriptorPool(c.dev, &pi, nullptr, &dpool) != VK_SUCCESS) return false;
+
+  VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorPool = dpool;
+  ai.descriptorSetCount = 2;
+  ai.pSetLayouts = &dlayout;
+  if (vkAllocateDescriptorSets(c.dev, &ai, sets) != VK_SUCCESS) return false;
+
+  // set 0: a -> b / set 1: b -> a (asi no hay que reescribir descriptores)
+  for (int s = 0; s < 2; s++) {
+    VkDescriptorBufferInfo infos[4] = {
+        {s == 0 ? a.buf : b.buf, 0, VK_WHOLE_SIZE},
+        {s == 0 ? b.buf : a.buf, 0, VK_WHOLE_SIZE},
+        {alb_buf.buf, 0, VK_WHOLE_SIZE},
+        {nor_buf.buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet esc[4]{};
+    for (int i = 0; i < 4; i++) {
+      esc[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      esc[i].dstSet = sets[s];
+      esc[i].dstBinding = (uint32_t)i;
+      esc[i].descriptorCount = 1;
+      esc[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      esc[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(c.dev, 4, esc, 0, nullptr);
+  }
+
+  VkPushConstantRange rango{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+  VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pli.setLayoutCount = 1;
+  pli.pSetLayouts = &dlayout;
+  pli.pushConstantRangeCount = 1;
+  pli.pPushConstantRanges = &rango;
+  VkPipelineLayout playout = VK_NULL_HANDLE;
+  if (vkCreatePipelineLayout(c.dev, &pli, nullptr, &playout) != VK_SUCCESS) return false;
+
+  VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+  smci.codeSize = denoise_spv_tam;
+  smci.pCode = denoise_spv;
+  VkShaderModule modulo = VK_NULL_HANDLE;
+  if (vkCreateShaderModule(c.dev, &smci, nullptr, &modulo) != VK_SUCCESS) return false;
+  VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+  pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  pci.stage.module = modulo;
+  pci.stage.pName = "main";
+  pci.layout = playout;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkResult rp = vkCreateComputePipelines(c.dev, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline);
+  vkDestroyShaderModule(c.dev, modulo, nullptr);
+  if (rp != VK_SUCCESS) return false;
+
+  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+  cbai.commandPool = c.pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  VkCommandBuffer cb = VK_NULL_HANDLE;
+  vkAllocateCommandBuffers(c.dev, &cbai, &cb);
+  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  VkFence fence = VK_NULL_HANDLE;
+  vkCreateFence(c.dev, &fci, nullptr, &fence);
+
+  const char *ea = std::getenv("BTR_DENOISE_ALB");
+  float umbral_alb = ea ? (float)std::atof(ea) : 0.20f;
+  struct { int32_t dims[4]; float umbrales[4]; } pc{};
+  pc.dims[0] = w; pc.dims[1] = h;
+  pc.umbrales[0] = umbral_alb;
+  pc.umbrales[1] = 0.9f;              // dot(normal) minimo
+  uint32_t grupos_x = (uint32_t)((w + 7) / 8), grupos_y = (uint32_t)((h + 7) / 8);
+
+  bool ok = true;
+  for (int it = 0; it < iters && ok; it++) {
+    pc.dims[2] = 1 << it;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) { ok = false; break; }
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, playout, 0, 1, &sets[it & 1], 0, nullptr);
+    vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cb, grupos_x, grupos_y, 1);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) { ok = false; break; }
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    if (vkQueueSubmit(c.cola, 1, &si, fence) != VK_SUCCESS) { ok = false; break; }
+    vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(c.dev, 1, &fence);
+  }
+
+  if (ok) {
+    // con iters par el resultado quedo en `a`, con impar en `b`
+    Buffer &fin = (iters % 2 == 0) ? a : b;
+    std::memcpy(ilum.data(), fin.map, ilum.size() * sizeof(float));
+  }
+
+  vkDestroyFence(c.dev, fence, nullptr);
+  vkFreeCommandBuffers(c.dev, c.pool, 1, &cb);
+  vkDestroyPipeline(c.dev, pipeline, nullptr);
+  vkDestroyPipelineLayout(c.dev, playout, nullptr);
+  vkDestroyDescriptorPool(c.dev, dpool, nullptr);   // libera los sets
+  vkDestroyDescriptorSetLayout(c.dev, dlayout, nullptr);
+  vkDestroyBuffer(c.dev, a.buf, nullptr); vkFreeMemory(c.dev, a.mem, nullptr);
+  vkDestroyBuffer(c.dev, b.buf, nullptr); vkFreeMemory(c.dev, b.mem, nullptr);
+  return ok;
+}
+
 // Filtro a-trous (wavelet) guiado por albedo y normal. Sin historial temporal:
 // quita el ruido de Monte Carlo conservando bordes de geometria y de material.
 static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
@@ -1431,7 +1569,15 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
         }
         ilum[i * 4 + 3] = hdr[i * 4 + 3];
       }
-      denoise_atrous(ilum, aov_alb, aov_nor, w, h, 4);
+      bool cpu = std::getenv("BTR_DENOISE_CPU") && std::atoi(std::getenv("BTR_DENOISE_CPU")) != 0;
+      bool okd = false;
+      auto t0 = std::chrono::steady_clock::now();
+      if (!cpu) okd = denoise_gpu(c, b_alb, b_nor, ilum, w, h, 4);
+      if (!okd) denoise_atrous(ilum, aov_alb, aov_nor, w, h, 4);
+      double ms = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0).count();
+      std::printf("Denoise: %s, 4 iteraciones, %.1f ms%s\n",
+                  okd ? "GPU" : "CPU", ms, okd ? "" : " (fallback)");
       for (size_t i = 0; i < (size_t)w * h; i++) {
         for (int k = 0; k < 3; k++) {
           float a = aov_alb[i * 4 + k];
