@@ -67,6 +67,9 @@ def material_de(mat):
     emision = (0.0, 0.0, 0.0)
     fuerza = 0.0
     subsurface = 0.0
+    radio = 0.1
+    transmision = 0.0
+    ior = 1.45
     if mat and mat.use_nodes:
         bsdf = None
         for n in mat.node_tree.nodes:
@@ -85,7 +88,19 @@ def material_de(mat):
             ss = bsdf.inputs.get("Subsurface Weight")
             if ss:
                 subsurface = ss.default_value
-    return base, metallic, rough, emision, fuerza, subsurface
+            sr = bsdf.inputs.get("Subsurface Radius")
+            sc = bsdf.inputs.get("Subsurface Scale")
+            if sr:
+                r = sr.default_value
+                esc = sc.default_value if sc else 1.0
+                radio = (r[0] + r[1] + r[2]) / 3.0 * esc
+            tw = bsdf.inputs.get("Transmission Weight")
+            if tw:
+                transmision = tw.default_value
+            io = bsdf.inputs.get("IOR")
+            if io:
+                ior = io.default_value
+    return base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior
 
 
 def main():
@@ -201,13 +216,16 @@ def main():
 
         f.write(struct.pack("<I", len(mats)))
         for mat in mats:
-            base, met, rough, emi, fuerza, sss = material_de(mat)
+            base, met, rough, emi, fuerza, sss, radio, transmision, ior = material_de(mat)
             f.write(struct.pack("<3f", *base))
             f.write(struct.pack("<f", met))
             f.write(struct.pack("<f", rough))
             f.write(struct.pack("<3f", *emi))
             f.write(struct.pack("<f", fuerza))
             f.write(struct.pack("<f", sss))
+            f.write(struct.pack("<f", radio))
+            f.write(struct.pack("<f", transmision))
+            f.write(struct.pack("<f", ior))
 
         f.write(struct.pack("<I", len(mallas)))
         for verts, tris in mallas:

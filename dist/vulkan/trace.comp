@@ -6,7 +6,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
-struct Mat { vec4 base; vec4 emi; vec4 props; };
+struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; };
 struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
@@ -199,6 +199,17 @@ float D_ggx(float NoH, float a) {
 float G1_smith(float NoV, float a) {
   float a2 = a * a;
   return 2.0 * NoV / max(1e-6, NoV + sqrt(a2 + (1.0 - a2) * NoV * NoV));
+}
+
+
+// Fresnel dielectrico exacto (sin polarizacion): devuelve la reflectancia.
+float fresnel_diel(float cosi, float eta) {
+  float s2 = eta * eta * (1.0 - cosi * cosi);
+  if (s2 >= 1.0) return 1.0;               // reflexion total interna
+  float cost = sqrt(1.0 - s2);
+  float rs = (eta * cosi - cost) / (eta * cosi + cost);
+  float rp = (cosi - eta * cost) / (cosi + eta * cost);
+  return 0.5 * (rs * rs + rp * rp);
 }
 
 // albedo direccional del single-scattering GGX (Lazarov / MaterialX), con F=1
@@ -437,10 +448,35 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     }
     Tri tr = tris[ti];
     vec3 p = o + d * t;
-    vec3 n = normal_tri(tr, u, v);
+    vec3 n_geo = normal_tri(tr, u, v);
+    vec3 n = n_geo;
     if (dot(n, d) > 0.0) n = -n;
 
     Mat m = mats[tr.md.x];
+
+    // Vidrio: Fresnel dielectrico + reflexion o refraccion. Sin NEE (es especular).
+    if (m.extra.x > 0.5) {
+      bool dentro = dot(d, n_geo) > 0.0;
+      vec3 ng = dentro ? -n_geo : n_geo;
+      float eta = dentro ? m.extra.y : 1.0 / max(1e-3, m.extra.y);
+      float cosi = clamp(-dot(d, ng), 0.0, 1.0);
+      float F = fresnel_diel(cosi, eta);
+      if (rnd(rng) < F) {
+        d = normalize(reflect(d, ng));
+        o = p + ng * 1e-3;
+      } else {
+        vec3 rr = refract(d, ng, eta);
+        if (dot(rr, rr) < 1e-6) {
+          d = normalize(reflect(d, ng));
+          o = p + ng * 1e-3;
+        } else {
+          d = normalize(rr);
+          o = p - ng * 1e-3;
+          peso *= m.base.rgb;
+        }
+      }
+      continue;
+    }
 
     if (m.emi.w > 1e-4) aporte += peso * m.emi.rgb * m.emi.w;
 

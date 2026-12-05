@@ -31,6 +31,9 @@ struct Material {
   Vec3 emi{0, 0, 0};
   float emi_pow = 0;
   float subsurface = 0;
+  float sss_radio = 0.1f;
+  float transmision = 0.0f;
+  float ior = 1.45f;
 };
 
 struct Tri {
@@ -84,14 +87,17 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   std::fread(&nm, 4, 1, f);
   s.mats.resize(nm);
   for (uint32_t i = 0; i < nm; i++) {
-    float v[10];
-    if (std::fread(v, 4, 10, f) != 10) break;
+    float v[13];
+    if (std::fread(v, 4, 13, f) != 13) break;
     s.mats[i].base = Vec3(v[0], v[1], v[2]);
     s.mats[i].metallic = v[3];
     s.mats[i].rough = v[4];
     s.mats[i].emi = Vec3(v[5], v[6], v[7]);
     s.mats[i].emi_pow = v[8];
     s.mats[i].subsurface = v[9];
+    s.mats[i].sss_radio = v[10];
+    s.mats[i].transmision = v[11];
+    s.mats[i].ior = v[12];
   }
 
   uint32_t nmallas = 0;
@@ -694,7 +700,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 12 * s.mats.size()),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
@@ -739,9 +745,10 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float *p = (float *)b_mats.map;
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
-      float v[12] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
-                     m.metallic, m.rough, m.subsurface, 0};
-      for (int k = 0; k < 12; k++) p[i * 12 + k] = v[k];
+      float v[16] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+                     m.metallic, m.rough, m.subsurface, m.sss_radio,
+                     m.transmision, m.ior, 0, 0};
+      for (int k = 0; k < 16; k++) p[i * 16 + k] = v[k];
     }
   }
   for (int i = 0; i < NL; i++) {

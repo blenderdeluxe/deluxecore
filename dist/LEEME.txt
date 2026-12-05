@@ -1,4 +1,4 @@
-BLENDTRACE v0.9 - motor de render propio con Vulkan
+BLENDTRACE v1.0 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,17 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.0
+---------------------
+  - VIDRIO / REFRACCION: Fresnel dielectrico exacto, reflexion o refraccion
+    segun la probabilidad, reflexion total interna y color de transmision.
+    Toma Transmission Weight e IOR del Principled BSDF de Blender.
+    Verificado con una esfera de vidrio: refracta el fondo (invierte el piso y
+    amplia la esfera que esta detras). Sin causticas todavia (eso es MNEE).
+  - El formato .btr sube a 13 floats por material (subsurface, radio,
+    transmision, ior). Reexportar las escenas.
+  - Escena de prueba nueva: tools/escena_vidrio.py
 
 Que hay nuevo en v0.9
 ---------------------
@@ -118,6 +129,7 @@ Que soporta
   - Principled BSDF: color base, metallic, roughness, emision.
   - Metal y dielectrico difuso. GGX con VNDF y compensacion multiscattering.
   - SSS aproximado por transmision difusa (Subsurface Weight de Blender).
+  - Vidrio dielectrico con refraccion, TIR y Fresnel (Transmission Weight / IOR).
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
@@ -128,9 +140,10 @@ Que NO tiene
   - No lee el .blend de forma nativa: Blender 5 cambio el formato de archivo
     (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
   - Denoiser sin historial temporal (puede suavizar algo en movimiento).
-  - Sin vidrio/refraccion, sin animacion, sin instancias, sin displacement,
-    sin espectral, sin causticas. Sin random walk SSS (solo transmision difusa).
-    El medio es uno solo y global (no por objeto).
+  - Sin animacion, sin instancias, sin displacement, sin espectral.
+    Sin causticas (el vidrio refracta pero su sombra no concentra luz: falta MNEE).
+    Sin random walk SSS (solo transmision difusa). El medio es uno solo y global.
+    El vidrio es liso: la rugosidad del vidrio todavia no se usa.
   - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
   - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
   - Sin ReSTIR: no hay reservorios ni reutilizacion entre pixeles/pasadas.
