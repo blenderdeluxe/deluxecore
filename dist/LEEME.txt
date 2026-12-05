@@ -1,4 +1,4 @@
-BLENDTRACE v1.8 - motor de render propio con Vulkan
+BLENDTRACE v1.9 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,25 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.9
+---------------------
+  - RUIDO PROCEDURAL REAL, no horneado. El shader porta el mismo algoritmo de
+    Blender (source/blender/blenlib/intern/noise.cc): hash de Jenkins, Perlin
+    mejorado y fBm con Detail/Roughness/Lacunarity/Distortion. Se evalua por
+    pixel en la GPU, asi que el patron es infinito y no gasta memoria.
+    Cadena soportada: Texture Coordinate (UV / Generated / Object) ->
+    Mapping (loc/rot/scale) -> Noise Texture -> Color Ramp o Mix Color.
+    Verificado contra el horneado de Cycles: los patrones coinciden en forma,
+    escala y posicion (la diferencia que queda es el ruido de muestreo).
+  - COLOR SPACE correcto: Base Color se usa como color (sRGB) y los mapas de
+    datos (Roughness, Metallic, Normal) como Non-Color. Antes la rugosidad
+    horneada salia con gamma aplicada (0.12 se guardaba como 0.38).
+  - Formato .btr v5 (bloque procedural de 72 floats por material).
+  - BTR_FORZAR_BAKE=1 al exportar fuerza el horneado en vez del procedural,
+    util para comparar o para cadenas no soportadas.
+  - Si la cadena no se reconoce (otros nodos, W animado, etc.) se hornea como
+    en v1.8, asi que nada se rompe.
 
 Que hay nuevo en v1.8
 ---------------------

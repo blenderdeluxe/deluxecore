@@ -15,6 +15,7 @@ Formato (little endian):
                     f potencia, f tamano, f angulo
 """
 import struct
+import os
 import sys
 
 import bpy
@@ -111,6 +112,13 @@ def material_de(mat):
 HORNEADAS = {}
 
 
+def _sock(nodo, ident):
+    for s in nodo.inputs:
+        if s.identifier == ident:
+            return s
+    return None
+
+
 def _principled(mat):
     if not mat or not mat.use_nodes:
         return None
@@ -155,6 +163,10 @@ def hornear_socket(ob, mat, socket, tam=512):
     nt.links.new(emi.outputs["Emission"], salida.inputs["Surface"])
 
     img = bpy.data.images.new("bake_%s_%s" % (mat.name, socket), tam, tam, alpha=False)
+    try:
+        img.colorspace_settings.name = "Non-Color"
+    except Exception:
+        pass
     nodo = nt.nodes.new("ShaderNodeTexImage")
     nodo.image = img
     nt.nodes.active = nodo
@@ -216,6 +228,115 @@ def canal_de(mat, socket):
         if o.type == "TEX_IMAGE" and o.image:
             return o.image
     return None
+
+
+
+PROCEDURALES = {}
+
+
+def _coord_de(nodo):
+    """Devuelve (tipo, loc, rot, scale) siguiendo Mapping hasta TexCoord."""
+    loc = (0.0, 0.0, 0.0)
+    rot = (0.0, 0.0, 0.0)
+    sc = (1.0, 1.0, 1.0)
+    coord = 1  # por defecto Generated
+    if nodo is None:
+        return coord, loc, rot, sc
+    if nodo.type == "MAPPING":
+        loc = tuple(nodo.inputs["Location"].default_value)
+        rot = tuple(nodo.inputs["Rotation"].default_value)
+        sc = tuple(nodo.inputs["Scale"].default_value)
+        ent = nodo.inputs["Vector"]
+        if ent.is_linked:
+            return _coord_de(ent.links[0].from_node)[0], loc, rot, sc
+        return coord, loc, rot, sc
+    if nodo.type == "TEX_COORD":
+        if nodo.outputs["UV"].is_linked:
+            coord = 0
+        elif nodo.outputs["Object"].is_linked:
+            coord = 2
+        else:
+            coord = 1
+    return coord, loc, rot, sc
+
+
+def _noise_de(nodo):
+    d = {"scale": 5.0, "detail": 2.0, "rough": 0.5, "dist": 0.0, "lac": 2.0, "w": 0.0}
+    if nodo is not None and nodo.type == "TEX_NOISE":
+        d["scale"] = nodo.inputs["Scale"].default_value
+        d["detail"] = nodo.inputs["Detail"].default_value
+        d["rough"] = nodo.inputs["Roughness"].default_value
+        d["dist"] = nodo.inputs["Distortion"].default_value
+        if "Lacunarity" in nodo.inputs:
+            d["lac"] = nodo.inputs["Lacunarity"].default_value
+        if "W" in nodo.inputs and nodo.inputs["W"].is_linked is False:
+            d["w"] = nodo.inputs["W"].default_value
+    return d
+
+
+def detectar_procedural(mat, socket="Base Color"):
+    """Base Color <- [ColorRamp|Mix] <- Noise <- [Mapping] <- TexCoord."""
+    b = _principled(mat)
+    if not b:
+        return None
+    ent = b.inputs.get(socket)
+    if not ent or not ent.is_linked:
+        return None
+    nodo = ent.links[0].from_node
+    paradas = []
+    tipo = 0
+    mixa = (0.0, 0.0, 0.0)
+    mixb = (0.0, 0.0, 0.0)
+    if nodo.type == "VALTORGB":
+        for el in nodo.color_ramp.elements:
+            paradas.append((el.position, tuple(el.color[:3])))
+        e = nodo.inputs["Fac"]
+        nodo = e.links[0].from_node if e.is_linked else None
+    elif nodo.type == "MIX" and nodo.data_type == "RGBA":
+        tipo = 1
+        sa, sb = _sock(nodo, "A_Color"), _sock(nodo, "B_Color")
+        mixa = tuple(sa.default_value[:3]) if sa else (0.0, 0.0, 0.0)
+        mixb = tuple(sb.default_value[:3]) if sb else (1.0, 1.0, 1.0)
+        e = _sock(nodo, "Factor_Float") or nodo.inputs["Factor"]
+        nodo = e.links[0].from_node if e.is_linked else None
+        if nodo is not None and nodo.type == "VALTORGB":
+            for el in nodo.color_ramp.elements:
+                paradas.append((el.position, tuple(el.color[:3])))
+            e = nodo.inputs["Fac"]
+            nodo = e.links[0].from_node if e.is_linked else None
+    if nodo is None or nodo.type != "TEX_NOISE":
+        return None
+    noise = _noise_de(nodo)
+    vec = nodo.inputs["Vector"]
+    coord, loc, rot, sc = _coord_de(vec.links[0].from_node if vec.is_linked else None)
+    return {"coord": coord, "loc": loc, "rot": rot, "scale": sc,
+            "noise": noise, "paradas": paradas[:8], "tipo": tipo,
+            "mixa": mixa, "mixb": mixb}
+
+
+def escribir_procedural(f, mat):
+    d = PROCEDURALES.get(mat.name) if mat else None
+    datos = [0.0] * 72
+    if d:
+        n = d["noise"]
+        datos[0] = 1.0
+        datos[1] = float(d["coord"])
+        datos[2] = float(len(d["paradas"]))
+        datos[3] = float(d["tipo"])
+        datos[4:7] = d["loc"]
+        datos[8:11] = d["rot"]
+        datos[12:15] = d["scale"]
+        datos[16] = n["scale"]; datos[17] = n["detail"]; datos[18] = n["rough"]; datos[19] = n["dist"]
+        datos[20] = n["lac"]; datos[21] = n["w"]
+        for i, (pos, col) in enumerate(d["paradas"][:8]):
+            base = 24 + i * 4
+            datos[base] = pos
+            datos[base + 1:base + 4] = col
+        datos[56:59] = d["mixa"]
+        datos[60:63] = d["mixb"]
+        datos[64:67] = d.get("bbmin", (0.0, 0.0, 0.0))
+        datos[68:71] = d.get("bbmax", (1.0, 1.0, 1.0))
+    f.write(struct.pack("<72f", *datos))
 
 
 def normal_de(mat):
@@ -300,6 +421,44 @@ def main():
                 indice[ms.material.name] = len(mats)
                 mats.append(ms.material)
 
+    bbmin = [1e30, 1e30, 1e30]
+    bbmax = [-1e30, -1e30, -1e30]
+    for ob in escena.objects:
+        if ob.type != "MESH":
+            continue
+        for v in ob.data.vertices:
+            w = ob.matrix_world @ v.co
+            for k in range(3):
+                bbmin[k] = min(bbmin[k], w[k])
+                bbmax[k] = max(bbmax[k], w[k])
+    if bbmin[0] > 1e29:
+        bbmin = [0.0, 0.0, 0.0]
+        bbmax = [1.0, 1.0, 1.0]
+
+    forzar = bool(os.environ.get("BTR_FORZAR_BAKE"))
+    for mat in mats:
+        d = None if forzar else detectar_procedural(mat)
+        if d:
+            b0 = [1e30, 1e30, 1e30]
+            b1 = [-1e30, -1e30, -1e30]
+            for ob in escena.objects:
+                if ob.type != "MESH":
+                    continue
+                if not any(ms.material == mat for ms in ob.material_slots):
+                    continue
+                for v in ob.data.vertices:
+                    w = ob.matrix_world @ v.co
+                    for k in range(3):
+                        b0[k] = min(b0[k], w[k])
+                        b1[k] = max(b1[k], w[k])
+            if b0[0] > 1e29:
+                b0, b1 = bbmin, bbmax
+            d["bbmin"] = tuple(b0)
+            d["bbmax"] = tuple(b1)
+        if d:
+            PROCEDURALES[mat.name] = d
+            print("BTR: procedural", mat.name, "coord", d["coord"], "paradas", len(d["paradas"]))
+
     # hornear materiales procedurales (noise, ramp, mapping, mix...)
     for ob in escena.objects:
         if ob.type != "MESH":
@@ -307,6 +466,8 @@ def main():
         for ms in ob.material_slots:
             mat = ms.material
             if not mat or mat.name in HORNEADAS:
+                continue
+            if mat.name in PROCEDURALES:
                 continue
             if len(ob.data.uv_layers) == 0:
                 continue
@@ -414,7 +575,7 @@ def main():
         # SPOT se aproxima como punto
 
     with open(salida, "wb") as f:
-        f.write(b"BTR4")
+        f.write(b"BTR5")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -483,6 +644,10 @@ def main():
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))
             f.write(struct.pack("<i", mi))
+
+        f.write(struct.pack("<I", len(mats)))
+        for mat in mats:
+            escribir_procedural(f, mat)
 
         try:
             import numpy as np

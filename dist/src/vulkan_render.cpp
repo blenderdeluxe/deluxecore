@@ -41,6 +41,7 @@ struct Material {
   int normal_tex = -1;
   int rough_tex = -1;
   int metal_tex = -1;
+  float proc[72] = {0};
 };
 
 struct TexMeta { int w = 0, h = 0, offset = 0, _pad = 0; };
@@ -78,9 +79,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR4", 4) != 0) {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR5", 4) != 0) {
     std::fclose(f);
-    error = "formato .btr viejo (se espera BTR4): reexporta la escena con tools/exportar_btr.py";
+    error = "formato .btr viejo (se espera BTR5): reexporta la escena con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -122,6 +123,14 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].normal_tex = nrm_idx;
     s.mats[i].rough_tex = r_idx;
     s.mats[i].metal_tex = m_idx;
+  }
+
+  // datos procedurales (64 floats por material, BTR5)
+  if (magic[3] >= '5') {
+    uint32_t np = 0;
+    if (std::fread(&np, 4, 1, f) != 1) { error = "bloque procedural truncado"; return false; }
+    for (uint32_t i = 0; i < np && i < s.mats.size(); i++)
+      if (std::fread(s.mats[i].proc, 4, 72, f) != 72) { error = "bloque procedural truncado"; return false; }
   }
 
   // texturas: w, h y w*h*3 floats RGB
@@ -856,7 +865,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
-  if (!crear_buffer(c, 112, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
+  if (!crear_buffer(c, 112 + 32 * 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_out)) return false;
   if (!crear_buffer(c, blue.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_blue)) return false;
   std::memcpy(b_blue.map, blue.data(), blue.size());
@@ -951,6 +960,8 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     f[26] = std::getenv("BTR_NOCOMP") ? -777.0f
             : (std::getenv("BTR_FOG_G") ? (float)std::atof(std::getenv("BTR_FOG_G")) : 0.0f);
     f[27] = std::getenv("BTR_FOG_H") ? (float)std::atof(std::getenv("BTR_FOG_H")) : 0.0f;
+    for (size_t i = 0; i < s.mats.size() && i < 32; i++)
+      for (int k = 0; k < 72; k++) f[28 + i * 72 + k] = s.mats[i].proc[k];
   }
 
   VkDescriptorBufferInfo infos[11] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},

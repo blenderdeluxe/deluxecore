@@ -71,9 +71,9 @@ def material_mix(nombre):
     mix.inputs["A"].default_value = (0.05, 0.1, 0.8, 1)
     mix.inputs["B"].default_value = (1.0, 0.85, 0.05, 1)
     ramp = nt.nodes.new("ShaderNodeValToRGB")
-    ramp.color_ramp.elements[0].position = 0.47
-    ramp.color_ramp.elements[1].position = 0.53
-    nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+    ramp.color_ramp.elements[0].position = 0.492
+    ramp.color_ramp.elements[1].position = 0.508
+    nt.links.new(tc.outputs["UV"], mp.inputs["Vector"])
     nt.links.new(mp.outputs["Vector"], noise.inputs["Vector"])
     nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
     nt.links.new(ramp.outputs["Color"], mix.inputs["Factor"])
@@ -82,10 +82,10 @@ def material_mix(nombre):
 
 
 bpy.ops.mesh.primitive_plane_add(size=14, location=(0, 0, 0))
-bpy.context.object.data.materials.append(material_procedural("piso_ruido", 8.0, (0.08, 0.07, 0.06), (0.7, 0.68, 0.62)))
+bpy.context.object.data.materials.append(material_procedural("piso_ruido", 8.0, (0.08, 0.07, 0.06), (0.7, 0.68, 0.62), usar_generado=False))
 
 bpy.ops.mesh.primitive_uv_sphere_add(location=(-1.6, 0.2, 1.3), radius=1.3, segments=64, ring_count=32)
-bpy.context.object.data.materials.append(material_procedural("esfera_rampa", 9.0, (0.9, 0.15, 0.03), (0.05, 0.2, 0.9)))
+bpy.context.object.data.materials.append(material_procedural("esfera_rampa", 9.0, (0.9, 0.15, 0.03), (0.05, 0.2, 0.9), usar_generado=False))
 bpy.ops.object.shade_smooth()
 
 bpy.ops.mesh.primitive_uv_sphere_add(location=(1.7, 0.6, 1.1), radius=1.1, segments=64, ring_count=32)

@@ -16,6 +16,7 @@ struct Params {
   vec4 camTarget;
   vec4 camUp;     // xyz up, w = fov
   vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
+  vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -32,6 +33,179 @@ layout(std430, binding = 10) readonly buffer Extra { float extra[]; };
 
 // elige una luz con probabilidad proporcional a su potencia (CDF en el host)
 float cdf_val(int i) { return extra[i]; }
+
+// ================= ruido procedural compatible con Blender =================
+// Port de source/blender/blenlib/intern/noise.cc (Jenkins hash + Perlin + fBm).
+uint bru_rotl(uint x, uint k) { return (x << k) | (x >> (32u - k)); }
+
+void bru_mixbits(inout uint a, inout uint b, inout uint c) {
+  a -= c; a ^= bru_rotl(c, 4u);  c += b;
+  b -= a; b ^= bru_rotl(a, 6u);  a += c;
+  c -= b; c ^= bru_rotl(b, 8u);  b += a;
+  a -= c; a ^= bru_rotl(c, 16u); c += b;
+  b -= a; b ^= bru_rotl(a, 19u); a += c;
+  c -= b; c ^= bru_rotl(b, 4u);  b += a;
+}
+
+void bru_finalbits(inout uint a, inout uint b, inout uint c) {
+  c ^= b; c -= bru_rotl(b, 14u);
+  a ^= c; a -= bru_rotl(c, 11u);
+  b ^= a; b -= bru_rotl(a, 25u);
+  c ^= b; c -= bru_rotl(b, 16u);
+  a ^= c; a -= bru_rotl(c, 4u);
+  b ^= a; b -= bru_rotl(a, 14u);
+  c ^= b; c -= bru_rotl(b, 24u);
+}
+
+uint bru_hash2(uint kx, uint ky) {
+  uint a = 0xdeadbeefu + (2u << 2u) + 13u;
+  uint b = a, c = a;
+  b += ky; a += kx;
+  bru_finalbits(a, b, c);
+  return c;
+}
+
+uint bru_hash3(ivec3 k) {
+  uint a = 0xdeadbeefu + (3u << 2u) + 13u;
+  uint b = a, c = a;
+  c += uint(k.z); b += uint(k.y); a += uint(k.x);
+  bru_mixbits(a, b, c);
+  bru_finalbits(a, b, c);
+  return c;
+}
+
+float bru_grad(uint h, float x, float y, float z) {
+  h &= 15u;
+  float u = h < 8u ? x : y;
+  float vt = (h == 12u || h == 14u) ? x : z;
+  float v = h < 4u ? y : vt;
+  return ((h & 1u) != 0u ? -u : u) + ((h & 2u) != 0u ? -v : v);
+}
+
+float bru_fade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+
+float bru_perlin(vec3 p) {
+  vec3 fl = floor(p);
+  vec3 fr = p - fl;
+  ivec3 i = ivec3(fl);
+  float u = bru_fade(fr.x), v = bru_fade(fr.y), w = bru_fade(fr.z);
+  float n000 = bru_grad(bru_hash3(i), fr.x, fr.y, fr.z);
+  float n100 = bru_grad(bru_hash3(i + ivec3(1, 0, 0)), fr.x - 1.0, fr.y, fr.z);
+  float n010 = bru_grad(bru_hash3(i + ivec3(0, 1, 0)), fr.x, fr.y - 1.0, fr.z);
+  float n110 = bru_grad(bru_hash3(i + ivec3(1, 1, 0)), fr.x - 1.0, fr.y - 1.0, fr.z);
+  float n001 = bru_grad(bru_hash3(i + ivec3(0, 0, 1)), fr.x, fr.y, fr.z - 1.0);
+  float n101 = bru_grad(bru_hash3(i + ivec3(1, 0, 1)), fr.x - 1.0, fr.y, fr.z - 1.0);
+  float n011 = bru_grad(bru_hash3(i + ivec3(0, 1, 1)), fr.x, fr.y - 1.0, fr.z - 1.0);
+  float n111 = bru_grad(bru_hash3(i + ivec3(1, 1, 1)), fr.x - 1.0, fr.y - 1.0, fr.z - 1.0);
+  float x00 = mix(n000, n100, u), x10 = mix(n010, n110, u);
+  float x01 = mix(n001, n101, u), x11 = mix(n011, n111, u);
+  return mix(mix(x00, x10, v), mix(x01, x11, v), w);
+}
+
+float bru_perlin_signed(vec3 p) {
+  vec3 corr = 0.5 * step(vec3(1000000.0), abs(p));
+  p = mod(p, vec3(100000.0)) + corr;
+  return bru_perlin(p) * 0.9820;
+}
+
+float bru_fbm(vec3 p, float detail, float rough, float lac, bool normalizar) {
+  float fscale = 1.0, amp = 1.0, maxamp = 0.0, sum = 0.0;
+  int n = int(detail);
+  for (int i = 0; i <= n; i++) {
+    sum += bru_perlin_signed(fscale * p) * amp;
+    maxamp += amp;
+    amp *= rough;
+    fscale *= lac;
+  }
+  float rmd = detail - floor(detail);
+  if (rmd != 0.0) {
+    float t = bru_perlin_signed(fscale * p);
+    float s2 = sum + t * amp;
+    return normalizar ? mix(0.5 * sum / maxamp + 0.5, 0.5 * s2 / (maxamp + amp) + 0.5, rmd)
+                      : mix(sum, s2, rmd);
+  }
+  return normalizar ? 0.5 * sum / maxamp + 0.5 : sum;
+}
+
+float bru_offset(int k) {
+  return 100.0 + float(bru_hash2(0u, uint(k))) / 4294967295.0 * 100.0;
+}
+
+vec3 bru_distorsion(vec3 p, float fuerza) {
+  return vec3(bru_perlin_signed(p + vec3(bru_offset(0))),
+              bru_perlin_signed(p + vec3(bru_offset(1))),
+              bru_perlin_signed(p + vec3(bru_offset(2)))) * fuerza;
+}
+
+// ------------------- evaluacion de la cadena de nodos -----------------------
+float pf(int m, int i) {
+  int base = m * 18;
+  vec4 v = params.proc[base + (i >> 2)];
+  return v[i & 3];
+}
+
+vec3 bru_rotar(vec3 p, vec3 r) {
+  float cx = cos(r.x), sx = sin(r.x);
+  p = vec3(p.x, cx * p.y - sx * p.z, sx * p.y + cx * p.z);
+  float cy = cos(r.y), sy = sin(r.y);
+  p = vec3(cy * p.x + sy * p.z, p.y, -sy * p.x + cy * p.z);
+  float cz = cos(r.z), sz = sin(r.z);
+  return vec3(cz * p.x - sz * p.y, sz * p.x + cz * p.y, p.z);
+}
+
+vec3 bru_rampa(int m, int n, float f) {
+  if (n <= 0) return vec3(f);
+  if (f <= pf(m, 24)) return vec3(pf(m, 25), pf(m, 26), pf(m, 27));
+  for (int i = 1; i < n; i++) {
+    int b = 24 + i * 4;
+    float p1 = pf(m, b);
+    if (f <= p1) {
+      int a0 = 24 + (i - 1) * 4;
+      float p0 = pf(m, a0);
+      float t = (p1 - p0) > 1e-6 ? clamp((f - p0) / (p1 - p0), 0.0, 1.0) : 0.0;
+      return mix(vec3(pf(m, a0 + 1), pf(m, a0 + 2), pf(m, a0 + 3)),
+                 vec3(pf(m, b + 1), pf(m, b + 2), pf(m, b + 3)), t);
+    }
+  }
+  int u = 24 + (n - 1) * 4;
+  return vec3(pf(m, u + 1), pf(m, u + 2), pf(m, u + 3));
+}
+
+vec3 evaluar_proc(int m, vec2 uv, vec3 pw) {
+  if (m < 0 || m >= 32 || pf(m, 0) < 0.5) return vec3(-1.0);
+  int coord = int(pf(m, 1));
+  int npar = int(pf(m, 2));
+  int tipo = int(pf(m, 3));
+  vec3 p;
+  if (coord == 0) {
+    p = vec3(uv, 0.0);
+  } else if (coord == 2) {
+    p = pw;
+  } else {
+    vec3 bmin = vec3(pf(m, 64), pf(m, 65), pf(m, 66));
+    vec3 bmax = vec3(pf(m, 68), pf(m, 69), pf(m, 70));
+    vec3 d = bmax - bmin;
+    p = (pw - bmin) / mix(vec3(1.0), d, step(vec3(1e-6), abs(d)));
+  }
+  // Mapping: (p - loc) rotado y dividido por scale
+  p -= vec3(pf(m, 4), pf(m, 5), pf(m, 6));
+  p = bru_rotar(p, vec3(pf(m, 8), pf(m, 9), pf(m, 10)));
+  vec3 sc = vec3(pf(m, 12), pf(m, 13), pf(m, 14));
+  p *= sc;
+
+  p *= pf(m, 16);
+  float dist = pf(m, 19);
+  if (dist != 0.0) p += bru_distorsion(p, dist);
+  float f = bru_fbm(p, pf(m, 17), pf(m, 18), pf(m, 20), true);
+
+  if (tipo == 1) {
+    float fac = (npar > 0) ? bru_rampa(m, npar, f).x : f;
+    return mix(vec3(pf(m, 56), pf(m, 57), pf(m, 58)),
+               vec3(pf(m, 60), pf(m, 61), pf(m, 62)), fac);
+  }
+  return bru_rampa(m, npar, f);
+}
+
 
 int elegir_luz(float u) {
   int n = int(params.counts.z);
@@ -530,6 +704,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     }
     vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
+    vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p);
+    if (proc.x >= 0.0) alb = proc;
     float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t).r : m.props.y;
     float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t).r : m.props.x;
 
