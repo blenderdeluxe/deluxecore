@@ -1310,7 +1310,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   // la emision de los impactos difusos se descarta (NEE, sin doble conteo).
   {
     int agregadas = 0;
-    const int MAX_EMI = 512;
+    const int MAX_EMI = 8192;   // mas que esto y el Light BVH se hace caro
     for (size_t i = 0; i < s.tris.size() && agregadas < MAX_EMI; i++) {
       const Tri &tr = s.tris[i];
       if (tr.mat < 0 || tr.mat >= (int)s.mats.size()) continue;
@@ -1332,7 +1332,9 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       s.lights.push_back(L);
       agregadas++;
     }
-    if (agregadas) std::printf("Luces de malla emisiva: %d (tris totales %zu)\n", agregadas, s.tris.size());
+    if (agregadas)
+      std::printf("Luces de malla emisiva: %d (tris totales %zu)%s\n", agregadas, s.tris.size(),
+                  agregadas >= MAX_EMI ? " [tope: el resto no entra en NEE]" : "");
   }
 
   // buffers
