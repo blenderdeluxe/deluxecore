@@ -103,7 +103,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   char magic[4];
   if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTR9): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRA=10): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
