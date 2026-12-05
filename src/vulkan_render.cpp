@@ -460,6 +460,14 @@ static std::vector<uint8_t> generar_blue_noise(int n, int candidatos, uint32_t s
 
     // cada texel toma el punto blue noise mas cercano (Voronoi): asi no
     // quedan huecos cuando dos puntos caen en el mismo texel
+    //
+    // Se guarda el RANGO del punto (su posicion en el orden de insercion), no
+    // sus coordenadas. Guardar (px,py) hacia que la tabla fuera una rampa 2D
+    // suave: el jitter quedaba como funcion continua del pixel y eso metia
+    // rayas diagonales en la imagen. Con el rango, el campo umbralizado en k
+    // devuelve los primeros k puntos, que son justamente un conjunto blue
+    // noise progresivo: histograma uniforme y vecinos decorrelacionados.
+    const float inv_rango = (n * n > 1) ? 1.0f / float(n * n - 1) : 0.0f;
     for (int ty = 0; ty < n; ty++) {
       for (int tx = 0; tx < n; tx++) {
         float cx = (tx + 0.5f) / n, cy = (ty + 0.5f) / n;
@@ -473,8 +481,13 @@ static std::vector<uint8_t> generar_blue_noise(int n, int candidatos, uint32_t s
           float d = dx * dx + dy * dy;
           if (d < dmin) { dmin = d; mejor = i; }
         }
-        valores[((size_t)ty * n + tx) * 4 + conjunto * 2] = px[mejor];
-        valores[((size_t)ty * n + tx) * 4 + conjunto * 2 + 1] = py[mejor];
+        // La segunda coordenada es un hash del rango: independiente del
+        // primero y de alta frecuencia (antes era la y del punto, que volvia
+        // a ser una rampa).
+        uint32_t h = (uint32_t)mejor * 2654435761u;
+        h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
+        valores[((size_t)ty * n + tx) * 4 + conjunto * 2] = float(mejor) * inv_rango;
+        valores[((size_t)ty * n + tx) * 4 + conjunto * 2 + 1] = float(h >> 24) * (1.0f / 255.0f);
       }
     }
   }
@@ -751,8 +764,11 @@ static bool crear_pipeline(VkCtx &c) {
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
+  // 14 bindings reales: si el pool reserva menos, vkUpdateDescriptorSets
+  // escribe fuera de lo asignado (UB). En NVIDIA suele pasar, en Intel/AMD o
+  // con Validation Layers falla al instante.
   VkDescriptorPoolSize tamanos[2] = {
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 14},
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 1;
@@ -897,10 +913,12 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
 
 static std::string g_ruta_exr;   // seteada en main, usada al final del render
 
-// EXR multilayer para composicion: beauty, albedo y normal como capas, mas
-// depth.Z y alpha.A. Va en HDR lineal, antes del tonemap y del PNG de preview.
+// EXR multilayer para composicion: beauty (crudo, sin denoise), beauty_denoised
+// (el que alimenta el PNG), los 5 pases, albedo, normal, position, ao, depth,
+// alpha y motion. Va en HDR lineal, antes de la exposicion y del tonemap.
 static bool escribir_exr(const char *ruta, int w, int h,
                          const std::vector<float> &beauty,
+                         const std::vector<float> &beauty_dn,
                          const std::vector<float> &alb,
                          const std::vector<float> &nor,
                          const std::vector<float> &pos,
@@ -912,11 +930,17 @@ static bool escribir_exr(const char *ruta, int w, int h,
     const size_t n = (size_t)w * h;
     std::vector<half> ha(n * 3), hn(n * 3), hp(n * 3), hz(n), hal(n), hao(n);
     // beauty y los 5 pases en FLOAT: half no alcanza para que la suma cuadre
-    std::vector<float> hb(n * 3), hpd(n * 3), hpi(n * 3), hsd(n * 3), hsi(n * 3), hem(n * 3);
+    // beauty = crudo (sin denoise, la suma exacta de los 5 pases)
+    // beauty_denoised = el mismo HDR ya con denoise/causticas/bloom aplicados,
+    // el que alimenta el PNG (sin exposicion ni tonemap).
+    std::vector<float> hb(n * 3), hbd(n * 3), hpd(n * 3), hpi(n * 3), hsd(n * 3), hsi(n * 3), hem(n * 3);
     for (size_t i = 0; i < n; i++) {
       hb[i * 3 + 0] = beauty[i * 4 + 0];
       hb[i * 3 + 1] = beauty[i * 4 + 1];
       hb[i * 3 + 2] = beauty[i * 4 + 2];
+      hbd[i * 3 + 0] = beauty_dn[i * 4 + 0];
+      hbd[i * 3 + 1] = beauty_dn[i * 4 + 1];
+      hbd[i * 3 + 2] = beauty_dn[i * 4 + 2];
       ha[i * 3 + 0] = half(alb[i * 4 + 0]);
       ha[i * 3 + 1] = half(alb[i * 4 + 1]);
       ha[i * 3 + 2] = half(alb[i * 4 + 2]);
@@ -949,6 +973,7 @@ static bool escribir_exr(const char *ruta, int w, int h,
     Header hd(w, h);
     hd.compression() = ZIP_COMPRESSION;
     const char *canales[] = {"beauty.R", "beauty.G", "beauty.B",
+                             "beauty_denoised.R", "beauty_denoised.G", "beauty_denoised.B",
                              "albedo.R", "albedo.G", "albedo.B",
                              "normal.X", "normal.Y", "normal.Z",
                              "position.X", "position.Y", "position.Z",
@@ -961,6 +986,7 @@ static bool escribir_exr(const char *ruta, int w, int h,
                              "emission.R", "emission.G", "emission.B"};
     for (const char *c : canales) hd.channels().insert(c, Channel(HALF));
     for (const char *c : {"beauty.R", "beauty.G", "beauty.B",
+                          "beauty_denoised.R", "beauty_denoised.G", "beauty_denoised.B",
                           "diffuse_direct.R", "diffuse_direct.G", "diffuse_direct.B",
                           "diffuse_indirect.R", "diffuse_indirect.G", "diffuse_indirect.B",
                           "specular_direct.R", "specular_direct.G", "specular_direct.B",
@@ -973,6 +999,9 @@ static bool escribir_exr(const char *ruta, int w, int h,
     fb.insert("beauty.R", Slice(FLOAT, (char *)(hb.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("beauty.G", Slice(FLOAT, (char *)(hb.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("beauty.B", Slice(FLOAT, (char *)(hb.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("beauty_denoised.R", Slice(FLOAT, (char *)(hbd.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("beauty_denoised.G", Slice(FLOAT, (char *)(hbd.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
+    fb.insert("beauty_denoised.B", Slice(FLOAT, (char *)(hbd.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("albedo.R", Slice(HALF, (char *)(ha.data() + 0), px * 3, fila3));
     fb.insert("albedo.G", Slice(HALF, (char *)(ha.data() + 1), px * 3, fila3));
     fb.insert("albedo.B", Slice(HALF, (char *)(ha.data() + 2), px * 3, fila3));
@@ -1372,6 +1401,11 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::vector<float> hdr((size_t)w * h * 4);
   std::memcpy(hdr.data(), b_out.map, hdr.size() * sizeof(float));
   float inv = 1.0f / (float)muestras;
+  // El shader acumula `por_pasada` muestras por pasada, asi que el total real
+  // es pasadas*por_pasada. Con muestras no multiplo (10 spp, por_pasada=4 ->
+  // 12 reales) dividir por `muestras` sobreexponia: 12/10 = +20%.
+  if ((uint32_t)muestras != pasadas * (uint32_t)por_pasada)
+    inv = 1.0f / (float)(pasadas * (uint32_t)por_pasada);
   for (auto &v : hdr) v *= inv;
   std::vector<float> hdr_crudo = hdr;   // sin denoise: es lo que va al EXR
   // AOVs del primer impacto (se usan para el denoiser y para el EXR)
@@ -1463,7 +1497,10 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   }
 
   if (!g_ruta_exr.empty()) {
-    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, aov_alb, aov_nor, aov_pos, aov_pases, motion);
+    // hdr ya lleva denoise + causticas + bloom; hdr_crudo es la suma exacta de
+    // los pases. Los dos van al EXR para poder comparar ruido vs denoise.
+    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, hdr,
+                            aov_alb, aov_nor, aov_pos, aov_pases, motion);
     std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
   }
   std::vector<uint8_t> pix;

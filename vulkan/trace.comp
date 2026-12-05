@@ -788,7 +788,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       float t_med = 0.0;
       if (delta_track(o, d, tmax, rng, t_med)) {
         vec3 x = o + d * t_med;
-        aporte += peso * luz_medio(x, rng, px, reb);
+        // El medio dispersa luz difusa. Tiene que entrar en un pase: el beauty
+        // se reconstruye como suma de los cinco y `aporte` se descarta.
+        vec3 cm = peso * luz_medio(x, rng, px, reb);
+        aporte += cm;
+        ps.dif_ind += cm;
         d = esfera_uniforme(rnd(rng), rnd(rng));
         o = x + d * 1e-4;
         peso *= params.medio.y;
@@ -797,7 +801,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     }
 
     if (!hay_geo) {
-      aporte += peso * params.mundo.rgb * params.mundo.w;
+      // El cielo es emision: si solo va a `aporte`, main lo descarta al
+      // reconstruir el beauty como suma de los cinco pases (salia negro).
+      vec3 cielo = peso * params.mundo.rgb * params.mundo.w;
+      aporte += cielo;
+      ps.emi += cielo;
       break;
     }
     Tri tr = tris[ti];
@@ -930,7 +938,10 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         }
       }
     }
-    o = p + n * 1e-3;
+    // El offset va SIEMPRE en la direccion del rayo. Con p + n*1e-3 el rayo de
+    // SSS (d = hemisferio(-n), hacia adentro) nacia fuera de la superficie y
+    // volvia a golpear la misma cara.
+    o = p + d * 1e-3;
 
     float pv = max(peso.x, max(peso.y, peso.z));
     if (reb > 2) {
