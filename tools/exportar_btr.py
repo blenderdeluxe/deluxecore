@@ -635,7 +635,7 @@ def main():
 
     temporal = salida + ".tmp"
     with open(temporal, "wb") as f:
-        f.write(b"BTR8")
+        f.write(b"BTR9")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -680,16 +680,20 @@ def main():
                     tex_indice[canal_img.name] = len(texturas) - 1
             img = textura_de(mat)
             if img and img.name not in tex_indice:
+                # HDR (EXR/HDR de 32 bits): se exporta en medio float sin curva
+                # ni clamp, o el rango se pierde y un emisor de 20 sale a 1.
+                hdr = bool(getattr(img, "is_float", False)) or int(getattr(img, "depth", 8) or 8) > 8
                 copia = img.copy()
-                try:
-                    copia.colorspace_settings.name = "sRGB"
-                except Exception:
-                    pass
+                if not hdr:
+                    try:
+                        copia.colorspace_settings.name = "sRGB"
+                    except Exception:
+                        pass
                 w0, h0 = copia.size
                 if max(w0, h0) > TEX_MAX:
                     esc = float(TEX_MAX) / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
-                texturas.append((copia, 0))   # base color: color sRGB
+                texturas.append((copia, 2 if hdr else 0))   # 2 = HDR, 0 = color sRGB
                 tex_indice[img.name] = len(texturas) - 1
 
         f.write(struct.pack("<I", len(mats)))
@@ -737,9 +741,25 @@ def main():
         f.write(struct.pack("<I", len(texturas)))
         for img, tipo_tex in texturas:
             w, h = img.size
+            px4 = None
             if np is not None:
-                px = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, 4)[:, :, :3]
-                px = np.clip(px, 0.0, 1.0)
+                px4 = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, 4)
+                # Una imagen float puede ser solo un horneado LDR (el bake de
+                # procedurales usa buffer float): el tipo real lo decide el
+                # contenido, no el buffer.
+                if tipo_tex == 2 and float(px4[:, :, :3].max()) <= 1.0001:
+                    tipo_tex = 0
+            if tipo_tex == 2:
+                # HDR: 4 medios float por texel (8 B), lineal y sin clamp.
+                # El clip evita el inf de medio float (max 65504).
+                if px4 is not None:
+                    datos = np.clip(px4, 0.0, 65504.0).astype("<f2").tobytes()
+                else:
+                    px = img.pixels[:]
+                    datos = b"".join(struct.pack("<4e", *(min(65504.0, max(0.0, px[i + k])) for k in range(4)))
+                                     for i in range(0, len(px), 4))
+            elif px4 is not None:
+                px = np.clip(px4[:, :, :3], 0.0, 1.0)
                 if tipo_tex == 0:
                     # el .pixels de Blender es lineal: se codifica a sRGB para
                     # que 8 bits no hagan banding en las sombras

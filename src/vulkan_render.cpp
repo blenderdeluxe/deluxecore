@@ -91,7 +91,8 @@ struct Scene {
   float cam_foco = 5.0f;       // distancia de foco en metros (BTR8)
   std::vector<Tri> tris;
   std::vector<Light> lights;
-  std::vector<float> tex_data;
+  std::vector<float> tex_data;          // BTR5/6: RGBA8 empaquetado en 1 float
+  std::vector<uint16_t> tex_data16;     // BTR9: tipos HDR, 4 medios float por texel
   std::vector<TexMeta> tex_metas;
 };
 
@@ -101,7 +102,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   char magic[4];
   if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTR7): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTR9): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -191,11 +192,20 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       if (magic[3] >= '6') {
         std::fread(&tipo, 4, 1, f);
         metas[i].tipo = (int)tipo;
-        // BTR5/6/7: w*h uint32 empaquetados RGBA8 (1 float por texel, mismos bytes)
-        std::vector<uint32_t> emp((size_t)tw * th);
-        if (std::fread(emp.data(), 4, emp.size(), f) != emp.size()) break;
-        s.tex_data.resize(s.tex_data.size() + emp.size());
-        std::memcpy(s.tex_data.data() + metas[i].offset, emp.data(), emp.size() * 4);
+        if (magic[3] >= '9' && tipo == 2) {
+          // BTR9 HDR: 4 medios float por texel, lineales y sin clamp
+          std::vector<uint16_t> h16((size_t)tw * th * 4);
+          if (std::fread(h16.data(), 2, h16.size(), f) != h16.size()) break;
+          metas[i].offset = (int)s.tex_data16.size();
+          s.tex_data16.insert(s.tex_data16.end(), h16.begin(), h16.end());
+        } else {
+          // BTR5/6/7: w*h uint32 empaquetados RGBA8 (1 float por texel, mismos bytes)
+          std::vector<uint32_t> emp((size_t)tw * th);
+          if (std::fread(emp.data(), 4, emp.size(), f) != emp.size()) break;
+          metas[i].offset = (int)s.tex_data.size();
+          s.tex_data.resize(s.tex_data.size() + emp.size());
+          std::memcpy(s.tex_data.data() + metas[i].offset, emp.data(), emp.size() * 4);
+        }
       } else {
         s.tex_data.resize(s.tex_data.size() + size_t(tw) * th * 3);
         if (std::fread(s.tex_data.data() + metas[i].offset, 4, size_t(tw) * th * 3, f) !=
@@ -776,6 +786,91 @@ static void generar_mips(const uint32_t *src, int w, int h, bool srgb,
   }
 }
 
+// Medio float (IEEE 754 binary16) <-> float, para las texturas HDR (BTR9).
+static float medio_a_float(uint16_t h) {
+  uint32_t signo = (uint32_t)(h & 0x8000u) << 16;
+  uint32_t expo = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t bits;
+  if (expo == 0) {
+    if (mant == 0) {
+      bits = signo;
+    } else {                       // subnormal: se normaliza a mano
+      float v = (float)mant / 1024.0f;
+      v *= std::ldexp(1.0f, -14);
+      return (h & 0x8000u) ? -v : v;
+    }
+  } else if (expo == 31) {         // inf / nan
+    bits = signo | 0x7F800000u | (mant << 13);
+  } else {
+    bits = signo | ((expo - 15 + 127) << 23) | (mant << 13);
+  }
+  float r;
+  std::memcpy(&r, &bits, 4);
+  return r;
+}
+
+static uint16_t float_a_medio(float v) {
+  uint32_t bits;
+  std::memcpy(&bits, &v, 4);
+  uint16_t signo = (uint16_t)((bits >> 16) & 0x8000u);
+  int expo = (int)((bits >> 23) & 0xFFu) - 127 + 15;
+  uint32_t mant = bits & 0x7FFFFFu;
+  if (((bits >> 23) & 0xFFu) == 0xFFu) return (uint16_t)(signo | 0x7C00u);   // inf/nan
+  if (expo >= 31) return (uint16_t)(signo | 0x7BFFu);                        // saturado
+  if (expo <= 0) {
+    if (expo < -10) return signo;                                            // ~0
+    mant |= 0x800000u;
+    int desp = 14 - expo;
+    uint32_t m = mant >> desp;
+    if ((mant >> (desp - 1)) & 1u) m++;                                      // redondeo
+    return (uint16_t)(signo | m);
+  }
+  uint32_t m = mant >> 13;
+  if (mant & 0x1000u) m++;                                                   // redondeo
+  return (uint16_t)(signo | ((uint32_t)expo << 10) | (m & 0x3FFu));
+}
+
+// Mips de una textura HDR: mismo box filter, pero en float y sin curva ni
+// clamp (ese es justo el punto: conservar valores >1).
+static void generar_mips_hdr(const uint16_t *src, int w, int h,
+                             std::vector<std::vector<uint32_t>> &niveles) {
+  niveles.clear();
+  std::vector<float> ant((size_t)w * h * 4);
+  for (size_t k = 0; k < (size_t)w * h * 4; k++) ant[k] = medio_a_float(src[k]);
+  auto empaquetar = [](const std::vector<float> &v) {
+    std::vector<uint32_t> out(v.size() / 2);
+    for (size_t k = 0; k < v.size(); k += 2)
+      out[k / 2] = (uint32_t)float_a_medio(v[k]) | ((uint32_t)float_a_medio(v[k + 1]) << 16);
+    return out;
+  };
+  niveles.push_back(empaquetar(ant));
+  int aw = w, ah = h;
+  while (aw > 1 || ah > 1) {
+    int nw = std::max(1, aw / 2), nh = std::max(1, ah / 2);
+    std::vector<float> sig((size_t)nw * nh * 4, 0.0f);
+    for (int y = 0; y < nh; y++) {
+      int y0 = (int)((int64_t)y * ah / nh);
+      int y1 = std::max(y0 + 1, (int)((int64_t)(y + 1) * ah / nh));
+      for (int x = 0; x < nw; x++) {
+        int x0 = (int)((int64_t)x * aw / nw);
+        int x1 = std::max(x0 + 1, (int)((int64_t)(x + 1) * aw / nw));
+        float acc[4] = {0, 0, 0, 0};
+        int n = 0;
+        for (int yy = y0; yy < y1; yy++)
+          for (int xx = x0; xx < x1; xx++, n++)
+            for (int c = 0; c < 4; c++) acc[c] += ant[((size_t)yy * aw + xx) * 4 + c];
+        float inv = 1.0f / (float)std::max(1, n);
+        for (int c = 0; c < 4; c++) sig[((size_t)y * nw + x) * 4 + c] = acc[c] * inv;
+      }
+    }
+    niveles.push_back(empaquetar(sig));
+    ant.swap(sig);
+    aw = nw;
+    ah = nh;
+  }
+}
+
 // Bilineal simple sobre bytes codificados: solo para el caso raro de que una
 // escena tenga mas de MAX_TEX_BUCKETS tamaños distintos.
 static void remuestrear(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh) {
@@ -921,7 +1016,8 @@ static bool crear_texturas_vk(VkCtx &c, Scene &s, std::vector<BucketTex> &bucket
 
   for (int i = 0; i < nt; i++) {
     const TexMeta &m = s.tex_metas[i];
-    if (m.w <= 0 || m.h <= 0 || s.tex_data.empty()) continue;
+    if (m.w <= 0 || m.h <= 0) continue;
+    if (m.tipo == 2 ? s.tex_data16.empty() : s.tex_data.empty()) continue;
     for (size_t k = 0; k < buckets.size(); k++)
       if (buckets[k].w == m.w && buckets[k].h == m.h && buckets[k].tipo == m.tipo) {
         bucket_de[i] = (int)k;
@@ -958,18 +1054,33 @@ static bool crear_texturas_vk(VkCtx &c, Scene &s, std::vector<BucketTex> &bucket
     if (bi < 0) continue;
     BucketTex &bk = buckets[bi];
     const TexMeta &m = s.tex_metas[i];
+    bool hdr = (m.tipo == 2);
     const uint32_t *pix = (const uint32_t *)(s.tex_data.data() + m.offset);
+    const uint16_t *pix16 = s.tex_data16.data() + m.offset;
     std::vector<uint32_t> reesc;
-    if (m.w != bk.w || m.h != bk.h) {
+    if (!hdr && (m.w != bk.w || m.h != bk.h)) {
       reesc.resize((size_t)bk.w * bk.h);
       remuestrear(pix, m.w, m.h, reesc.data(), bk.w, bk.h);
       pix = reesc.data();
     }
-    int capa = bk.capas++;
-    capa_de[i] = capa;
+    int capa = 0;
     std::vector<std::vector<uint32_t>> niveles;
-    generar_mips(pix, bk.w, bk.h, bk.tipo == 0, niveles);
-    if (std::getenv("BTR_TEX_DUMP") && i == 0) {
+    if (hdr) {
+      if (m.w != bk.w || m.h != bk.h) {
+        std::fprintf(stderr, "[tex] aviso: textura HDR %d de %dx%d no cabe en el bucket %dx%d, se omite\n",
+                     i, m.w, m.h, bk.w, bk.h);
+        capa_de[i] = -1;
+        continue;
+      }
+      capa = bk.capas++;
+      capa_de[i] = capa;
+      generar_mips_hdr(pix16, bk.w, bk.h, niveles);
+    } else {
+      capa = bk.capas++;
+      capa_de[i] = capa;
+      generar_mips(pix, bk.w, bk.h, bk.tipo == 0, niveles);
+    }
+    if (std::getenv("BTR_TEX_DUMP") && i == 0 && !hdr) {
       for (size_t l = 0; l < niveles.size(); l++) {
         int lw = std::max(1, bk.w >> l), lh = std::max(1, bk.h >> l);
         char ruta[256];
@@ -1015,7 +1126,8 @@ static bool crear_texturas_vk(VkCtx &c, Scene &s, std::vector<BucketTex> &bucket
     if (bk.capas == 0) continue;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = (bk.tipo == 0) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    ci.format = (bk.tipo == 2) ? VK_FORMAT_R16G16B16A16_SFLOAT
+                               : (bk.tipo == 0 ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
     ci.extent = {(uint32_t)bk.w, (uint32_t)bk.h, 1};
     ci.mipLevels = (uint32_t)bk.mips;
     ci.arrayLayers = (uint32_t)bk.capas;
