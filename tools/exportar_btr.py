@@ -19,6 +19,10 @@ import os
 import sys
 import math
 
+# Tope de resolucion al hornear una textura en el .btr. Las de ambientcg suelen
+# venir a 2048: recortarlas a 1024 era la mitad del detalle que se perdia.
+TEX_MAX = int(os.environ.get("BTR_TEX_MAX", "2048"))
+
 import bpy
 from mathutils import Vector
 
@@ -660,8 +664,8 @@ def main():
             if nm and nm.name not in tex_indice:
                 copia = nm.copy()
                 w0, h0 = copia.size
-                if max(w0, h0) > 1024:
-                    esc = 1024.0 / max(w0, h0)
+                if max(w0, h0) > TEX_MAX:
+                    esc = float(TEX_MAX) / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                 texturas.append((copia, 1))   # normal: dato lineal
                 tex_indice[nm.name] = len(texturas) - 1
@@ -669,8 +673,8 @@ def main():
                 if canal_img and canal_img.name not in tex_indice:
                     copia = canal_img.copy()
                     w0, h0 = copia.size
-                    if max(w0, h0) > 1024:
-                        esc = 1024.0 / max(w0, h0)
+                    if max(w0, h0) > TEX_MAX:
+                        esc = float(TEX_MAX) / max(w0, h0)
                         copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                     texturas.append((copia, 1))   # roughness/metallic: dato
                     tex_indice[canal_img.name] = len(texturas) - 1
@@ -682,8 +686,8 @@ def main():
                 except Exception:
                     pass
                 w0, h0 = copia.size
-                if max(w0, h0) > 1024:
-                    esc = 1024.0 / max(w0, h0)
+                if max(w0, h0) > TEX_MAX:
+                    esc = float(TEX_MAX) / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                 texturas.append((copia, 0))   # base color: color sRGB
                 tex_indice[img.name] = len(texturas) - 1
