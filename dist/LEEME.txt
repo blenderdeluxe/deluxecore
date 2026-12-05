@@ -1,4 +1,4 @@
-BLENDTRACE v0.6 - motor de render propio con Vulkan
+BLENDTRACE v0.7 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,17 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v0.7
+---------------------
+  - Volumetricos: niebla con Delta Tracking (sin pasos fijos), NEE isotropica
+    desde el punto de dispersion y scattering multiple.
+    Se activa con variables de entorno:
+      BTR_FOG=0.08     densidad (sigma_t)
+      BTR_FOG_ALB=0.85 albedo del medio (1 = solo dispersion)
+      BTR_FOG_H=2.0    altura de caida exponencial (0 = homogeneo)
+      BTR_FOG_G=0.0    anisotropia (reservado, hoy isotropico)
+    Ejemplo: BTR_FOG=0.08 BTR_FOG_ALB=0.85 blendtrace.exe escena.blend out.png 128
 
 Que hay nuevo en v0.6
 ---------------------
@@ -90,14 +101,15 @@ Que soporta
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
+  - Medio volumetrico homogeneo o con caida por altura (niebla/humo).
 
 Que NO tiene
 ------------
   - No lee el .blend de forma nativa: Blender 5 cambio el formato de archivo
     (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
   - Denoiser sin historial temporal (puede suavizar algo en movimiento).
-  - Sin vidrio/refraccion, sin volumetria, sin animacion, sin instancias,
-    sin displacement, sin espectral, sin causticas.
+  - Sin vidrio/refraccion, sin animacion, sin instancias, sin displacement,
+    sin espectral, sin causticas. El medio es uno solo y global (no por objeto).
   - Sin BVH4/BVH8 (wide BVH) ni wavefront path tracing.
   - Sin HDRI de entorno ni MIS en el mundo (solo en las luces).
   - Sin ReSTIR: no hay reservorios ni reutilizacion entre pixeles/pasadas.

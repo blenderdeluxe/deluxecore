@@ -696,7 +696,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
-  if (!crear_buffer(c, 96, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
+  if (!crear_buffer(c, 112, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_out)) return false;
   if (!crear_buffer(c, blue.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_blue)) return false;
   std::memcpy(b_blue.map, blue.data(), blue.size());
@@ -760,6 +760,11 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     f[12] = s.cam.pos.x; f[13] = s.cam.pos.y; f[14] = s.cam.pos.z; f[15] = 0;
     f[16] = s.cam.target.x; f[17] = s.cam.target.y; f[18] = s.cam.target.z; f[19] = 0;
     f[20] = s.cam.up.x; f[21] = s.cam.up.y; f[22] = s.cam.up.z; f[23] = s.cam.fov;
+    // medio volumetrico: sigma_t, albedo, anisotropia, altura de caida
+    f[24] = std::getenv("BTR_FOG") ? (float)std::atof(std::getenv("BTR_FOG")) : 0.0f;
+    f[25] = std::getenv("BTR_FOG_ALB") ? (float)std::atof(std::getenv("BTR_FOG_ALB")) : 1.0f;
+    f[26] = std::getenv("BTR_FOG_G") ? (float)std::atof(std::getenv("BTR_FOG_G")) : 0.0f;
+    f[27] = std::getenv("BTR_FOG_H") ? (float)std::atof(std::getenv("BTR_FOG_H")) : 0.0f;
   }
 
   VkDescriptorBufferInfo infos[11] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},

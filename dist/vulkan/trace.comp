@@ -15,6 +15,7 @@ struct Params {
   vec4 camPos;
   vec4 camTarget;
   vec4 camUp;     // xyz up, w = fov
+  vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -301,6 +302,87 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
   return acum;
 }
 
+
+// ---------------------------------------------------------------- medio
+float densidad_medio(vec3 x) {
+  if (params.medio.x <= 0.0) return 0.0;
+  if (params.medio.w <= 0.0) return params.medio.x;
+  float h = max(0.0, x.z) / params.medio.w;
+  return params.medio.x * exp(-h);
+}
+
+// Delta tracking: avanza por el rayo hasta chocar con una particula o con la geometria.
+// Devuelve true si hubo colision en el medio (t_med valido).
+bool delta_track(vec3 o, vec3 d, float tmax, inout uint rng, out float t_med) {
+  float smax = params.medio.x;
+  if (smax <= 0.0) return false;
+  float t = 0.0;
+  for (int i = 0; i < 64; i++) {
+    t -= log(1.0 - rnd(rng)) / smax;
+    if (t >= tmax) return false;
+    vec3 x = o + d * t;
+    if (rnd(rng) < densidad_medio(x) / smax) {
+      t_med = t;
+      return true;
+    }
+  }
+  return false;
+}
+
+// NEE desde un punto del medio: fase isotropica, sin coseno
+vec3 luz_medio(vec3 p, inout uint rng, ivec2 px, int reb) {
+  vec3 acum = vec3(0);
+  int nluces = int(params.counts.z);
+  if (nluces <= 0) return acum;
+  int K = min(8, nluces);
+  for (int k = 0; k < K; k++) {
+    float u_sel = (float(k) + rnd(rng)) / float(K);
+    int i = elegir_luz(u_sel);
+    float p_sel = max(1e-6, cdf[i] - (i > 0 ? cdf[i - 1] : 0.0));
+    Light L = lights[i];
+    vec3 dir; float dist = 0.0; vec3 le; float area_luz = 0.0, cos_l = 1.0;
+    if (L.props.w < 0.5) {
+      float radio = max(0.001, L.props.y * 0.5);
+      vec3 nL = normalize(L.dir.xyz);
+      vec3 t1 = abs(nL.z) < 0.9 ? normalize(cross(nL, vec3(0, 0, 1))) : normalize(cross(nL, vec3(1, 0, 0)));
+      vec3 t2 = normalize(cross(nL, t1));
+      vec2 u = bn(px, 1 + (i & 1), reb);
+      float r = radio * sqrt(u.x);
+      float a = 2.0 * PI * u.y;
+      vec3 q = L.pos.xyz + t1 * (r * cos(a)) + t2 * (r * sin(a));
+      vec3 dq = q - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      cos_l = dot(nL, -dir);
+      if (cos_l <= 0.0) continue;
+      area_luz = PI * radio * radio;
+      le = L.color.rgb * (L.props.x / (area_luz * PI)) * (area_luz * cos_l / (dist * dist));
+    } else if (L.props.w < 1.5) {
+      vec3 dq = L.pos.xyz - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist));
+    } else {
+      dir = normalize(-L.dir.xyz);
+      le = L.color.rgb * L.props.x;
+      dist = 1e30;
+    }
+    if (dist < 1e29 && ocluido(p, dir, dist)) continue;
+    // fase isotropica: 1/(4 pi), sin coseno
+    acum += le * (1.0 / (4.0 * PI)) / (p_sel * float(K));
+  }
+  return acum;
+}
+
+vec3 esfera_uniforme(float u1, float u2) {
+  float z = 1.0 - 2.0 * u1;
+  float r = sqrt(max(0.0, 1.0 - z * z));
+  float phi = 2.0 * PI * u2;
+  return vec3(r * cos(phi), r * sin(phi), z);
+}
+
 vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
   vec3 aporte = vec3(0);
   vec3 peso = vec3(1);
@@ -308,7 +390,23 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
 
   for (int reb = 0; reb < int(params.dims.w); reb++) {
     float t; int ti; float u, v;
-    if (!trazar(o, d, 1e30, t, ti, u, v)) {
+    bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
+    float tmax = hay_geo ? t : 1e30;
+
+    // medio: si la particula aparece antes que la geometria, dispersamos
+    if (params.medio.x > 0.0) {
+      float t_med = 0.0;
+      if (delta_track(o, d, tmax, rng, t_med)) {
+        vec3 x = o + d * t_med;
+        aporte += peso * luz_medio(x, rng, px, reb);
+        d = esfera_uniforme(rnd(rng), rnd(rng));
+        o = x + d * 1e-4;
+        peso *= params.medio.y;
+        continue;
+      }
+    }
+
+    if (!hay_geo) {
       aporte += peso * params.mundo.rgb * params.mundo.w;
       break;
     }
