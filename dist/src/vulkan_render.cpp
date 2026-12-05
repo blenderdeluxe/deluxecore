@@ -810,6 +810,8 @@ static void aplicar_bloom(std::vector<float> &hdr, int w, int h, float fuerza,
       hdr[i * 4 + c] += acc[i * 3 + c] * fuerza;
 }
 
+#include "causticas.h"
+
 static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, int ah) {
   int w = aw > 0 ? aw : s.w;
   int h = ah > 0 ? ah : s.h;
@@ -1020,6 +1022,14 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       std::memcpy(alb.data(), b_alb.map, alb.size() * sizeof(float));
       std::memcpy(nor.data(), b_nor.map, nor.size() * sizeof(float));
       denoise_atrous(hdr, alb, nor, w, h, 4);
+    }
+  }
+  {
+    int nf = std::getenv("BTR_CAUSTICS") ? std::atoi(std::getenv("BTR_CAUSTICS")) : 0;
+    if (nf > 0) {
+      float esc = std::getenv("BTR_CAUSTICS_ESC") ? (float)std::atof(std::getenv("BTR_CAUSTICS_ESC")) : 1.0f;
+      int dep = pase_causticas(hdr, w, h, s, tris, idx, nodos, nf, esc);
+      std::printf("Causticas: %d fotones depositados (de %d)\n", dep, nf);
     }
   }
   {

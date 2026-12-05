@@ -1,4 +1,4 @@
-BLENDTRACE v1.6 - motor de render propio con Vulkan
+BLENDTRACE v1.7 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,21 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.7
+---------------------
+  - CAUSTICAS por photon mapping, en CPU sobre el mismo BVH del render.
+    Los fotones salen de la luz, atraviesan el vidrio (refraccion con TIR) y
+    se depositan en la superficie difusa. Solo cuentan los que han atravesado
+    al menos un dielectrico y son visibles desde la camara (se valida con un
+    raycast, asi no brillan a traves de paredes).
+    Se activa con BTR_CAUSTICS=<numero de fotones> y BTR_CAUSTICS_ESC (escala).
+    Apagado por defecto (coste cero).
+    Medido con 800.000 fotones: la luminancia dentro de la sombra del vidrio
+    sube de 82.5 a 107.5 (+30%) y de 59.0 a 83.1 (+41%), con exposicion fija.
+    Coste: ~1 s en esta escena; escala con el numero de fotones y el tamano
+    de la escena.
+  - Escena de prueba: escenas/vidrio.blend (dos esferas de vidrio).
 
 Que hay nuevo en v1.6
 ---------------------
@@ -195,6 +210,7 @@ Que soporta
   - Normal maps con TBN derivada de UV.
   - Instancing: la misma malla repetida se exporta una vez con matrices.
   - Glare/bloom multi-escala opcional en el post-procesado.
+  - Causticas por photon mapping (opcional, CPU).
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
