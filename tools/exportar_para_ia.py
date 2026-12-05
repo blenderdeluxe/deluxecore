@@ -44,6 +44,10 @@ def git(*args):
 
 def recolectar():
     archivos = []
+    # primero la documentacion de la raiz (README), despues el codigo
+    for n in RAIZ_ARCHIVOS:
+        if os.path.isfile(os.path.join(RAIZ, n)):
+            archivos.append(n)
     for d in DIRS:
         base = os.path.join(RAIZ, d)
         if not os.path.isdir(base):
@@ -56,9 +60,6 @@ def recolectar():
                 if os.path.splitext(n)[1].lower() in EXCLUIR_EXT:
                     continue
                 archivos.append(os.path.relpath(os.path.join(raiz, n), RAIZ))
-    for n in RAIZ_ARCHIVOS:
-        if os.path.isfile(os.path.join(RAIZ, n)):
-            archivos.append(n)
     return archivos
 
 
