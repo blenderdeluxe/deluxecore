@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Panel local para BlendTrace: elegir escena, ajustes y renderizar.
+
+Uso:  python3 tools/ui.py [--puerto 8765] [--host 127.0.0.1]
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(BASE, "blendtrace_vk")
+EXPORTADOR = os.path.join(BASE, "tools", "exportar_btr.py")
+SALIDAS = os.path.expanduser("~/Imágenes/blendtrace")
+
+ESTADO = {
+    "fase": "idle", "escena": "", "log": "", "error": None,
+    "paso": 0, "total": 0, "inicio": 0, "fin": 0, "png": None,
+}
+CANDADO = threading.Lock()
+PROCESO = None
+
+
+def blender():
+    import glob
+    cands = [os.environ.get("BLENDER"),
+             os.path.expanduser("~/blender-5.3.0-linux-x64/blender"),
+             os.path.expanduser("~/blender-5.2.1-linux-x64/blender")]
+    cands += sorted(glob.glob(os.path.expanduser("~/Descargas/blender-*/blender")), reverse=True)
+    cands.append("/usr/bin/blender")
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return "blender"
+
+
+def buscar_escenas():
+    vistos, salida = set(), []
+    raices = [
+        (os.path.join(BASE, "escenas"), 1),
+        (os.path.expanduser("~/"), 2),
+        (os.path.expanduser("~/Descargas"), 2),
+        (os.path.expanduser("~/Documentos"), 2),
+    ]
+    for raiz, prof in raices:
+        if not os.path.isdir(raiz):
+            continue
+        base_prof = raiz.rstrip("/").count("/")
+        for dp, dns, fns in os.walk(raiz):
+            if dp.count("/") - base_prof >= prof:
+                dns[:] = []
+            dns[:] = [d for d in dns if not d.startswith(".")]
+            for f in fns:
+                if f.lower().endswith(".blend"):
+                    ruta = os.path.join(dp, f)
+                    if ruta not in vistos:
+                        vistos.add(ruta)
+                        salida.append({"ruta": ruta, "nombre": f,
+                                       "carpeta": os.path.basename(dp)})
+    salida.sort(key=lambda x: (x["carpeta"] != "escenas", x["nombre"].lower()))
+    return salida
+
+
+def log(texto):
+    with CANDADO:
+        ESTADO["log"] = (ESTADO["log"] + texto)[-20000:]
+
+
+def fijar(**kw):
+    with CANDADO:
+        ESTADO.update(kw)
+
+
+def trabajar(escena, spp, w, h):
+    global PROCESO
+    os.makedirs(SALIDAS, exist_ok=True)
+    nombre = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(escena))[0])
+    btr = os.path.join("/tmp", "blendtrace_%s.btr" % nombre)
+    png = os.path.join(SALIDAS, "%s_%d.png" % (nombre, int(time.time())))
+    fijar(fase="exportando", escena=escena, log="", error=None, paso=0, total=0,
+          inicio=time.time(), fin=0, png=None)
+    try:
+        exp = subprocess.run(
+            [blender(), "-b", escena, "--python", EXPORTADOR, "--", btr],
+            capture_output=True, text=True, timeout=1800)
+        log(exp.stdout or "")
+        log(exp.stderr or "")
+        if not os.path.isfile(btr):
+            raise RuntimeError("no se pudo exportar el .btr (revisa el log)")
+
+        fijar(fase="renderizando")
+        PROCESO = subprocess.Popen(
+            [BIN, btr, png, str(spp), str(w), str(h)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        buf = b""
+        while True:
+            trozo = PROCESO.stdout.read(4096)
+            if not trozo:
+                break
+            buf += trozo
+            texto = buf.decode("utf-8", "replace")
+            m = re.findall(r"pasada (\d+)\s*/\s*(\d+)", texto)
+            if m:
+                p, t = m[-1]
+                fijar(paso=int(p), total=int(t))
+            log(texto[-4000:])
+        codigo = PROCESO.wait()
+        PROCESO = None
+        if codigo != 0:
+            raise RuntimeError("el render terminó con código %d" % codigo)
+        if not os.path.isfile(png):
+            raise RuntimeError("no se generó el PNG")
+        fijar(fase="listo", png=png, fin=time.time())
+    except Exception as e:  # noqa: BLE001
+        fijar(fase="error", error=str(e), fin=time.time())
+        log("\nERROR: %s\n" % e)
+        PROCESO = None
+
+
+HTML = """<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BlendTrace</title>
+<style>
+:root{--bg:#14161a;--panel:#1c1f25;--borde:#2c313a;--texto:#e8eaed;--suave:#9aa3af;
+--acento:#f3a712;--ok:#3ecf8e;--err:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--texto);font:16px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+header{padding:20px 24px;border-bottom:1px solid var(--borde);display:flex;align-items:center;gap:12px}
+h1{font-size:20px;margin:0;font-weight:600}
+h1 span{color:var(--acento)}
+.wrap{max-width:1100px;margin:0 auto;padding:24px;display:grid;grid-template-columns:340px 1fr;gap:24px}
+@media(max-width:820px){.wrap{grid-template-columns:1fr}}
+.tarjeta{background:var(--panel);border:1px solid var(--borde);border-radius:12px;padding:18px}
+label{display:block;font-size:14px;color:var(--suave);margin:14px 0 6px}
+label:first-child{margin-top:0}
+select,input{width:100%;padding:12px;border-radius:8px;border:1px solid var(--borde);
+background:#12141a;color:var(--texto);font-size:16px;min-height:44px}
+.fila{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.fila3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+button{width:100%;margin-top:18px;padding:14px;border:0;border-radius:8px;background:var(--acento);
+color:#20180a;font-size:16px;font-weight:700;cursor:pointer;min-height:48px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.barra{height:10px;background:#12141a;border-radius:6px;overflow:hidden;margin-top:14px}
+input[type=file]{padding:9px;font-size:14px}
+input[type=file]::file-selector-button{background:#2c313a;color:var(--texto);border:0;
+padding:9px 12px;border-radius:6px;margin-right:10px;cursor:pointer;font-size:14px}
+.campo label{margin:0 0 5px;font-size:12.5px}
+.barra i{display:block;height:100%;width:0;background:var(--acento);transition:width .25s}
+.estado{font-size:14px;color:var(--suave);margin-top:10px;display:flex;justify-content:space-between}
+.visor{min-height:320px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px}
+.visor img{max-width:100%;max-height:70vh;border-radius:8px;display:none}
+.visor .pista{color:var(--suave);text-align:center;padding:40px 20px}
+pre{margin:14px 0 0;max-height:190px;overflow:auto;background:#0e1014;border:1px solid var(--borde);
+border-radius:8px;padding:12px;font-size:12.5px;color:#b9c0cb;white-space:pre-wrap}
+details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px}
+.ok{color:var(--ok)}.err{color:var(--err)}
+</style></head><body>
+<header><h1>Blend<span>Trace</span></h1>
+<span style="color:var(--suave);font-size:14px">motor de render Vulkan</span></header>
+<div class="wrap">
+  <div class="tarjeta">
+    <label for="escena">Escena .blend</label>
+    <select id="escena"></select>
+    <label for="archivo">…o subir una</label>
+    <input type="file" id="archivo" accept=".blend">
+    <div class="fila3" style="margin-top:16px">
+      <div class="campo"><label>Muestras</label>
+        <input type="number" id="spp" value="128" min="1" max="8192"></div>
+      <div class="campo"><label>Ancho</label>
+        <input type="number" id="ancho" value="1280" min="64" max="7680"></div>
+      <div class="campo"><label>Alto</label>
+        <input type="number" id="alto" value="720" min="64" max="4320"></div>
+    </div>
+    <button id="preset" style="margin-top:10px;background:#2c313a;color:var(--texto);font-weight:600">
+      Ajustar alto a 16:9</button>
+    <button id="render">Renderizar</button>
+    <div class="barra"><i id="prog"></i></div>
+    <div class="estado"><span id="fase">Listo para renderizar</span><span id="tiempo"></span></div>
+  </div>
+  <div class="tarjeta">
+    <div class="visor" id="visor">
+      <div class="pista" id="pista">Elige una escena y pulsa Renderizar.<br>El resultado aparecerá aquí.</div>
+      <img id="img" alt="render">
+    </div>
+    <details><summary>Log</summary><pre id="log"></pre></details>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+let ocupado = false, t0 = 0;
+
+function pintarEscenas(lista){
+  const sel = $('escena');
+  sel.innerHTML = '';
+  if (!lista.length){ sel.innerHTML = '<option value="">(sin escenas .blend)</option>'; return; }
+  for (const e of lista){
+    const o = document.createElement('option');
+    o.value = e.ruta; o.textContent = e.carpeta + ' / ' + e.nombre;
+    sel.appendChild(o);
+  }
+}
+async function cargarEscenas(){
+  const r = await fetch('/api/escenas'); pintarEscenas(await r.json());
+}
+$('archivo').addEventListener('change', async ev => {
+  const f = ev.target.files[0]; if (!f) return;
+  const r = await fetch('/api/subir?nombre=' + encodeURIComponent(f.name), {method:'POST', body: f});
+  const j = await r.json();
+  if (j.ruta){ await cargarEscenas(); $('escena').value = j.ruta; }
+});
+$('preset').addEventListener('click', () => {
+  const w = parseInt($('ancho').value) || 1280;
+  $('alto').value = Math.round(w * 9 / 16);
+});
+$('render').addEventListener('click', async () => {
+  if (ocupado) return;
+  const escena = $('escena').value;
+  if (!escena){ alert('Elige una escena .blend'); return; }
+  ocupado = true; t0 = Date.now();
+  $('render').disabled = true; $('img').style.display = 'none';
+  $('pista').style.display = 'block'; $('pista').textContent = 'Preparando…';
+  $('log').textContent = '';
+  await fetch('/api/render', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({escena, spp:+$('spp').value, ancho:+$('ancho').value, alto:+$('alto').value})});
+});
+async function refrescar(){
+  try{
+    const e = await (await fetch('/api/estado')).json();
+    $('log').textContent = e.log || '';
+    if (e.escena && $('escena').value !== e.escena &&
+        [...$('escena').options].some(o => o.value === e.escena)) {
+      $('escena').value = e.escena;
+    }
+    $('prog').style.width = e.total ? (100 * e.paso / e.total) + '%' : (e.fase === 'exportando' ? '4%' : '0%');
+    if (e.fase === 'renderizando') $('fase').textContent = 'Renderizando ' + e.paso + '/' + e.total;
+    else if (e.fase === 'exportando') $('fase').textContent = 'Exportando escena…';
+    else if (e.fase === 'listo') { $('fase').textContent = 'Listo'; $('fase').className = 'ok'; }
+    else if (e.fase === 'error') { $('fase').textContent = 'Error'; $('fase').className = 'err'; }
+    else $('fase').textContent = 'Listo para renderizar';
+    if (e.fase === 'exportando' || e.fase === 'renderizando') $('tiempo').textContent = ((Date.now()-t0)/1000).toFixed(0) + ' s';
+    if (e.fase === 'listo' && e.png){
+      const img = $('img');
+      if (!img.src.endsWith(encodeURI(e.png))){
+        img.src = '/api/imagen?ruta=' + encodeURIComponent(e.png) + '&t=' + Date.now();
+      }
+      img.style.display = 'block'; $('pista').style.display = 'none';
+      $('tiempo').textContent = (e.fin - e.inicio).toFixed(1) + ' s';
+      if (ocupado){ ocupado = false; $('render').disabled = false; }
+    }
+    if (e.fase === 'error' && ocupado){ ocupado = false; $('render').disabled = false;
+      $('pista').style.display = 'block'; $('pista').textContent = e.error || 'Error'; }
+  }catch(_){}
+}
+cargarEscenas(); setInterval(refrescar, 700);
+</script></body></html>
+"""
+
+
+class Manejador(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, codigo=200):
+        datos = json.dumps(obj).encode()
+        self.send_response(codigo)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(datos)))
+        self.end_headers()
+        self.wfile.write(datos)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/":
+            datos = HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(datos)))
+            self.end_headers()
+            self.wfile.write(datos)
+        elif u.path == "/api/escenas":
+            self._json(buscar_escenas())
+        elif u.path == "/api/estado":
+            with CANDADO:
+                e = dict(ESTADO)
+            e["log"] = e["log"][-8000:]
+            self._json(e)
+        elif u.path == "/api/imagen":
+            q = urllib.parse.parse_qs(u.query)
+            ruta = os.path.abspath(q.get("ruta", [""])[0])
+            if not ruta.startswith(SALIDAS) or not os.path.isfile(ruta):
+                self._json({"error": "no encontrada"}, 404)
+                return
+            with open(ruta, "rb") as f:
+                datos = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(datos)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(datos)
+        else:
+            self._json({"error": "no existe"}, 404)
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        largo = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/api/render":
+            if ESTADO["fase"] in ("exportando", "renderizando"):
+                self._json({"error": "ya hay un render en curso"}, 409)
+                return
+            cuerpo = json.loads(self.rfile.read(largo) or b"{}")
+            escena = cuerpo.get("escena", "")
+            if not os.path.isfile(escena):
+                self._json({"error": "escena no encontrada"}, 400)
+                return
+            hilo = threading.Thread(target=trabajar, args=(
+                escena, int(cuerpo.get("spp", 128)),
+                int(cuerpo.get("ancho", 1280)), int(cuerpo.get("alto", 720))), daemon=True)
+            hilo.start()
+            self._json({"ok": True})
+        elif u.path == "/api/subir":
+            q = urllib.parse.parse_qs(u.query)
+            nombre = os.path.basename(q.get("nombre", ["escena.blend"])[0])
+            if not nombre.lower().endswith(".blend"):
+                self._json({"error": "debe ser .blend"}, 400)
+                return
+            destino_dir = os.path.join(BASE, "escenas", "subidas")
+            os.makedirs(destino_dir, exist_ok=True)
+            destino = os.path.join(destino_dir, nombre)
+            with open(destino, "wb") as f:
+                f.write(self.rfile.read(largo))
+            self._json({"ruta": destino})
+        else:
+            self._json({"error": "no existe"}, 404)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--puerto", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1")
+    a = ap.parse_args()
+    if not os.path.isfile(BIN):
+        print("falta el binario:", BIN, file=sys.stderr)
+        sys.exit(1)
+    srv = ThreadingHTTPServer((a.host, a.puerto), Manejador)
+    print("BlendTrace UI en http://%s:%d" % (a.host, a.puerto), flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
