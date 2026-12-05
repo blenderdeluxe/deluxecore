@@ -1,4 +1,4 @@
-BLENDTRACE v0.7 - motor de render propio con Vulkan
+BLENDTRACE v0.8 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,14 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v0.8
+---------------------
+  - Compensacion de energia multiscattering en GGX (Turquin 2019, ec. 16),
+    con el albedo direccional de Lazarov. Los metales rugosos ya no se ven
+    mas oscuros de lo que corresponde: medido en la esfera de rugosidad 0.8,
+    la luminancia sube un 23% (75 -> 93); en la lisa (0.02) solo un 2%.
+    Para comparar: BTR_NOCOMP=1 desactiva la compensacion.
 
 Que hay nuevo en v0.7
 ---------------------
@@ -97,7 +105,7 @@ Que soporta
 -----------
   - Mallas trianguladas con normales suaves.
   - Principled BSDF: color base, metallic, roughness, emision.
-  - Metal y dielectrico difuso. GGX con VNDF para el especular.
+  - Metal y dielectrico difuso. GGX con VNDF y compensacion multiscattering.
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.

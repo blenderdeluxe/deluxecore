@@ -763,7 +763,8 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     // medio volumetrico: sigma_t, albedo, anisotropia, altura de caida
     f[24] = std::getenv("BTR_FOG") ? (float)std::atof(std::getenv("BTR_FOG")) : 0.0f;
     f[25] = std::getenv("BTR_FOG_ALB") ? (float)std::atof(std::getenv("BTR_FOG_ALB")) : 1.0f;
-    f[26] = std::getenv("BTR_FOG_G") ? (float)std::atof(std::getenv("BTR_FOG_G")) : 0.0f;
+    f[26] = std::getenv("BTR_NOCOMP") ? -777.0f
+            : (std::getenv("BTR_FOG_G") ? (float)std::atof(std::getenv("BTR_FOG_G")) : 0.0f);
     f[27] = std::getenv("BTR_FOG_H") ? (float)std::atof(std::getenv("BTR_FOG_H")) : 0.0f;
   }
 

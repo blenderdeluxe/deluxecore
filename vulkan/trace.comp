@@ -200,6 +200,24 @@ float G1_smith(float NoV, float a) {
   float a2 = a * a;
   return 2.0 * NoV / max(1e-6, NoV + sqrt(a2 + (1.0 - a2) * NoV * NoV));
 }
+
+// albedo direccional del single-scattering GGX (Lazarov / MaterialX), con F=1
+float Ess_ggx(float NoV, float alpha) {
+  const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+  const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+  vec4 r = alpha * c0 + c1;
+  float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+  vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
+  return AB.x + AB.y;
+}
+
+// Turquin 2019, ec. 16: compensa la energia que se pierde entre microfacets.
+// Sin esto un metal rugoso se ve mas oscuro de lo que corresponde.
+vec3 compensacion_energia(vec3 F0, float NoV, float alpha) {
+  float Ess = clamp(Ess_ggx(NoV, alpha), 0.05, 1.0);
+  return 1.0 + F0 * (1.0 - Ess) / Ess;
+}
+
 // Devuelve la normal del microfaceta en espacio local (N = +Z).
 vec3 sample_vndf(vec3 Ve, float a, vec2 u) {
   vec3 Vh = normalize(vec3(a * Ve.x, a * Ve.y, Ve.z));
@@ -288,7 +306,8 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       float D = D_ggx(NoH, a);
       float G1v2 = G1_smith(NoV, a);
       float G1l = G1_smith(NoL, a);
-      bsdf = D * G1v2 * G1l * F / (4.0 * NoV * NoL);
+      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(m.base.rgb, NoV, a);
+      bsdf = D * G1v2 * G1l * F * comp / (4.0 * NoV * NoL);
       // pdf del muestreo VNDF (no la GGX clasica): sin esto el MIS no corta los fireflies
       float pdf_brdf = D * G1_smith(NoV, a) / max(1e-5, 4.0 * NoV);
       peso_mis = pdf_luz / (pdf_luz + pdf_brdf);
@@ -441,7 +460,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
       // el cociente explotaba en angulos rasantes (fireflies por todos lados).
       float G1v = G1_smith(NoV, a);
       float G1l = G1_smith(NoL, a);
-      peso *= F * G1l;
+      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(m.base.rgb, NoV, a);
+      peso *= F * G1l * comp;
       d = normalize(Ld);
     } else {
       d = hemisferio(n, u2.x, u2.y);
