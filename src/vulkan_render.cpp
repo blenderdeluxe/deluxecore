@@ -745,6 +745,71 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
   }
 }
 
+
+// Glare/bloom multi-escala: extrae lo que supera el umbral, lo difumina a tres
+// escalas y lo vuelve a sumar. Aproxima el halo de las lentes (estilo Corona).
+static void aplicar_bloom(std::vector<float> &hdr, int w, int h, float fuerza,
+                          float umbral, float radio_base) {
+  if (fuerza <= 0.0f || w <= 1 || h <= 1) return;
+  const size_t n = (size_t)w * h;
+  std::vector<float> brillo(n * 3, 0.0f);
+
+  for (size_t i = 0; i < n; i++) {
+    float r = hdr[i * 4 + 0], g = hdr[i * 4 + 1], b = hdr[i * 4 + 2];
+    float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    if (lum > umbral && lum > 1e-6f) {
+      float k = (lum - umbral) / lum;
+      brillo[i * 3 + 0] = r * k;
+      brillo[i * 3 + 1] = g * k;
+      brillo[i * 3 + 2] = b * k;
+    }
+  }
+
+  const float pesos[3] = {0.55f, 0.30f, 0.15f};
+  const float escalas[3] = {1.0f, 2.5f, 5.0f};
+  std::vector<float> tmp(n * 3), acc(n * 3, 0.0f);
+
+  for (int e = 0; e < 3; e++) {
+    float sigma = radio_base * escalas[e];
+    int r = std::max(1, (int)(sigma * 2.5f));
+    std::vector<float> k(2 * r + 1);
+    float suma = 0.0f;
+    for (int i = -r; i <= r; i++) {
+      float v = std::exp(-(float)(i * i) / (2.0f * sigma * sigma));
+      k[i + r] = v;
+      suma += v;
+    }
+    for (auto &v : k) v /= suma;
+
+    // horizontal
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        float a[3] = {0, 0, 0};
+        for (int i = -r; i <= r; i++) {
+          int xx = std::min(w - 1, std::max(0, x + i));
+          for (int c = 0; c < 3; c++) a[c] += brillo[((size_t)y * w + xx) * 3 + c] * k[i + r];
+        }
+        for (int c = 0; c < 3; c++) tmp[((size_t)y * w + x) * 3 + c] = a[c];
+      }
+    }
+    // vertical
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        float a[3] = {0, 0, 0};
+        for (int i = -r; i <= r; i++) {
+          int yy = std::min(h - 1, std::max(0, y + i));
+          for (int c = 0; c < 3; c++) a[c] += tmp[((size_t)yy * w + x) * 3 + c] * k[i + r];
+        }
+        for (int c = 0; c < 3; c++) acc[((size_t)y * w + x) * 3 + c] += a[c] * pesos[e];
+      }
+    }
+  }
+
+  for (size_t i = 0; i < n; i++)
+    for (int c = 0; c < 3; c++)
+      hdr[i * 4 + c] += acc[i * 3 + c] * fuerza;
+}
+
 static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, int ah) {
   int w = aw > 0 ? aw : s.w;
   int h = ah > 0 ? ah : s.h;
@@ -956,6 +1021,12 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       std::memcpy(nor.data(), b_nor.map, nor.size() * sizeof(float));
       denoise_atrous(hdr, alb, nor, w, h, 4);
     }
+  }
+  {
+    float bloom = std::getenv("BTR_BLOOM") ? (float)std::atof(std::getenv("BTR_BLOOM")) : 0.0f;
+    float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 1.0f;
+    float rad = std::getenv("BTR_BLOOM_RADIO") ? (float)std::atof(std::getenv("BTR_BLOOM_RADIO")) : 3.0f;
+    aplicar_bloom(hdr, w, h, bloom, umb, rad);
   }
   std::vector<uint8_t> pix;
   float forzada = std::getenv("BTR_EXPOSURE") ? (float)std::atof(std::getenv("BTR_EXPOSURE")) : 0.0f;

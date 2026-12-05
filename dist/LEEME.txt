@@ -1,4 +1,4 @@
-BLENDTRACE v1.5 - motor de render propio con Vulkan
+BLENDTRACE v1.6 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,17 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.6
+---------------------
+  - GLARE / BLOOM multi-escala: se extrae lo que supera un umbral de brillo,
+    se difumina a tres escalas y se suma al HDR antes del tone mapping.
+    Da el halo de lente tipico de Corona alrededor de emisores.
+    Variables: BTR_BLOOM (fuerza, 0 = apagado), BTR_BLOOM_UMBRAL (por
+    defecto 1.0) y BTR_BLOOM_RADIO (por defecto 3 px).
+    Medido en una escena con emisor: la luminancia del halo sube de 13.2 a
+    54.8 con BTR_BLOOM=0.8.
+  - Escena de prueba nueva: tools/escena_bloom.py
 
 Que hay nuevo en v1.5
 ---------------------
@@ -183,6 +194,7 @@ Que soporta
   - Texturas difusas por UV (imagen del Base Color, hasta 512 px).
   - Normal maps con TBN derivada de UV.
   - Instancing: la misma malla repetida se exporta una vez con matrices.
+  - Glare/bloom multi-escala opcional en el post-procesado.
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
