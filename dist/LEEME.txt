@@ -1,4 +1,4 @@
-BLENDTRACE v1.3 - motor de render propio con Vulkan
+BLENDTRACE v1.4 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,16 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.4
+---------------------
+  - NORMAL MAPS: se exporta la imagen conectada al Normal del Principled y el
+    shader aplica una TBN derivada de las UV del triangulo (no hacen falta
+    tangentes en el .btr). El relieve se ve sobre geometria lisa.
+    Verificado con una esfera lisa con un mapa de baches: cambia el sombreado,
+    no la silueta.
+  - Formato .btr: 15 floats por material (se agrego el indice de normal map).
+    Reexportar las escenas.
 
 Que hay nuevo en v1.3
 ---------------------
@@ -160,6 +170,7 @@ Que soporta
   - SSS aproximado por transmision difusa (Subsurface Weight de Blender).
   - Vidrio dielectrico con refraccion, TIR y Fresnel (Transmission Weight / IOR).
   - Texturas difusas por UV (imagen del Base Color, hasta 512 px).
+  - Normal maps con TBN derivada de UV.
   - Texturas: color promedio de la imagen (sin UV todavia).
   - Luces area (disco), punto y sol, con sombra y muestreo directo.
   - Mundo (color y fuerza), auto-exposicion, tone mapping ACES o AgX, PNG.
@@ -171,7 +182,7 @@ Que NO tiene
     (bloques de 64 bits y compresion Zstd). Se exporta con bpy.
   - Denoiser sin historial temporal (puede suavizar algo en movimiento).
   - Sin animacion, sin instancias, sin displacement, sin espectral.
-    Texturas: solo color difuso, sin normal map ni rugosidad por textura.
+    Texturas: color difuso y normal map; sin rugosidad ni metalico por textura.
     Sin causticas (el vidrio refracta pero su sombra no concentra luz: falta MNEE).
     Sin random walk SSS (solo transmision difusa). El medio es uno solo y global.
     El vidrio rugoso es aproximado: el peso no divide por la pdf del VNDF.

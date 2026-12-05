@@ -103,6 +103,25 @@ def material_de(mat):
     return base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior
 
 
+def normal_de(mat):
+    """Imagen de normal map conectada al Principled, si la hay."""
+    if not mat or not mat.use_nodes:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            ent = n.inputs.get("Normal")
+            if ent and ent.is_linked:
+                nodo = ent.links[0].from_node
+                if nodo.type == "NORMAL_MAP":
+                    c = nodo.inputs.get("Color")
+                    if c and c.is_linked and c.links[0].from_node.type == "TEX_IMAGE":
+                        return c.links[0].from_node.image
+                if nodo.type == "TEX_IMAGE" and nodo.image:
+                    return nodo.image
+            break
+    return None
+
+
 def textura_de(mat):
     """Imagen conectada a Base Color, si la hay."""
     if not mat or not mat.use_nodes:
@@ -247,6 +266,15 @@ def main():
         f.write(struct.pack("<f", fuerza_mundo))
 
         for mat in mats:
+            nm = normal_de(mat)
+            if nm and nm.name not in tex_indice:
+                copia = nm.copy()
+                w0, h0 = copia.size
+                if max(w0, h0) > 512:
+                    f = 512.0 / max(w0, h0)
+                    copia.scale(max(1, int(w0 * f)), max(1, int(h0 * f)))
+                texturas.append(copia)
+                tex_indice[nm.name] = len(texturas) - 1
             img = textura_de(mat)
             if img and img.name not in tex_indice:
                 copia = img.copy()
@@ -268,6 +296,8 @@ def main():
             ti = tex_indice.get(img.name, -1) if img else -1
             if ti >= 0:
                 base = (1.0, 1.0, 1.0)   # el color lo pone la textura, no el promedio
+            nm = normal_de(mat)
+            ni = tex_indice.get(nm.name, -1) if nm else -1
             f.write(struct.pack("<3f", *base))
             f.write(struct.pack("<f", met))
             f.write(struct.pack("<f", rough))
@@ -278,6 +308,7 @@ def main():
             f.write(struct.pack("<f", transmision))
             f.write(struct.pack("<f", ior))
             f.write(struct.pack("<i", ti))
+            f.write(struct.pack("<i", ni))
 
         try:
             import numpy as np

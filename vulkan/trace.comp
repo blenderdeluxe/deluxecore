@@ -6,7 +6,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
-struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; };
+struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; };
 struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
@@ -455,6 +455,23 @@ vec3 esfera_uniforme(float u1, float u2) {
   return vec3(r * cos(phi), r * sin(phi), z);
 }
 
+
+// Aplica una normal map con TBN derivado de las UV del triangulo (sin tangentes).
+vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc) {
+  if (idx < 0) return n;
+  vec3 t = muestrear_textura(idx, uv) * 2.0 - 1.0;
+  vec3 dp1 = b - a;
+  vec3 dp2 = c - a;
+  vec2 du1 = ub - ua;
+  vec2 du2 = uc - ua;
+  float det = du1.x * du2.y - du2.x * du1.y;
+  if (abs(det) < 1e-12) return n;
+  vec3 T = normalize((dp1 * du2.y - dp2 * du1.y) / det);
+  vec3 Tn = normalize(T - n * dot(n, T));
+  vec3 Bn = cross(n, Tn);
+  return normalize(Tn * t.x + Bn * t.y + n * t.z);
+}
+
 vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
   vec3 aporte = vec3(0);
   vec3 peso = vec3(1);
@@ -489,6 +506,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla) {
     if (dot(n, d) > 0.0) n = -n;
 
     Mat m = mats[tr.md.x];
+    if (m.norm.x > -0.5) {
+      vec2 uvn = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+      n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,
+                         tr.uv0.xy, tr.uv0.zw, tr.uv1.xy);
+    }
     vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
 
