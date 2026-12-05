@@ -1,4 +1,4 @@
-BLENDTRACE v1.1 - motor de render propio con Vulkan
+BLENDTRACE v1.2 - motor de render propio con Vulkan
 ===================================================
 
 Que es
@@ -27,6 +27,14 @@ Requisitos en Windows
   - Windows 10/11 de 64 bits.
   - Driver de video con Vulkan (NVIDIA, AMD o Intel lo traen; vulkan-1.dll).
   - Blender instalado para abrir .blend (si ya tienes un .btr, no hace falta).
+
+Que hay nuevo en v1.2
+---------------------
+  - ADDON DE BLENDER (tools/blendtrace_addon.py). Registra BlendTrace como
+    motor de render: Blender exporta la escena, llama al binario y muestra el
+    resultado en el visor. Probado en Blender 5.2: renderiza la Cornell bien.
+    Instalacion: Preferencias > Add-ons > Install from Disk > el .py
+    En las preferencias del addon se eligen el binario y el exportador.
 
 Que hay nuevo en v1.1
 ---------------------
