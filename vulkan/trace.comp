@@ -291,6 +291,11 @@ float rnd(inout uint s) {
 }
 
 // blue noise: textura 64x64 RGBA, dos muestras 2D por texel
+// Indice de muestra global (pasada*por_pasada + s). Antes se usaba solo el
+// numero de pasada, asi que las 4 muestras de una misma pasada leian el mismo
+// numero aleatorio y la estratificacion se desperdiciaba.
+int g_muestra = 0;
+
 vec2 bn(ivec2 px, int canal, int rebote) {
   ivec2 c = ivec2((px.x + canal * 23 + rebote * 7) & (BLUE - 1),
                   (px.y + canal * 41 + rebote * 13) & (BLUE - 1));
@@ -307,7 +312,7 @@ vec2 bn(ivec2 px, int canal, int rebote) {
   vec2 base = vec2(float(a), float(b)) * (1.0 / 255.0);
   // Cranley-Patterson con la secuencia R2 (Roberts): dos irrationales
   // independientes por pasada. La version anterior no era una R2 valida.
-  float n = float(params.counts.w);
+  float n = float(g_muestra + 1);
   vec2 r2 = fract(vec2(0.7548776662466927, 0.5698402909980532) * n);
   return fract(base + r2);
 }
@@ -715,6 +720,28 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     vec3 bsdf = vec3(0);
     vec3 dif = vec3(0), esp_t = vec3(0);   // se llenan en el caso difuso
     float w_dif = 1.0, w_esp = 1.0;
+    // --- coat y sheen: aplican igual sobre dielectrico y sobre metal ---
+    float aten = 1.0, saten = 1.0, sheen_t = 0.0;
+    vec3 coat_t = vec3(0.0);
+    {
+      float NoVc = max(1e-4, dot(n, V));
+      if (m.coat.x > 1e-4) {
+        float iorc = max(1.001, m.coat.z);
+        float ac = max(0.02, m.coat.y * m.coat.y);
+        vec3 Hc = normalize(V + dir);
+        float NoHc = max(0.0, dot(n, Hc));
+        float VoHc = max(0.0, dot(V, Hc));
+        float Fc = fresnel_diel(VoHc, 1.0 / iorc);
+        coat_t = m.ctint.rgb * (m.coat.x * D_ggx(NoHc, ac) * G1_smith(NoVc, ac) *
+                                G1_smith(cos_s, ac) * Fc / (4.0 * NoVc * max(1e-4, cos_s)) * cos_s);
+        aten = clamp(1.0 - m.coat.x * fresnel_diel(NoVc, 1.0 / iorc), 0.0, 1.0);
+      }
+      if (m.sheen.x > 1e-4) {
+        float shr = clamp(m.sheen.y, 0.02, 1.0);
+        sheen_t = m.sheen.x * sheen_eval(n, V, dir, shr);
+        saten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V, shr), 0.0, 1.0);
+      }
+    }
     if (esp) {
       float a = max(0.02, rough * rough);
       float NoV = max(1e-4, dot(n, V));
@@ -738,7 +765,10 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       // difuso con su MIS
       float pdf_dif = cos_s / PI;
       w_dif = 1.0;   // idem: la luz no es intersectable por el BSDF
-      dif = alb / PI * cos_s;
+      float nivel_d = m.extra.z > 0.0 ? m.extra.z : 0.5;
+      float F0_d = 0.08 * nivel_d;
+      // mismo (1-F0) que usa el rebote difuso, si no la luz directa sale ~4% arriba
+      dif = alb / PI * cos_s * (1.0 - F0_d);
       if (m.props.z > 0.0) {
         float cs_t = dot(-n, dir);
         if (cs_t > 0.0) dif += alb / PI * cs_t * m.props.z;
@@ -758,30 +788,6 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       esp_t = D * G1v * G1l2 * F / (4.0 * NoV * max(1e-4, cos_s)) * cos_s;
       float pdf_esp = D * G1_smith(NoV, a2) / (4.0 * NoV);
       w_esp = 1.0;
-      // --- coat y sheen (BTR7) ---
-      // El coat es una capa dielectrica encima: refleja su parte (F) y deja
-      // pasar (1-F) a la base; el sheen es el lobe de fibras de la tela.
-      float aten = 1.0;
-      vec3 coat_t = vec3(0.0);
-      if (m.coat.x > 1e-4) {
-        float iorc = max(1.001, m.coat.z);
-        float NoV = max(1e-4, dot(n, V));
-        float ac = max(0.02, m.coat.y * m.coat.y);
-        vec3 Hc = normalize(V + dir);
-        float NoHc = max(0.0, dot(n, Hc));
-        float VoHc = max(0.0, dot(V, Hc));
-        float Fc = fresnel_diel(VoHc, 1.0 / iorc);
-        coat_t = m.ctint.rgb * (m.coat.x * D_ggx(NoHc, ac) * G1_smith(NoV, ac) *
-                                G1_smith(cos_s, ac) * Fc / (4.0 * NoV * max(1e-4, cos_s)) * cos_s);
-        aten = clamp(1.0 - m.coat.x * fresnel_diel(NoV, 1.0 / iorc), 0.0, 1.0);
-      }
-      float sheen_t = 0.0;
-      float saten = 1.0;
-      if (m.sheen.x > 1e-4) {
-        float shr = clamp(m.sheen.y, 0.02, 1.0);
-        sheen_t = m.sheen.x * sheen_eval(n, V, dir, shr);
-        saten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V, shr), 0.0, 1.0);
-      }
       dif = dif * (aten * saten) + m.stint.rgb * (sheen_t * aten);
       esp_t = esp_t * (aten * saten) + coat_t;
       bsdf = dif * w_dif + esp_t * w_esp;
@@ -789,7 +795,8 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     }
     float inv = peso_mis / (p_sel * float(K));
     if (esp) {
-      esp_out += le * bsdf * cos_s * inv;
+      esp_out += le * (bsdf * (aten * saten) * cos_s + coat_t) * inv;
+      acum += le * (m.stint.rgb * (sheen_t * aten)) * inv;
     } else {
       acum += le * (dif * w_dif) * inv;
       esp_out += le * (esp_t * w_esp) * inv;
@@ -1010,6 +1017,30 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     vec2 u2 = bn(px, 1 + (reb & 1), reb);
     if (metal > 0.5) {
       vec3 V = -d;
+      // El coat tambien existe sobre metal (pintura de auto): se muestrea con
+      // su probabilidad y la base metalica se atenua por lo que refleja.
+      float pco_m = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+      float NoVm = max(1e-4, dot(n, V));
+      float caten = 1.0, csaten = 1.0;
+      if (m.coat.x > 1e-4)
+        caten = clamp(1.0 - m.coat.x * fresnel_diel(NoVm, 1.0 / max(1.001, m.coat.z)), 0.0, 1.0);
+      if (m.sheen.x > 1e-4)
+        csaten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V, clamp(m.sheen.y, 0.02, 1.0)), 0.0, 1.0);
+      if (pco_m > 0.0 && rnd(rng) < pco_m) {
+        float ac = max(0.02, m.coat.y * m.coat.y);
+        vec3 bt0, bb0;
+        base_local(n, bt0, bb0);
+        vec3 Vl0 = vec3(dot(V, bt0), dot(V, bb0), dot(V, n));
+        vec3 Hl0 = sample_vndf(Vl0, ac, u2);
+        vec3 H0 = normalize(bt0 * Hl0.x + bb0 * Hl0.y + n * Hl0.z);
+        vec3 Ld0 = reflect(-V, H0);
+        float NoL0 = dot(n, Ld0);
+        if (NoL0 <= 0.0) break;
+        float Fc0 = fresnel_diel(max(0.0, dot(V, H0)), 1.0 / max(1.001, m.coat.z));
+        peso *= m.ctint.rgb * (m.coat.x * Fc0 * G1_smith(NoL0, ac)) / pco_m;
+        d = normalize(Ld0);
+      } else {
+      float pbase_m = max(0.1, 1.0 - pco_m);
       vec3 bt, bb;
       base_local(n, bt, bb);
       vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, n));
@@ -1027,8 +1058,9 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       float G1v = G1_smith(NoV, a);
       float G1l = G1_smith(NoL, a);
       vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
-      peso *= F * G1l * comp;
+      peso *= F * G1l * comp / pbase_m * caten * csaten;
       d = normalize(Ld);
+      }
     } else {
       float pt = clamp(m.props.z, 0.0, 1.0) * 0.5;
       bool trans = (pt > 0.0) && (rnd(rng) < pt);
@@ -1051,7 +1083,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         // Reparto de probabilidad entre los cuatro lobes del Principled.
         float psh = clamp(m.sheen.x, 0.0, 1.0) * 0.5;
         float pco = clamp(m.coat.x, 0.0, 1.0) * 0.5;
-        float pr = max(0.05, 1.0 - psh - pco);
+        // normalizadas: con peso 1 en ambos, psh+pco=1 tapaba la base entera
+        float pbase = max(0.10, 1.0 - psh - pco);
+        float suma_p = psh + pco + pbase;
+        psh /= suma_p; pco /= suma_p;
+        float pr = pbase / suma_p;
         float rr = rnd(rng);
         if (rr < psh) {
           // sheen: muestreo exacto por LTC (f*cos/pdf = albedo)
@@ -1127,6 +1163,7 @@ void main() {
 
   Pases pases_px = Pases(vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
   for (int s = 0; s < int(params.dims.z); s++) {
+    g_muestra = int(params.counts.w - 1u) * int(params.dims.z) + s;
     vec2 j = bn(px, 0, s);
     vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
     float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;

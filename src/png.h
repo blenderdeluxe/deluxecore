@@ -85,6 +85,10 @@ static inline uint8_t a_srgb(float x) {
   return (uint8_t)std::lround(std::min(1.0f, std::max(0.0f, s)) * 255.0f);
 }
 
+static inline float aces_val(float x) {
+  return (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+}
+
 static inline float aces_curve(float x, float exposicion) {
   x *= 0.6f * exposicion;
   return (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
@@ -139,21 +143,37 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
   if (expo > 8.0f) expo = 8.0f;
   std::printf("Exposicion aplicada: %.4f (media lineal %.4f)\n", expo, media);
 
+  // Compresion de altas luces tipo Corona: Reinhard extendido sobre la
+  // luminancia. x' = x*(1 + x/w)/(1+x) tiende a w en vez de recortar a 1.
+  const char *hc_env = std::getenv("BTR_HC");
+  float hc = hc_env ? (float)std::atof(hc_env) : 0.0f;   // 0 = apagado
+
   const char *tm = std::getenv("BTR_TONEMAP");
   bool usar_agx = tm && std::string(tm) == "agx";
   if (usar_agx) std::printf("Tone mapping: AgX\n");
   pix.resize(n * 3);
   for (size_t i = 0; i < n; i++) {
+    float rr = hdr[i * canales] * expo;
+    float gg = hdr[i * canales + 1] * expo;
+    float bb = hdr[i * canales + 2] * expo;
+    if (hc > 1e-3f) {
+      float L = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb;
+      if (L > 1e-6f) {
+        float k = (L * (1.0f + L / hc) / (1.0f + L)) / L;
+        rr *= k; gg *= k; bb *= k;
+      }
+    }
     if (usar_agx) {
-      float r = hdr[i * canales] * expo, g = hdr[i * canales + 1] * expo, b = hdr[i * canales + 2] * expo;
-      agx_tonemap(r, g, b);
-      pix[i * 3] = a_srgb(r);
-      pix[i * 3 + 1] = a_srgb(g);
-      pix[i * 3 + 2] = a_srgb(b);
+      agx_tonemap(rr, gg, bb);
+      pix[i * 3] = a_srgb(rr);
+      pix[i * 3 + 1] = a_srgb(gg);
+      pix[i * 3 + 2] = a_srgb(bb);
     } else {
-      pix[i * 3] = a_srgb(aces_curve(hdr[i * canales], expo));
-      pix[i * 3 + 1] = a_srgb(aces_curve(hdr[i * canales + 1], expo));
-      pix[i * 3 + 2] = a_srgb(aces_curve(hdr[i * canales + 2], expo));
+      // aces_curve(x, expo) multiplica por 0.6*expo; aca el valor ya viene
+      // expuesto, asi que se aplica solo la curva
+      pix[i * 3] = a_srgb(aces_val(0.6f * rr));
+      pix[i * 3 + 1] = a_srgb(aces_val(0.6f * gg));
+      pix[i * 3 + 2] = a_srgb(aces_val(0.6f * bb));
     }
   }
 }
