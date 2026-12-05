@@ -77,14 +77,16 @@ def fijar(**kw):
         ESTADO.update(kw)
 
 
-def trabajar(escena, spp, w, h):
+def trabajar(escena, spp, w, h, con_exr):
     global PROCESO
     os.makedirs(SALIDAS, exist_ok=True)
     nombre = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(escena))[0])
     btr = os.path.join("/tmp", "blendtrace_%s.btr" % nombre)
-    png = os.path.join(SALIDAS, "%s_%d.png" % (nombre, int(time.time())))
+    marca = int(time.time())
+    png = os.path.join(SALIDAS, "%s_%d.png" % (nombre, marca))
+    exr = os.path.join(SALIDAS, "%s_%d.exr" % (nombre, marca)) if con_exr else ""
     fijar(fase="exportando", escena=escena, log="", error=None, paso=0, total=0,
-          inicio=time.time(), fin=0, png=None)
+          inicio=time.time(), fin=0, png=None, exr=None)
     try:
         exp = subprocess.run(
             [blender(), "-b", escena, "--python", EXPORTADOR, "--", btr],
@@ -95,8 +97,11 @@ def trabajar(escena, spp, w, h):
             raise RuntimeError("no se pudo exportar el .btr (revisa el log)")
 
         fijar(fase="renderizando")
+        orden = [BIN, btr, png, str(spp), str(w), str(h)]
+        if exr:
+            orden.append(exr)
         PROCESO = subprocess.Popen(
-            [BIN, btr, png, str(spp), str(w), str(h)],
+            orden,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         buf = b""
         while True:
@@ -116,7 +121,8 @@ def trabajar(escena, spp, w, h):
             raise RuntimeError("el render terminó con código %d" % codigo)
         if not os.path.isfile(png):
             raise RuntimeError("no se generó el PNG")
-        fijar(fase="listo", png=png, fin=time.time())
+        fijar(fase="listo", png=png, exr=(exr if exr and os.path.isfile(exr) else None),
+              fin=time.time())
     except Exception as e:  # noqa: BLE001
         fijar(fase="error", error=str(e), fin=time.time())
         log("\nERROR: %s\n" % e)
@@ -196,6 +202,10 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px
       <button data-res="1080">1080p</button>
       <button data-res="2160">4K</button>
     </div>
+    <label style="display:flex;align-items:center;gap:10px;margin-top:16px;color:var(--texto);font-size:15px">
+      <input type="checkbox" id="exr" style="width:20px;height:20px;min-height:0">
+      Guardar EXR con pases
+    </label>
     <button id="render">Renderizar</button>
     <div class="barra"><i id="prog"></i></div>
     <div class="estado"><span id="fase">Listo para renderizar</span><span id="tiempo"></span></div>
@@ -212,6 +222,8 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px
       <div class="pista" id="pista">Elige una escena y pulsa Renderizar.<br>El resultado aparecerá aquí.</div>
       <img id="img" alt="render">
     </div>
+    <a id="lnkexr" href="#" style="display:none;margin-top:12px;color:var(--acento);font-size:14px">
+      Descargar EXR con pases</a>
     <details><summary>Log</summary><pre id="log"></pre></details>
   </div>
 </div>
@@ -260,7 +272,8 @@ $('render').addEventListener('click', async () => {
   $('pista').style.display = 'block'; $('pista').textContent = 'Preparando…';
   $('log').textContent = '';
   await fetch('/api/render', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({escena, spp:+$('spp').value, ancho:+$('ancho').value, alto:+$('alto').value})});
+    body: JSON.stringify({escena, spp:+$('spp').value, ancho:+$('ancho').value,
+                          alto:+$('alto').value, exr:$('exr').checked})});
 });
 async function refrescar(){
   try{
@@ -285,6 +298,10 @@ async function refrescar(){
       if (img.style.display !== 'block'){ img.style.display = 'block'; barra.style.display = 'flex'; }
       $('pista').style.display = 'none';
       $('tiempo').textContent = (e.fin - e.inicio).toFixed(1) + ' s';
+      const lnk = document.getElementById('lnkexr');
+      if (e.exr){ lnk.href = '/api/exr?ruta=' + encodeURIComponent(e.exr);
+                  lnk.textContent = 'Descargar EXR con pases'; lnk.style.display = 'inline-block'; }
+      else if (lnk) lnk.style.display = 'none';
       if (ocupado){ ocupado = false; eligio = false; $('render').disabled = false; }
     }
     if (e.fase === 'error' && ocupado){ ocupado = false; $('render').disabled = false;
@@ -380,6 +397,20 @@ class Manejador(BaseHTTPRequestHandler):
                 e = dict(ESTADO)
             e["log"] = e["log"][-8000:]
             self._json(e)
+        elif u.path == "/api/exr":
+            q = urllib.parse.parse_qs(u.query)
+            ruta = os.path.abspath(q.get("ruta", [""])[0])
+            if not ruta.startswith(SALIDAS) or not os.path.isfile(ruta):
+                self._json({"error": "no encontrada"}, 404)
+                return
+            with open(ruta, "rb") as f:
+                datos = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(datos)))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % os.path.basename(ruta))
+            self.end_headers()
+            self.wfile.write(datos)
         elif u.path == "/api/imagen":
             q = urllib.parse.parse_qs(u.query)
             ruta = os.path.abspath(q.get("ruta", [""])[0])
@@ -411,7 +442,8 @@ class Manejador(BaseHTTPRequestHandler):
                 return
             hilo = threading.Thread(target=trabajar, args=(
                 escena, int(cuerpo.get("spp", 128)),
-                int(cuerpo.get("ancho", 1280)), int(cuerpo.get("alto", 720))), daemon=True)
+                int(cuerpo.get("ancho", 1280)), int(cuerpo.get("alto", 720)),
+                bool(cuerpo.get("exr", False))), daemon=True)
             hilo.start()
             self._json({"ok": True})
         elif u.path == "/api/subir":

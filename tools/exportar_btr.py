@@ -590,8 +590,8 @@ def main():
             if nm and nm.name not in tex_indice:
                 copia = nm.copy()
                 w0, h0 = copia.size
-                if max(w0, h0) > 512:
-                    esc = 512.0 / max(w0, h0)
+                if max(w0, h0) > 1024:
+                    esc = 1024.0 / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                 texturas.append(copia)
                 tex_indice[nm.name] = len(texturas) - 1
@@ -599,8 +599,8 @@ def main():
                 if canal_img and canal_img.name not in tex_indice:
                     copia = canal_img.copy()
                     w0, h0 = copia.size
-                    if max(w0, h0) > 512:
-                        esc = 512.0 / max(w0, h0)
+                    if max(w0, h0) > 1024:
+                        esc = 1024.0 / max(w0, h0)
                         copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                     texturas.append(copia)
                     tex_indice[canal_img.name] = len(texturas) - 1
@@ -612,8 +612,8 @@ def main():
                 except Exception:
                     pass
                 w0, h0 = copia.size
-                if max(w0, h0) > 512:
-                    esc = 512.0 / max(w0, h0)
+                if max(w0, h0) > 1024:
+                    esc = 1024.0 / max(w0, h0)
                     copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
                 texturas.append(copia)
                 tex_indice[img.name] = len(texturas) - 1

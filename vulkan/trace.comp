@@ -30,6 +30,7 @@ layout(std430, binding = 7) readonly buffer Blue { uint blue_datos[]; };
 layout(std430, binding = 8) writeonly buffer Alb { vec4 albedo[]; };
 layout(std430, binding = 9) writeonly buffer Nor { vec4 normal[]; };
 layout(std430, binding = 10) readonly buffer Extra { float extra[]; };
+layout(std430, binding = 11) writeonly buffer Pos { vec4 posicion[]; };
 
 // elige una luz con probabilidad proporcional a su potencia (CDF en el host)
 float cdf_val(int i) { return extra[i]; }
@@ -349,18 +350,48 @@ vec3 normal_tri(Tri tr, float u, float v) {
   float lc = length(fc);
   return lc > 1e-12 ? fc / lc : vec3(0.0, 0.0, 1.0);
 }
+vec3 muestrear_textura(int idx, vec2 uv);   // definida mas abajo
+
 // AOV del primer impacto: albedo y normal, para el denoiser
-void aov(vec3 o, vec3 d, out vec3 alb, out vec3 nor) {
+// Oclusion ambiental para el pase AO: 12 rayos hemisfericos, cualquier impacto ocluye.
+float ao_pase(vec3 p, vec3 n, ivec2 px) {
+  vec2 s0 = bn(px, 1, 0);
+  uint rng = uint(s0.x * 16777216.0) ^ (uint(s0.y * 16777216.0) << 8) ^ 0x9e3779b9u;
+  const int N = 12;
+  int ocl = 0;
+  for (int i = 0; i < N; i++) {
+    vec3 d = hemisferio(n, rnd(rng), rnd(rng));
+    float tt; int ti; float u, v;
+    if (trazar(p + n * 5e-2, d, 1.0, tt, ti, u, v)) ocl++;   // radio corto: oclusion de contacto
+  }
+  return 1.0 - float(ocl) / float(N);
+}
+
+void aov(vec3 o, vec3 d, ivec2 px, out vec3 alb, out vec3 nor, out float dist,
+         out vec3 pos, out float ao) {
   float tt; int ti; float u, v;
   if (!trazar(o, d, 1e30, tt, ti, u, v)) {
     alb = vec3(0.0);
     nor = vec3(0.0, 0.0, 1.0);
+    dist = 0.0;
+    pos = vec3(0.0);
+    ao = 1.0;
     return;
   }
   Tri tr = tris[ti];
   nor = normal_tri(tr, u, v);
   if (dot(nor, d) > 0.0) nor = -nor;
-  alb = mats[tr.md.x].base.rgb;
+  // El AOV debe llevar el albedo CON textura/procedural: si va plano, el
+  // denoiser no distingue las manchas del material y las promedia todas.
+  Mat m = mats[tr.md.x];
+  vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+  vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t);
+  vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt);
+  if (proc.x >= 0.0) base = proc;
+  alb = base;
+  dist = tt;
+  pos = o + d * tt;
+  ao = ao_pase(pos, nor, px);
 }
 
 
@@ -861,8 +892,9 @@ void main() {
   float sx0 = (2.0 * uv0.x - 1.0) * mitad * aspecto;
   float sy0 = (1.0 - 2.0 * uv0.y) * mitad;
   vec3 dir0 = normalize(fw + rt * sx0 + up * sy0);
-  vec3 alb, nor;
-  aov(params.camPos.xyz, dir0, alb, nor);
-  albedo[i] = vec4(alb, 1.0);
-  normal[i] = vec4(nor, 0.0);
+  vec3 alb, nor, pos0; float dist0, ao0;
+  aov(params.camPos.xyz, dir0, px, alb, nor, dist0, pos0, ao0);
+  albedo[i] = vec4(alb, ao0);      // a = oclusion ambiental
+  normal[i] = vec4(nor, dist0);    // w = profundidad del primer impacto
+  posicion[i] = vec4(pos0, 1.0);   // posicion world del primer impacto
 }

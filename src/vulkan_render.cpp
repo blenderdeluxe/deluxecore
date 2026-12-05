@@ -13,6 +13,12 @@
 #include <string>
 #include <vector>
 
+#include <OpenEXR/ImfChannelList.h>
+#include <OpenEXR/ImfFrameBuffer.h>
+#include <OpenEXR/ImfHeader.h>
+#include <OpenEXR/ImfOutputFile.h>
+#include <Imath/half.h>
+
 #include "png.h"
 #include "shader_spv.h"
 
@@ -612,8 +618,8 @@ static bool crear_imagen_blue(VkCtx &c, const std::vector<uint8_t> &datos, int n
 }
 
 static bool crear_pipeline(VkCtx &c) {
-  VkDescriptorSetLayoutBinding binds[11]{};
-  for (int i = 0; i < 11; i++) {
+  VkDescriptorSetLayoutBinding binds[12]{};
+  for (int i = 0; i < 12; i++) {
     binds[i].binding = i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
@@ -621,7 +627,7 @@ static bool crear_pipeline(VkCtx &c) {
   }
 
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 11;
+  li.bindingCount = 12;
   li.pBindings = binds;
   VK_CHECK(vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &c.dlayout));
 
@@ -724,6 +730,12 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
                            const std::vector<float> &nor, int w, int h, int iters) {
   static const float kern[5][5] = {{1, 4, 6, 4, 1}, {4, 16, 24, 16, 4}, {6, 24, 36, 24, 6},
                                    {4, 16, 24, 16, 4}, {1, 4, 6, 4, 1}};
+  // Umbral de albedo: si dos pixeles tienen albedo distinto son material/textura
+  // distinta y NO se promedian (con 0.35 se borraban las manchas del wallpaper).
+  static const float umbral_alb = []() {
+    const char *e = getenv("BTR_DENOISE_ALB");
+    return e ? (float)atof(e) : 0.06f;
+  }();
   std::vector<float> tmp(c.size());
   for (int it = 0; it < iters; it++) {
     int paso = 1 << it;
@@ -743,7 +755,7 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
             if (nd < 0.9f) continue;
             float da = fabsf(alb[p] - alb[q]) + fabsf(alb[p + 1] - alb[q + 1]) +
                        fabsf(alb[p + 2] - alb[q + 2]);
-            if (da > 0.35f) continue;
+            if (da > umbral_alb) continue;
             float lq = 0.2126f * c[q] + 0.7152f * c[q + 1] + 0.0722f * c[q + 2];
             float dc = fabsf(lum_p - lq) / (0.12f * lum_p + 0.02f);
             float wgt = kern[dy + 2][dx + 2] * expf(-dc);
@@ -762,6 +774,80 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
   }
 }
 
+
+static std::string g_ruta_exr;   // seteada en main, usada al final del render
+
+// EXR multilayer para composicion: beauty, albedo y normal como capas, mas
+// depth.Z y alpha.A. Va en HDR lineal, antes del tonemap y del PNG de preview.
+static bool escribir_exr(const char *ruta, int w, int h,
+                         const std::vector<float> &beauty,
+                         const std::vector<float> &alb,
+                         const std::vector<float> &nor,
+                         const std::vector<float> &pos) {
+  using namespace Imf;
+  using namespace Imath;
+  try {
+    const size_t n = (size_t)w * h;
+    std::vector<half> hb(n * 3), ha(n * 3), hn(n * 3), hp(n * 3), hz(n), hal(n), hao(n);
+    for (size_t i = 0; i < n; i++) {
+      hb[i * 3 + 0] = half(beauty[i * 4 + 0]);
+      hb[i * 3 + 1] = half(beauty[i * 4 + 1]);
+      hb[i * 3 + 2] = half(beauty[i * 4 + 2]);
+      ha[i * 3 + 0] = half(alb[i * 4 + 0]);
+      ha[i * 3 + 1] = half(alb[i * 4 + 1]);
+      ha[i * 3 + 2] = half(alb[i * 4 + 2]);
+      hn[i * 3 + 0] = half(nor[i * 4 + 0]);
+      hn[i * 3 + 1] = half(nor[i * 4 + 1]);
+      hn[i * 3 + 2] = half(nor[i * 4 + 2]);
+      hp[i * 3 + 0] = half(pos[i * 4 + 0]);
+      hp[i * 3 + 1] = half(pos[i * 4 + 1]);
+      hp[i * 3 + 2] = half(pos[i * 4 + 2]);
+      hz[i] = half(nor[i * 4 + 3]);
+      hal[i] = half(nor[i * 4 + 3] > 0.0f ? 1.0f : 0.0f);
+      hao[i] = half(alb[i * 4 + 3]);
+    }
+
+    Header hd(w, h);
+    hd.compression() = ZIP_COMPRESSION;
+    const char *canales[] = {"beauty.R", "beauty.G", "beauty.B",
+                             "albedo.R", "albedo.G", "albedo.B",
+                             "normal.X", "normal.Y", "normal.Z",
+                             "position.X", "position.Y", "position.Z",
+                             "ao.R", "depth.Z", "alpha.A",
+                             "motion.X", "motion.Y"};
+    for (const char *c : canales) hd.channels().insert(c, Channel(HALF));
+
+    const size_t px = sizeof(half), fila3 = sizeof(half) * 3 * w;
+    FrameBuffer fb;
+    fb.insert("beauty.R", Slice(HALF, (char *)(hb.data() + 0), px * 3, fila3));
+    fb.insert("beauty.G", Slice(HALF, (char *)(hb.data() + 1), px * 3, fila3));
+    fb.insert("beauty.B", Slice(HALF, (char *)(hb.data() + 2), px * 3, fila3));
+    fb.insert("albedo.R", Slice(HALF, (char *)(ha.data() + 0), px * 3, fila3));
+    fb.insert("albedo.G", Slice(HALF, (char *)(ha.data() + 1), px * 3, fila3));
+    fb.insert("albedo.B", Slice(HALF, (char *)(ha.data() + 2), px * 3, fila3));
+    fb.insert("normal.X", Slice(HALF, (char *)(hn.data() + 0), px * 3, fila3));
+    fb.insert("normal.Y", Slice(HALF, (char *)(hn.data() + 1), px * 3, fila3));
+    fb.insert("normal.Z", Slice(HALF, (char *)(hn.data() + 2), px * 3, fila3));
+    fb.insert("position.X", Slice(HALF, (char *)(hp.data() + 0), px * 3, fila3));
+    fb.insert("position.Y", Slice(HALF, (char *)(hp.data() + 1), px * 3, fila3));
+    fb.insert("position.Z", Slice(HALF, (char *)(hp.data() + 2), px * 3, fila3));
+    fb.insert("ao.R", Slice(HALF, (char *)hao.data(), px, sizeof(half) * w));
+    fb.insert("depth.Z", Slice(HALF, (char *)hz.data(), px, sizeof(half) * w));
+    fb.insert("alpha.A", Slice(HALF, (char *)hal.data(), px, sizeof(half) * w));
+    // motion en cero: el motor renderiza un frame estatico, no hay delta temporal
+    std::vector<half> hmx(n, half(0.0f)), hmy(n, half(0.0f));
+    fb.insert("motion.X", Slice(HALF, (char *)hmx.data(), px, sizeof(half) * w));
+    fb.insert("motion.Y", Slice(HALF, (char *)hmy.data(), px, sizeof(half) * w));
+
+    OutputFile salida(ruta, hd);
+    salida.setFrameBuffer(fb);
+    salida.writePixels(h);
+    return true;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "EXR: %s\n", e.what());
+    return false;
+  }
+}
 
 // Glare/bloom multi-escala: extrae lo que supera el umbral, lo difumina a tres
 // escalas y lo vuelve a sumar. Aproxima el halo de las lentes (estilo Corona).
@@ -854,7 +940,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
 
   // buffers
   const int NT = (int)tris.size(), NN = (int)nodos.size(), NL = (int)s.lights.size();
-  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra;
+  Buffer b_tris, b_nodos, b_idx, b_mats, b_luces, b_params, b_out, b_blue, b_alb, b_nor, b_extra, b_pos;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 36 * NT),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_tris)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(NodoBVH) * NN),
@@ -871,6 +957,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(b_blue.map, blue.data(), blue.size());
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_alb)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
+  if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pos)) return false;
   // Un solo SSBO (la iGPU solo expone 11 bindings por stage):
   //   [0, NL)            CDF de potencias
   //   [NL, NL+nt*4)      metadatos por textura (w, h, offset absoluto, 0)
@@ -964,14 +1051,14 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
       for (int k = 0; k < 72; k++) f[28 + i * 72 + k] = s.mats[i].proc[k];
   }
 
-  VkDescriptorBufferInfo infos[11] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
+  VkDescriptorBufferInfo infos[12] = {{b_tris.buf, 0, VK_WHOLE_SIZE}, {b_nodos.buf, 0, VK_WHOLE_SIZE},
                                      {b_idx.buf, 0, VK_WHOLE_SIZE}, {b_mats.buf, 0, VK_WHOLE_SIZE},
                                      {b_luces.buf, 0, VK_WHOLE_SIZE}, {b_params.buf, 0, VK_WHOLE_SIZE},
                                      {b_out.buf, 0, VK_WHOLE_SIZE}, {b_blue.buf, 0, VK_WHOLE_SIZE},
                                      {b_alb.buf, 0, VK_WHOLE_SIZE}, {b_nor.buf, 0, VK_WHOLE_SIZE},
-                                     {b_extra.buf, 0, VK_WHOLE_SIZE}};
-  VkWriteDescriptorSet escrituras[11]{};
-  for (int i = 0; i < 11; i++) {
+                                     {b_extra.buf, 0, VK_WHOLE_SIZE}, {b_pos.buf, 0, VK_WHOLE_SIZE}};
+  VkWriteDescriptorSet escrituras[12]{};
+  for (int i = 0; i < 12; i++) {
     escrituras[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     escrituras[i].dstSet = c.dset;
     escrituras[i].dstBinding = (uint32_t)i;
@@ -979,7 +1066,7 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     escrituras[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     escrituras[i].pBufferInfo = &infos[i];
   }
-  vkUpdateDescriptorSets(c.dev, 11, escrituras, 0, nullptr);
+  vkUpdateDescriptorSets(c.dev, 12, escrituras, 0, nullptr);
 
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
   cbai.commandPool = c.pool;
@@ -1035,15 +1122,15 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
   std::memcpy(hdr.data(), b_out.map, hdr.size() * sizeof(float));
   float inv = 1.0f / (float)muestras;
   for (auto &v : hdr) v *= inv;
-  // denoiser guiado por albedo y normal
+  // AOVs del primer impacto (se usan para el denoiser y para el EXR)
+  std::vector<float> aov_alb((size_t)w * h * 4), aov_nor((size_t)w * h * 4);
+  std::memcpy(aov_alb.data(), b_alb.map, aov_alb.size() * sizeof(float));
+  std::memcpy(aov_nor.data(), b_nor.map, aov_nor.size() * sizeof(float));
+  std::vector<float> aov_pos((size_t)w * h * 4);
+  std::memcpy(aov_pos.data(), b_pos.map, aov_pos.size() * sizeof(float));
   {
     const char *dn = std::getenv("BTR_DENOISE");
-    if (!dn || std::atoi(dn) != 0) {
-      std::vector<float> alb((size_t)w * h * 4), nor((size_t)w * h * 4);
-      std::memcpy(alb.data(), b_alb.map, alb.size() * sizeof(float));
-      std::memcpy(nor.data(), b_nor.map, nor.size() * sizeof(float));
-      denoise_atrous(hdr, alb, nor, w, h, 4);
-    }
+    if (!dn || std::atoi(dn) != 0) denoise_atrous(hdr, aov_alb, aov_nor, w, h, 4);
   }
   {
     int nf = std::getenv("BTR_CAUSTICS") ? std::atoi(std::getenv("BTR_CAUSTICS")) : 0;
@@ -1058,6 +1145,10 @@ static bool render_vulkan(const Scene &s, const char *salida, int spp, int aw, i
     float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 1.0f;
     float rad = std::getenv("BTR_BLOOM_RADIO") ? (float)std::atof(std::getenv("BTR_BLOOM_RADIO")) : 3.0f;
     aplicar_bloom(hdr, w, h, bloom, umb, rad);
+  }
+  if (!g_ruta_exr.empty()) {
+    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr, aov_alb, aov_nor, aov_pos);
+    std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
   }
   std::vector<uint8_t> pix;
   float forzada = std::getenv("BTR_EXPOSURE") ? (float)std::atof(std::getenv("BTR_EXPOSURE")) : 0.0f;
@@ -1104,7 +1195,8 @@ static std::string buscar_blender() {
 int main(int argc, char **argv) {
   if (argc < 3) {
     std::printf("BlendTrace Vulkan - motor de render propio en GPU\n");
-    std::printf("Uso: %s escena.btr salida.png [muestras] [ancho] [alto]\n", argv[0]);
+    std::printf("Uso: %s escena.btr salida.png [muestras] [ancho] [alto] [salida.exr]\n", argv[0]);
+    std::printf("     BTR_EXR=1 escribe <salida>.exr con los pases\n");
     std::printf("     %s escena.blend salida.png [...]: exporta con Blender y renderiza\n", argv[0]);
     return 1;
   }
@@ -1113,6 +1205,14 @@ int main(int argc, char **argv) {
   int spp = argc > 3 ? std::atoi(argv[3]) : 0;
   int aw = argc > 4 ? std::atoi(argv[4]) : 0;
   int ah = argc > 5 ? std::atoi(argv[5]) : 0;
+  std::string ruta_exr = argc > 6 ? argv[6] : "";
+  if (ruta_exr.empty() && std::getenv("BTR_EXR")) {
+    ruta_exr = salida;
+    size_t punto = ruta_exr.find_last_of('.');
+    if (punto != std::string::npos) ruta_exr = ruta_exr.substr(0, punto);
+    ruta_exr += ".exr";
+  }
+  g_ruta_exr = ruta_exr;
 
   std::string btr = entrada;
   std::string ext = fs::path(entrada).extension().string();
