@@ -729,6 +729,10 @@ def main():
 
     os.replace(temporal, salida)
 
+    total_inst = sum(len(m["matrices"]) for m in mallas)
+    tris_unicos = sum(len(m["tris"]) for m in mallas)
+    print("BTR: instancias: %d | tris unicos: %d | expandidos: %d (%.1fx)"
+          % (total_inst, tris_unicos, total_tris, total_tris / max(1, tris_unicos)))
     print("BTR: %s | %dx%d | %d muestras | %d materiales | %d mallas | %d tris | %d luces"
           % (salida, ancho, alto, muestras, len(mats), len(mallas), total_tris, len(luces)))
 
