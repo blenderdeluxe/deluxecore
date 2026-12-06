@@ -142,6 +142,11 @@ junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
 `BTR_ROUGH_MIN` (0, path simplification), `BTR_JITTER_GAUSS` (1),
 `BTR_EMI_GLOSSY` (0), `BTR_TEX_LOD` (0), `BTR_APERTURA`, `BTR_FOCO`.
 
+**AOV y AO**
+`BTR_AOV_INTERVALO` (4): cada cuántas pasadas se muestrean el albedo, la normal y
+un rayo de AO. Con 4 salen 8 muestras de AO a 128 spp (+0,5 % de tiempo); con 1
+una por pasada (+12,5 %) y es lo que conviene para el EXR.
+
 **Muestreo de luces**
 `BTR_K1` (8, luces por muestra en el primer rebote), `BTR_K2` (2, en los
 siguientes), `BTR_CLAMP` (64, clamp por muestra de directa+emisión),
@@ -213,8 +218,10 @@ autoexposición entre las dos imágenes introduce errores del 60 % que no son bu
   (con más de una instancia el rayo golpeaba solo la primera).
 - **Sin MIS para mallas emisivas.** La NEE de triángulos usa peso 1: en un metal
   pulido que refleja un panel chico queda grano (se ve en el borde de la esfera
-  del backroom a 128 spp). Falta la pdf de selección de la luz en el punto de
-  impacto, que necesita un mapa triángulo → luz en el SSBO.
+  del backroom a 128 spp). La infraestructura ya está (`pdf_luz_bvh()` con la
+  ruta de cada hoja en `Tri.md.y/.z`), pero al aplicar el peso complementario en
+  el impacto la emisión se cuenta dos veces y la media sube 25 %: falta depurar
+  por qué no cierra la suma de los dos pesos.
 - **`BTR_K2` por debajo de 2 pierde energía** con muchas luces (~3 % medido a
   512 spp en el backroom): la probabilidad que devuelve el Light BVH no cuadra
   exactamente con la del estimador. Por eso el default sigue en 8/2.
@@ -243,6 +250,10 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.7 — el `aov()` aplica el normal map (el pase `normal`, el `ao` y la guía
+  del denoiser estaban ciegos al relieve), el AO se acumula por pasadas, la
+  bitangente lleva el signo de `det` y el Light BVH guarda la ruta de cada hoja
+  emisiva (`pdf_luz_bvh()`), base del MIS de emisivos.
 - v4.6 — reparto de lóbulos por Fresnel (sin cambiar la media), clamp separado
   de la indirecta, varianza suavizada 3×3 y recorrido ordenado del BVH con el
   tnear en la pila. `BTR_K1`/`BTR_K2` para las luces por muestra.
