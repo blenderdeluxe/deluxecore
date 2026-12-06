@@ -1939,6 +1939,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   // Sin esto, un emisor solo se encuentra por rebote de BSDF: es la fuente de
   // ruido alrededor de la esfera emisiva. Se muestrea el area del triangulo y
   // la emision de los impactos difusos se descarta (NEE, sin doble conteo).
+  std::vector<int> tri_de_luz(s.lights.size(), -1);   // luz -> triangulo (o -1)
   {
     int agregadas = 0;
     const int MAX_EMI = 8192;   // mas que esto y el Light BVH se hace caro
@@ -1961,6 +1962,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       if (lum <= 1e-6f) continue;
       L.power = area * 3.14159265f * lum;
       s.lights.push_back(L);
+      tri_de_luz.push_back((int)i);
       agregadas++;
     }
     if (agregadas)
@@ -2214,6 +2216,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // defecto, queda como perilla.
     f[2344] = std::getenv("BTR_K1") ? (float)std::atof(std::getenv("BTR_K1")) : 8.0f;
     f[2345] = std::getenv("BTR_K2") ? (float)std::atof(std::getenv("BTR_K2")) : 2.0f;
+    // cada cuantas pasadas se muestrea el AOV/AO (1 = todas)
+    f[2346] = std::getenv("BTR_AOV_INTERVALO") ? (float)std::atof(std::getenv("BTR_AOV_INTERVALO")) : 4.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
@@ -2232,7 +2236,13 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     std::iota(ord.begin(), ord.end(), 0);
     arbol.reserve(s.lights.size() * 2 + 1);
 
-    std::function<int(int, int)> construir = [&](int a, int b) -> int {
+    // Ruta (bitmask) y profundidad de cada hoja en el arbol: con eso el shader
+    // puede recalcular la probabilidad con la que la NEE habria elegido un
+    // triangulo emisivo desde un punto, y ponderar el MIS del impacto.
+    std::vector<uint32_t> ruta_luz(s.lights.size(), 0u);
+    std::vector<uint32_t> prof_luz(s.lights.size(), 0u);
+    std::function<int(int, int, uint32_t, uint32_t)> construir =
+        [&](int a, int b, uint32_t ruta, uint32_t prof) -> int {
       NodoLuz n;
       for (int i = a; i < b; i++) {
         const Light &L = s.lights[ord[i]];
@@ -2318,6 +2328,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       arbol.push_back(n);
       if (b - a <= 1) {
         arbol[id].luz = (a < b) ? ord[a] : 0;
+        if (a < b) { ruta_luz[ord[a]] = ruta; prof_luz[ord[a]] = prof; }
         return id;
       }
       int eje = 0;
@@ -2342,15 +2353,16 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                        [&](int x, int y) {
                          return clave(s.lights[x]) < clave(s.lights[y]);
                        });
-      int iz = construir(a, mid);
-      int de = construir(mid, b);
+      int iz = construir(a, mid, ruta, prof + 1);
+      // der = bit a 1 en la profundidad actual (mismo convenio que el shader)
+      int de = construir(mid, b, ruta | (1u << prof), prof + 1);
       arbol[id].izq = iz;
       arbol[id].der = de;
       return id;
     };
 
     if (!s.lights.empty()) {
-      construir(0, (int)s.lights.size());
+      construir(0, (int)s.lights.size(), 0u, 0u);
     } else {
       NodoLuz n;
       n.luz = 0;
@@ -2369,6 +2381,33 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     }
     std::memcpy(b_luznodos.map, datos.data(),
                 std::min((size_t)b_luznodos.size, datos.size() * sizeof(float)));
+    // Ruta -> Tri.md (md.x es el material). md.z guarda prof+1 para que 0
+    // signifique "no esta en el arbol" (p.ej. paso el tope MAX_EMI) y el shader
+    // no lo trate como si la NEE siempre lo encontrara.
+    // La ruta tambien va en la luz (color.w = ruta, dir.w = prof): asi la NEE
+    // puede recalcular con pdf_luz_bvh() la MISMA pdf que usara el impacto, y
+    // los dos pesos suman 1 exacto aunque la probabilidad del arbol y la
+    // recalculada no coincidan al 100%.
+    {
+      float *lp = (float *)b_luces.map;
+      for (size_t li = 0; li < s.lights.size() && li < tri_de_luz.size(); li++) {
+        if (tri_de_luz[li] < 0) continue;
+        lp[li * 16 + 7] = (float)prof_luz[li];    // dir.w
+        lp[li * 16 + 11] = (float)ruta_luz[li];   // color.w
+      }
+    }
+    {
+      uint32_t *tp = (uint32_t *)b_tris.map;
+      int n_emi = 0;
+      for (size_t li = 0; li < s.lights.size() && li < tri_de_luz.size(); li++) {
+        int t = tri_de_luz[li];
+        if (t < 0 || t >= (int)s.tris.size()) continue;
+        tp[t * 36 + 25] = ruta_luz[li];
+        tp[t * 36 + 26] = prof_luz[li] + 1u;
+        n_emi++;
+      }
+      if (n_emi) std::printf("MIS de emisivos: %d triangulos con ruta en el Light BVH\n", n_emi);
+    }
     std::printf("Light BVH: %zu luces, %zu nodos\n", s.lights.size(), arbol.size());
   }
 
@@ -2508,6 +2547,19 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<float> aov_alb((size_t)w * h * 4), aov_nor((size_t)w * h * 4);
   std::memcpy(aov_alb.data(), b_alb.map, aov_alb.size() * sizeof(float));
   std::memcpy(aov_nor.data(), b_nor.map, aov_nor.size() * sizeof(float));
+  // los AOV se acumularon en algunas pasadas: promedio y normal
+  {
+    int intervalo = std::getenv("BTR_AOV_INTERVALO") ? std::atoi(std::getenv("BTR_AOV_INTERVALO")) : 4;
+    if (intervalo < 1) intervalo = 1;
+    uint32_t veces = (pasadas + (uint32_t)intervalo - 1) / (uint32_t)intervalo;
+    float inv = 1.0f / (float)std::max(1u, veces);
+    for (size_t k = 0; k < (size_t)w * h; k++) {
+      for (int c = 0; c < 4; c++) { aov_alb[k * 4 + c] *= inv; aov_nor[k * 4 + c] *= inv; }
+      float nx = aov_nor[k * 4], ny = aov_nor[k * 4 + 1], nz = aov_nor[k * 4 + 2];
+      float l = std::sqrt(nx * nx + ny * ny + nz * nz);
+      if (l > 1e-6f) { aov_nor[k * 4] = nx / l; aov_nor[k * 4 + 1] = ny / l; aov_nor[k * 4 + 2] = nz / l; }
+    }
+  }
   std::vector<float> aov_pos((size_t)w * h * 4);
   std::memcpy(aov_pos.data(), b_pos.map, aov_pos.size() * sizeof(float));
   std::vector<float> aov_pases((size_t)w * h * 5 * 4);

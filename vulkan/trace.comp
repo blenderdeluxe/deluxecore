@@ -21,8 +21,9 @@ struct Params {
   vec4 entorno;   // x = indice de textura del entorno, y = fuerza, z = base de la CDF, w = hay
   vec4 ajustes;   // x = umbral glossy emisivo, y = rough_min secundarios, z = jitter gauss, w = libre
   vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
-  vec4 calidad;   // x = luces muestreadas en el primer rebote, y = en los demas
-                  // (va al final: moverlo corre el indice de proc en el host)
+  vec4 calidad;   // x = luces en el 1er rebote, y = en los demas, z = cada cuantas
+                  // pasadas se muestrea el AOV/AO (va al final: moverlo corre
+                  // el indice de proc en el host)
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -33,8 +34,8 @@ layout(std430, binding = 4) readonly buffer Lights { Light lights[]; };
 layout(std430, binding = 5) readonly buffer P { Params params; };
 layout(std430, binding = 6) buffer Out { vec4 salida[]; };
 layout(std430, binding = 7) readonly buffer Blue { uint blue_datos[]; };
-layout(std430, binding = 8) writeonly buffer Alb { vec4 albedo[]; };
-layout(std430, binding = 9) writeonly buffer Nor { vec4 normal[]; };
+layout(std430, binding = 8) buffer Alb { vec4 albedo[]; };   // acumula por pasada
+layout(std430, binding = 9) buffer Nor { vec4 normal[]; };   // acumula por pasada
 layout(std430, binding = 10) readonly buffer Extra { float extra[]; };
 layout(std430, binding = 11) writeonly buffer Pos { vec4 posicion[]; };
 // 5 pases por pixel: 0 dif_dir, 1 dif_ind, 2 esp_dir, 3 esp_ind, 4 emi
@@ -284,6 +285,28 @@ int elegir_luz_bvh(vec3 p, vec3 nrm, float u, out float pdf) {
   return 0;
 }
 
+// Probabilidad con la que el Light BVH elige una luz concreta desde (p, nrm),
+// dada la ruta (bitmask) y la profundidad de su hoja. Es el producto de las
+// mismas decisiones que toma elegir_luz_bvh(), asi que sirve como pdf de la NEE
+// para el MIS del impacto en un triangulo emisivo.
+float pdf_luz_bvh(vec3 p, vec3 nrm, uint ruta, uint prof) {
+  int n = 0;
+  float pdf = 1.0;
+  for (uint bit = 0u; bit < prof; bit++) {
+    vec4 info = luz_nodos[n * 4 + 2];
+    if (info.z >= 0.0) break;
+    int i = int(info.x), d = int(info.y);
+    float pi = import_nodo(i, p, nrm);
+    float pd = import_nodo(d, p, nrm);
+    float tot = pi + pd;
+    float pr = clamp((tot > 1e-12) ? pi / tot : 0.5, 1e-4, 1.0 - 1e-4);
+    bool der = ((ruta >> bit) & 1u) != 0u;
+    pdf *= der ? (1.0 - pr) : pr;
+    n = der ? d : i;
+  }
+  return pdf;
+}
+
 int elegir_luz(float u) {
   int n = int(params.counts.z);
   int lo = 0, hi = n - 1;
@@ -509,21 +532,23 @@ vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas ab
 
 // AOV del primer impacto: albedo y normal, para el denoiser
 // Oclusion ambiental para el pase AO: 12 rayos hemisfericos, cualquier impacto ocluye.
-float ao_pase(vec3 p, vec3 n, ivec2 px) {
-  vec2 s0 = bn(px, 1, 0);
-  uint rng = uint(s0.x * 16777216.0) ^ (uint(s0.y * 16777216.0) << 8) ^ 0x9e3779b9u;
-  const int N = 12;
-  int ocl = 0;
-  for (int i = 0; i < N; i++) {
-    vec3 d = hemisferio(n, rnd(rng), rnd(rng));
-    float tt; int ti; float u, v;
-    if (trazar(p + n * 5e-2, d, 1.0, tt, ti, u, v)) ocl++;   // radio corto: oclusion de contacto
-  }
-  return 1.0 - float(ocl) / float(N);
+// normal_mapeada() esta definida mas abajo (la usa traza): prototipo para
+// poder llamarla desde aov()
+vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc,
+                    vec2 gu, vec2 gv);
+
+// Una muestra de AO. El origen se desplaza por la normal GEOMETRICA (con un
+// normal map muy inclinado, p + n_mapeada * eps nace dentro de la superficie) y
+// el hemisferio se orienta por la normal mapeada.
+float ao_muestra(vec3 p, vec3 n_geo, vec3 n_sombra, vec2 u, uint rng) {
+  vec3 d = hemisferio(n_sombra, u.x, u.y);
+  float tt; int ti; float uu, v;
+  if (trazar(p + n_geo * 5e-2, d, 1.0, tt, ti, uu, v)) return 0.0;   // oclusion de contacto
+  return 1.0;
 }
 
-void aov(vec3 o, vec3 d, ivec2 px, out vec3 alb, out vec3 nor, out float dist,
-         out vec3 pos, out float ao) {
+void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
+         out float dist, out vec3 pos, out float ao) {
   float tt; int ti; float u, v;
   if (!trazar(o, d, 1e30, tt, ti, u, v)) {
     alb = vec3(0.0);
@@ -534,21 +559,28 @@ void aov(vec3 o, vec3 d, ivec2 px, out vec3 alb, out vec3 nor, out float dist,
     return;
   }
   Tri tr = tris[ti];
-  nor = normal_tri(tr, u, v);
-  if (dot(nor, d) > 0.0) nor = -nor;
+  vec3 n_geo = normal_tri(tr, u, v);
+  if (dot(n_geo, d) > 0.0) n_geo = -n_geo;
   // El AOV debe llevar el albedo CON textura/procedural: si va plano, el
   // denoiser no distingue las manchas del material y las promedia todas.
   Mat m = mats[tr.md.x];
   vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
   vec2 gu, gv;
-  gradientes_uv(tr, tt, d, nor, gu, gv);
+  gradientes_uv(tr, tt, d, n_geo, gu, gv);
   vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
   vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt);
   if (proc.x >= 0.0) base = proc;
+  // El normal map faltaba aca: el pase normal salia liso, el AO se orientaba
+  // con la normal geometrica y el denoiser borraba todo el relieve del mapeado.
+  vec3 n_map = n_geo;
+  if (m.norm.x > -0.5)
+    n_map = normal_mapeada(n_geo, int(m.norm.x), uv_t, tr.a.xyz, tr.b.xyz, tr.c.xyz,
+                           tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
   alb = base;
+  nor = n_map;
   dist = tt;
   pos = o + d * tt;
-  ao = ao_pase(pos, nor, px);
+  ao = ao_muestra(pos, n_geo, n_map, bn(px, 2, int(semilla & 7u)), hash_u(uint(px.x) * 733u + uint(px.y) * 929u + semilla * 7919u) | 1u);
 }
 
 
@@ -883,6 +915,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     vec3 le;
     float area_luz = 0.0, cos_l = 1.0;
     float pdf_ent = 0.0;
+    float peso_mis = 1.0;           // lo fija la rama del entorno o la del triangulo
     if (es_ent) {                   // entorno equirect: direccion por importancia
       dir = muestrear_entorno(rnd(rng), rnd(rng), rnd(rng), pdf_ent);
       // el cielo no esta a distancia infinita "sin geometria": hay que tirar el
@@ -939,6 +972,12 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       if (cos_l <= 0.0) continue;
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
+      // MIS con el rayo de BSDF: pdf de la luz en angulo solido y peso de
+      // potencia contra la pdf de la BSDF. Antes la NEE iba con peso 1 y el
+      // impacto del emisor por BSDF se descartaba: en un metal pulido la NEE
+      // sola deja el grano del borde.
+      // MIS pendiente: ver la nota del impacto emisivo. Con el peso puesto aca
+      // la emision de las tiras se contaba dos veces (+25% de energia).
     }
     float cos_s = dot(n, dir);
     if (cos_s <= 0.0) continue;
@@ -946,7 +985,6 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
 
     // densidad de probabilidad del muestreo de la luz (angulo solido). El
     // entorno ya trae su 1/pdf dentro de `le`, pero el MIS necesita la pdf.
-    float peso_mis = 1.0;
     if (es_ent) {
       float pb = pdf_bsdf(n, V, dir, m, rough, alb);
       peso_mis = pdf_ent / max(1e-9, pdf_ent + pb);
@@ -1136,7 +1174,9 @@ vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, v
   if (abs(det) < 1e-12) return n;
   vec3 T = normalize((dp1 * du2.y - dp2 * du1.y) / det);
   vec3 Tn = normalize(T - n * dot(n, T));
-  vec3 Bn = cross(n, Tn);
+  // UVs espejadas (det < 0): la bitangente va al reves. Sin esto el normal map
+  // sale con el relieve invertido en las caras con UV negativa.
+  vec3 Bn = cross(n, Tn) * (det < 0.0 ? -1.0 : 1.0);
   return normalize(Tn * t.x + Bn * t.y + n * t.z);
 }
 
@@ -1149,6 +1189,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
   // cubre el muestreo de luces, asi que solo se suma en el rayo de camara o
   // cuando el rebote anterior fue especular (espejo: NEE no puede hacerlo).
   bool delta_prev = true;
+  vec3 p_ant = o;                     // punto del rebote anterior (MIS de emisivos)
   vec3 n_ant = vec3(0.0, 0.0, 1.0);   // superficie del rebote anterior: MIS con el entorno
   vec3 V_ant = vec3(0.0, 0.0, 1.0);
   Mat m_ant = mats[0];
@@ -1273,9 +1314,12 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     // rebote anterior era glossy (lóbulo estrecho). En ese segundo caso la NEE
     // del triangulo se salta (mismo umbral 0.35 en luz_directa), asi que una
     // sola tecnica cubre cada camino y no hay doble conteo.
+    // MIS de mallas emisivas: PENDIENTE. La version con pdf_luz_bvh() metia
+    // +25% de energia (la emision de las tiras se sumaba por NEE y por BSDF a
+    // la vez): falta un pase de depuracion por camino. Se deja la regla de
+    // antes, que con BTR_EMI_GLOSSY=0 no doble cuenta.
     if (m.emi.w > 1e-4 && (delta_prev || rough_ant < params.ajustes.x))
       ps.emi += peso * m.emi.rgb * m.emi.w;
-
     if (m.emi.w < 1.0) {
       vec3 esp_ld;
       vec3 dif_ld = luz_directa(p, n, m, -d, metal > 0.5, rng, px, reb, alb, rough, esp_ld);
@@ -1417,6 +1461,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     // lo que necesita el MIS del entorno si este rayo se escapa al cielo
     n_ant = n;
     V_ant = -d_entrada;
+    p_ant = p;
     m_ant = m;
     alb_ant = alb;
     rough_ant = rough;
@@ -1551,18 +1596,23 @@ void main() {
   pases_salida[i * 5 + 3] += vec4(pases_px.esp_ind * esc, 1.0);
   pases_salida[i * 5 + 4] += vec4(pases_px.emi * esc, 1.0);
 
-  // AOV: determinista y solo en la PRIMERA pasada. Antes se recalculaba en
-  // cada una de las 256 (12 rayos de AO por pixel x 256 = trabajo tirado).
-  if (params.counts.w == 1u) {
+  // AOV y AO por pasadas: antes el AO eran 12 rayos fijos en la pasada 1 y se
+  // quedaba ahi aunque renderizaras 512 spp. Ahora entra un rayo de AO cada
+  // `intervalo` pasadas (direccion distinta cada vez), el albedo y la normal se
+  // acumulan y el host los normaliza. Cada pasada cuesta un rayo primario y uno
+  // de AO, por eso el intervalo: 1 = todas las pasadas (lo mejor para el EXR),
+  // 4 = por defecto (+3% de tiempo y 8 muestras a 128 spp).
+  int intervalo = params.calidad.z > 0.0 ? int(params.calidad.z) : 4;
+  if ((int(params.counts.w) - 1) % intervalo == 0) {
   vec2 j0 = bn(px, 0, 0);
   vec2 uv0 = (vec2(px) + j0) / vec2(params.dims.xy);
   float sx0 = (2.0 * uv0.x - 1.0) * mitad * aspecto;
   float sy0 = (1.0 - 2.0 * uv0.y) * mitad;
   vec3 dir0 = normalize(fw + rt * sx0 + up * sy0);
   vec3 alb, nor, pos0; float dist0, ao0;
-  aov(params.camPos.xyz, dir0, px, alb, nor, dist0, pos0, ao0);
-  albedo[i] = vec4(alb, ao0);      // a = oclusion ambiental
-  normal[i] = vec4(nor, dist0);    // w = profundidad del primer impacto
-  posicion[i] = vec4(pos0, 1.0);   // posicion world del primer impacto
+  aov(params.camPos.xyz, dir0, px, params.counts.w, alb, nor, dist0, pos0, ao0);
+  albedo[i] += vec4(alb, ao0);      // a = oclusion ambiental (media en el host)
+  normal[i] += vec4(nor, dist0);    // w = profundidad del primer impacto
+  posicion[i] = vec4(pos0, 1.0);    // posicion world del primer impacto
   }
 }
