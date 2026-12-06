@@ -73,6 +73,12 @@ struct Light {
   Vec3 pos, dir{0, 0, -1}, color{1, 1, 1};
   float power = 100, size = 1, angle = 0.1f;
   Vec3 rad{0, 0, 0};   // solo tipo 3: radiancia del triangulo emisivo
+  // BTRB: forma (0 cuadrado, 1 rectangulo, 2 disco, 3 elipse), alto, spread,
+  // eje X local, cono del spot y radio de sombra suave
+  int forma = 0;
+  float size_y = 1.0f, spread = 3.14159265f;
+  Vec3 eje_u{1, 0, 0};
+  float spot_size = 0.0f, spot_blend = 0.0f, soft = 0.0f;
 };
 
 struct Camera {
@@ -103,7 +109,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   char magic[4];
   if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTRA=10): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRB=11): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -293,18 +299,39 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   uint32_t nl = 0;
   std::fread(&nl, 4, 1, f);
   s.lights.resize(nl);
+  // BTRB (11) escribe 20 floats por luz (forma, ejes, spread, spot, radio);
+  // las versiones viejas 12, y las de area eran discos de diametro `size`.
+  const bool ancho = magic[3] >= 'B';
   for (uint32_t i = 0; i < nl; i++) {
     uint32_t tipo = 0;
-    float v[12];
+    float v[20] = {0};
+    int nf = ancho ? 20 : 12;
     if (std::fread(&tipo, 4, 1, f) != 1) break;
-    if (std::fread(v, 4, 12, f) != 12) break;
-    s.lights[i].tipo = (int)tipo;
-    s.lights[i].pos = Vec3(v[0], v[1], v[2]);
-    s.lights[i].dir = Vec3(v[3], v[4], v[5]);
-    s.lights[i].color = Vec3(v[6], v[7], v[8]);
-    s.lights[i].power = v[9];
-    s.lights[i].size = v[10];
-    s.lights[i].angle = v[11];
+    if (std::fread(v, 4, (size_t)nf, f) != (size_t)nf) break;
+    Light &L = s.lights[i];
+    L.tipo = (int)tipo;
+    L.pos = Vec3(v[0], v[1], v[2]);
+    L.dir = Vec3(v[3], v[4], v[5]);
+    L.color = Vec3(v[6], v[7], v[8]);
+    L.power = v[9];
+    if (ancho) {
+      L.size = v[10];
+      L.size_y = v[11];
+      L.spread = v[12];
+      L.eje_u = Vec3(v[13], v[14], v[15]);
+      L.spot_size = v[16];
+      L.spot_blend = v[17];
+      L.soft = v[18];
+      L.forma = (int)(v[19] + 0.5f);
+      L.angle = (L.tipo == 2) ? v[12] : 0.1f;   // sol: diametro angular en spread
+    } else {
+      L.size = v[10];
+      L.size_y = v[10];
+      L.soft = (L.tipo == 1) ? v[10] : 0.0f;
+      L.angle = v[11];
+      L.forma = 2;              // antes el area se muestreaba como disco
+      L.spread = 3.14159265f;
+    }
   }
   std::fclose(f);
   if (s.mats.empty()) s.mats.push_back(Material());
@@ -2058,7 +2085,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 48 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 16 * std::max(1, NL)),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 20 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
   if (!crear_buffer(c, 12000, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_params)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_out)) return false;
@@ -2156,17 +2183,26 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       for (int k = 0; k < 48; k++) p[i * 48 + k] = v[k];
     }
   }
+  // 5 vec4 por luz: pos.w = forma (o area del triangulo), dir.w = size_y (o
+  // cos del cono exterior del spot), color.w = spread (o cos interior), y
+  // eje_u.w = radio de sombra suave.
   for (int i = 0; i < NL; i++) {
-    float *p = (float *)b_luces.map + i * 16;
+    float *p = (float *)b_luces.map + i * 20;
     const Light &L = s.lights[i];
-    float v[16] = {L.pos.x, L.pos.y, L.pos.z, (float)L.tipo >= 2.5f ? L.size : 0.0f,
-                   L.dir.x, L.dir.y, L.dir.z, 0,
-                   L.color.x, L.color.y, L.color.z, 0,
-                   (float)L.tipo >= 2.5f ? L.rad.x : L.power,
-                   (float)L.tipo >= 2.5f ? L.rad.y : L.size,
-                   (float)L.tipo >= 2.5f ? L.rad.z : L.angle,
-                   (float)L.tipo};
-    for (int k = 0; k < 16; k++) p[k] = v[k];
+    const bool tri = L.tipo >= 2.5f && L.tipo < 3.5f;
+    const bool area = L.tipo < 0.5f;
+    const bool spot = L.tipo >= 3.5f && L.tipo < 4.5f;
+    float cos_out = spot ? std::cos(0.5f * std::max(0.001f, L.spot_size)) : 0.0f;
+    float cos_in = spot ? std::cos(0.5f * std::max(0.001f, L.spot_size) *
+                                  (1.0f - std::min(1.0f, std::max(0.0f, L.spot_blend))))
+                        : 0.0f;
+    float v[20] = {L.pos.x, L.pos.y, L.pos.z, tri ? L.size : (area ? (float)L.forma : 0.0f),
+                   L.dir.x, L.dir.y, L.dir.z, tri ? 0.0f : (area ? L.size_y : cos_out),
+                   L.color.x, L.color.y, L.color.z, tri ? 0.0f : (area ? L.spread : cos_in),
+                   tri ? L.rad.x : L.power, tri ? L.rad.y : L.size, tri ? L.rad.z : L.angle,
+                   (float)L.tipo,
+                   L.eje_u.x, L.eje_u.y, L.eje_u.z, L.soft};
+    for (int k = 0; k < 20; k++) p[k] = v[k];
   }
   {
     uint32_t *p = (uint32_t *)b_params.map;
@@ -2255,10 +2291,36 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         // Con solo v0 la distancia minima de la caja a un punto sale corta y la
         // importancia elige ese nodo de mas, ademas de poder descartarlo antes
         // de tiempo con el cono.
-        float c[3][3] = {{L.pos.x, L.pos.y, L.pos.z},
+        float c[4][3] = {{L.pos.x, L.pos.y, L.pos.z},
                          {L.dir.x, L.dir.y, L.dir.z},
-                         {L.color.x, L.color.y, L.color.z}};
+                         {L.color.x, L.color.y, L.color.z},
+                         {L.pos.x, L.pos.y, L.pos.z}};
         int np = (L.tipo >= 2.5f && L.tipo < 3.5f) ? 3 : 1;
+        // Area rectangular/elipse: la caja tiene que cubrir las cuatro
+        // esquinas, si no la distancia minima a un punto sale corta y la
+        // importancia elige esa luz de mas.
+        if (L.tipo < 0.5f && np == 1) {
+          float nl[3] = {L.dir.x, L.dir.y, L.dir.z};
+          float ln = std::sqrt(nl[0] * nl[0] + nl[1] * nl[1] + nl[2] * nl[2]);
+          if (ln < 1e-6f) { nl[0] = 0; nl[1] = 0; nl[2] = -1; ln = 1; }
+          for (int k = 0; k < 3; k++) nl[k] /= ln;
+          float eu[3] = {L.eje_u.x, L.eje_u.y, L.eje_u.z};
+          float le = std::sqrt(eu[0] * eu[0] + eu[1] * eu[1] + eu[2] * eu[2]);
+          if (le < 1e-6f) { eu[0] = 1; eu[1] = 0; eu[2] = 0; le = 1; }
+          for (int k = 0; k < 3; k++) eu[k] /= le;
+          float ev[3] = {nl[1] * eu[2] - nl[2] * eu[1], nl[2] * eu[0] - nl[0] * eu[2],
+                         nl[0] * eu[1] - nl[1] * eu[0]};
+          float lv = std::sqrt(ev[0] * ev[0] + ev[1] * ev[1] + ev[2] * ev[2]);
+          if (lv < 1e-6f) { ev[0] = 0; ev[1] = 1; ev[2] = 0; lv = 1; }
+          for (int k = 0; k < 3; k++) ev[k] /= lv;
+          const float hx = 0.5f * L.size, hy = 0.5f * L.size_y;
+          const float p0[3] = {L.pos.x, L.pos.y, L.pos.z};
+          for (int j = 0; j < 4; j++) {
+            float sx = (j & 1) ? hx : -hx, sy = (j & 2) ? hy : -hy;
+            for (int k = 0; k < 3; k++) c[j][k] = p0[k] + eu[k] * sx + ev[k] * sy;
+          }
+          np = 4;
+        }
         for (int j = 0; j < np; j++)
           for (int k = 0; k < 3; k++) {
             n.mn[k] = std::min(n.mn[k], c[j][k]);
@@ -2323,7 +2385,11 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
           float l = std::sqrt(L.dir.x * L.dir.x + L.dir.y * L.dir.y + L.dir.z * L.dir.z);
           if (l < 1e-6f) continue;
           float c = (L.dir.x * n.eje[0] + L.dir.y * n.eje[1] + L.dir.z * n.eje[2]) / l;
-          float propia = (L.tipo < 0.5f) ? 1.5707963f : 0.0f;   // area: hemisferio
+          float propia = 1.5707963f;                             // area: hemisferio
+          if (L.tipo < 0.5f)
+            propia = 0.5f * std::min(3.14159265f, std::max(0.02f, L.spread));
+          else if (L.tipo >= 3.5f && L.tipo < 4.5f)
+            propia = 0.5f * std::max(0.001f, L.spot_size);         // spot: su cono
           mitad = std::max(mitad, std::acos(std::min(1.0f, std::max(-1.0f, c))) + propia);
         }
         n.cos_t = std::cos(std::min(mitad, 3.14159265f));
@@ -2396,8 +2462,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       float *lp = (float *)b_luces.map;
       for (size_t li = 0; li < s.lights.size() && li < tri_de_luz.size(); li++) {
         if (tri_de_luz[li] < 0) continue;
-        lp[li * 16 + 7] = (float)prof_luz[li];    // dir.w
-        lp[li * 16 + 11] = (float)ruta_luz[li];   // color.w
+        lp[li * 20 + 7] = (float)prof_luz[li];    // dir.w
+        lp[li * 20 + 11] = (float)ruta_luz[li];   // color.w
       }
     }
     {

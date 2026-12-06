@@ -669,16 +669,30 @@ def main():
         d = ob.data
         p = ob.matrix_world.translation
         direccion = (ob.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        # Blender: shape 0 = SQUARE, 1 = RECTANGLE, 2 = DISK, 3 = ELLIPSE
+        FORMAS = {"SQUARE": 0, "RECTANGLE": 1, "DISK": 2, "ELLIPSE": 3}
         if d.type == "SUN":
             luces.append((2, p, direccion, (d.color[0], d.color[1], d.color[2]),
-                          d.energy, 0.0, d.angle))
+                          d.energy, 0.0, 0.0, d.angle, (1.0, 0.0, 0.0), 0.0, 0.0,
+                          0.0, 0))
         elif d.type == "POINT":
             luces.append((1, p, direccion, (d.color[0], d.color[1], d.color[2]),
-                          d.energy, d.shadow_soft_size, 0.0))
+                          d.energy, d.shadow_soft_size, d.shadow_soft_size, 0.0,
+                          (1.0, 0.0, 0.0), 0.0, 0.0, d.shadow_soft_size, 0))
         elif d.type == "AREA":
+            forma = FORMAS.get(d.shape, 0)
+            sx = float(d.size)
+            # en SQUARE/DISK el alto es igual al ancho (Blender no expone size_y)
+            sy = float(d.size_y) if forma in (1, 3) else float(d.size)
+            eje_u = (ob.matrix_world.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
             luces.append((0, p, direccion, (d.color[0], d.color[1], d.color[2]),
-                          d.energy, d.size, 0.0))
-        # SPOT se aproxima como punto
+                          d.energy, sx, sy, float(getattr(d, "spread", 3.14159265)),
+                          (eje_u.x, eje_u.y, eje_u.z), 0.0, 0.0, 0.0, forma))
+        elif d.type == "SPOT":
+            luces.append((4, p, direccion, (d.color[0], d.color[1], d.color[2]),
+                          d.energy, d.shadow_soft_size, d.shadow_soft_size, 0.0,
+                          (1.0, 0.0, 0.0), float(d.spot_size), float(d.spot_blend),
+                          d.shadow_soft_size, 0))
 
     # textura de entorno (equirect) del mundo, si el fondo no es un color plano
     entorno_tex = None
@@ -699,7 +713,8 @@ def main():
         if entorno_tex is not None:
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
-        f.write(b"BTRA")   # BTR10: agrega el indice de la textura de entorno
+        # BTRB (11): luces con forma, ejes, spread, spot, radio y angulo del sol
+        f.write(b"BTRB")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
@@ -865,12 +880,17 @@ def main():
                 f.write(struct.pack("<16f", *mat))
 
         f.write(struct.pack("<I", len(luces)))
-        for tipo, p, d, c, pot, tam, ang in luces:
+        for (tipo, p, d, c, pot, sx, sy, spread, eu, spot_size, spot_blend,
+             soft, forma) in luces:
             f.write(struct.pack("<I", tipo))
             f.write(struct.pack("<3f", p.x, p.y, p.z))
             f.write(struct.pack("<3f", d.x, d.y, d.z))
             f.write(struct.pack("<3f", *c))
-            f.write(struct.pack("<3f", pot, tam, ang))
+            # BTRB: pot, size_x, size_y, spread, eje_u(3), spot_size,
+            # spot_blend, soft, shape (20 floats despues de `tipo`)
+            f.write(struct.pack("<10f", pot, sx, sy, spread, eu[0], eu[1], eu[2],
+                                spot_size, spot_blend, soft))
+            f.write(struct.pack("<f", float(forma)))
 
     os.replace(temporal, salida)
 

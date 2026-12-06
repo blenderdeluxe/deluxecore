@@ -8,7 +8,13 @@ struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 u
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
 struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex;
              vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; };
-struct Light { vec4 pos; vec4 dir; vec4 color; vec4 props; };
+struct Light {
+  vec4 pos;    // xyz pos; w = forma (area) o area (triangulo)
+  vec4 dir;    // xyz direccion; w = size_y (area) o cos_out (spot)
+  vec4 color;  // rgb; w = spread (area) o cos_in (spot)
+  vec4 props;  // x potencia, y size_x/radio, z angulo del sol, w tipo
+  vec4 eje_u;  // xyz eje X local del area; w radio de sombra suave
+};
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
   uvec4 counts;   // ntris, nnodes, nlights, seed
@@ -923,31 +929,80 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       if (ocluido(p + n * 1e-3, dir, 1e29)) continue;
       le = entorno(dir) / max(1e-6, pdf_ent);   // el 1/pdf va en le, como en las luces
       dist = 1e30;
-    } else if (L.props.w < 0.5) {          // area
-      float radio = max(0.001, L.props.y * 0.5);
+    } else if (L.props.w < 0.5) {          // area: cuadrado/rectangulo/disco/elipse
       vec3 nL = normalize(L.dir.xyz);
-      vec3 t1 = abs(nL.z) < 0.9 ? normalize(cross(nL, vec3(0, 0, 1))) : normalize(cross(nL, vec3(1, 0, 0)));
+      // los ejes vienen del exportador (rotacion del objeto en Blender); si no
+      // hay eje util se arma una base cualquiera como antes
+      vec3 t1 = L.eje_u.xyz;
+      if (dot(t1, t1) < 1e-6) t1 = abs(nL.z) < 0.9 ? cross(nL, vec3(0, 0, 1)) : cross(nL, vec3(1, 0, 0));
+      t1 = normalize(t1 - nL * dot(nL, t1));
       vec3 t2 = normalize(cross(nL, t1));
+      float sx = max(0.001, L.props.y);
+      float sy = max(0.001, L.dir.w);
+      int forma = int(L.pos.w + 0.5);          // 0 cuadrado, 1 rect, 2 disco, 3 elipse
       vec2 u = bn(px, 1 + (i & 1), reb);
-      float r = radio * sqrt(u.x);
-      float a = 2.0 * PI * u.y;
-      vec3 q = L.pos.xyz + t1 * (r * cos(a)) + t2 * (r * sin(a));
+      vec3 q;
+      if (forma == 0 || forma == 1) {
+        q = L.pos.xyz + t1 * ((u.x - 0.5) * sx) + t2 * ((u.y - 0.5) * sy);
+        area_luz = sx * sy;
+      } else {
+        float r = sqrt(u.x), a = 2.0 * PI * u.y;
+        q = L.pos.xyz + t1 * (0.5 * sx * r * cos(a)) + t2 * (0.5 * sy * r * sin(a));
+        area_luz = 0.25 * PI * sx * sy;
+      }
       vec3 dq = q - p;
       dist = length(dq);
       if (dist < 1e-6) continue;
       dir = dq / dist;
       cos_l = dot(nL, -dir);
       if (cos_l <= 0.0) continue;
-      area_luz = PI * radio * radio;
-      le = L.color.rgb * (L.props.x / (area_luz * PI)) * (area_luz * cos_l / (dist * dist));
-    } else if (L.props.w < 1.5) {   // punto
+      // spread (Blender): el emisor es lambertiano pero solo dentro del cono y
+      // la potencia se normaliza por la integral del coseno en ese cono
+      // (pi*sin^2(tc)), asi un haz estrecho concentra la misma energia. El
+      // perfil cos(theta) es el `cos_l` extra.
+      float fs = 1.0;
+      float spread = L.color.w;
+      if (spread > 1e-3 && spread < PI - 1e-3) {
+        float cos_sp = cos(0.5 * spread);
+        if (cos_l <= cos_sp) continue;
+        float s2 = max(1e-4, 1.0 - cos_sp * cos_sp);
+        fs = cos_l / s2;
+      }
+      le = L.color.rgb * (L.props.x / (area_luz * PI)) * (area_luz * cos_l / (dist * dist)) * fs;
+    } else if (L.props.w < 1.5) {   // punto (con radio: sombras suaves)
       vec3 dq = L.pos.xyz - p;
       dist = length(dq);
       if (dist < 1e-6) continue;
       dir = dq / dist;
+      float radio = L.props.y;
+      if (radio > 1e-4) {
+        // sombras suaves: un punto del disco visible de la esfera emisora
+        vec3 t1 = abs(dir.z) < 0.9 ? normalize(cross(dir, vec3(0, 0, 1))) : normalize(cross(dir, vec3(1, 0, 0)));
+        vec3 t2 = cross(dir, t1);
+        vec2 u = bn(px, 1 + (i & 1), reb);
+        float r = radio * sqrt(u.x), a = 2.0 * PI * u.y;
+        vec3 q = L.pos.xyz + (t1 * cos(a) + t2 * sin(a)) * r;
+        dq = q - p;
+        dist = length(dq);
+        if (dist < 1e-6) continue;
+        dir = dq / dist;
+      }
       le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist));
-    } else if (L.props.w < 2.5) {    // sol
-      dir = normalize(-L.dir.xyz);
+    } else if (L.props.w < 2.5) {    // sol (con angulo: sombras suaves)
+      vec3 base = normalize(-L.dir.xyz);
+      float ang = L.props.z;
+      if (ang > 1e-4) {
+        vec2 u = bn(px, 1 + (i & 1), reb);
+        float ct = cos(0.5 * ang);
+        float cz = 1.0 - u.x * (1.0 - ct);
+        float sz = sqrt(max(0.0, 1.0 - cz * cz));
+        float phi = 2.0 * PI * u.y;
+        vec3 t1 = abs(base.z) < 0.9 ? normalize(cross(base, vec3(0, 0, 1))) : normalize(cross(base, vec3(1, 0, 0)));
+        vec3 t2 = cross(base, t1);
+        dir = normalize(t1 * (sz * cos(phi)) + t2 * (sz * sin(phi)) + base * cz);
+      } else {
+        dir = base;
+      }
       le = L.color.rgb * L.props.x;
       dist = 1e30;
     } else if (L.props.w < 3.5) {    // triangulo emisivo (tipo 3)
@@ -972,6 +1027,29 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       if (cos_l <= 0.0) continue;
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
+    } else if (L.props.w < 4.5) {    // spot: punto con cono
+      vec3 dq = L.pos.xyz - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      float radio = L.eje_u.w;
+      if (radio > 1e-4) {
+        vec3 t1 = abs(dir.z) < 0.9 ? normalize(cross(dir, vec3(0, 0, 1))) : normalize(cross(dir, vec3(1, 0, 0)));
+        vec3 t2 = cross(dir, t1);
+        vec2 u = bn(px, 1 + (i & 1), reb);
+        float r = radio * sqrt(u.x), a = 2.0 * PI * u.y;
+        vec3 q = L.pos.xyz + (t1 * cos(a) + t2 * sin(a)) * r;
+        dq = q - p;
+        dist = length(dq);
+        if (dist < 1e-6) continue;
+        dir = dq / dist;
+      }
+      float cspot = dot(normalize(L.dir.xyz), -dir);
+      float co = L.dir.w, ci = L.color.w;
+      if (cspot <= co) continue;
+      float ts = clamp((cspot - co) / max(1e-5, ci - co), 0.0, 1.0);
+      float at = ts * ts * (3.0 - 2.0 * ts);
+      le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist)) * at;
       // MIS con el rayo de BSDF: pdf de la luz en angulo solido y peso de
       // potencia contra la pdf de la BSDF. Antes la NEE iba con peso 1 y el
       // impacto del emisor por BSDF se descartaba: en un metal pulido la NEE
