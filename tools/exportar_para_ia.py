@@ -94,9 +94,10 @@ QUE ES
   Principled, texturas horneadas si el material es procedural.
 
   Pipeline:  escena.blend -> tools/exportar_btr.py -> escena.btr -> render
-  El .btr es un binario little-endian con cabecera "BTRx"/"BTRA" (version 10
+  El .btr es un binario little-endian con cabecera "BTRx"/"BTRB" (version 11
   ahora mismo): camara, mundo/entorno, materiales, cadena procedural, texturas
-  (RGBA8 o medio float para HDR), mallas y luces.
+  (RGBA8 o medio float para HDR), mallas y luces (20 floats por luz desde BTRB:
+  forma, ejes, spread, spot y radio).
 
 MODELO DE RENDER
   Path tracing unidireccional por muestreo de BSDF + NEE de luces y entorno,
