@@ -1636,6 +1636,23 @@ void main() {
   g_cam_up = up;
 
   vec3 color = vec3(0);
+  // Adaptive sampling (BTR_ADAPT = error relativo objetivo, 0 = apagado).
+  // Si el pixel ya convergio no se traza: se vuelve a sumar su propia media,
+  // que deja el promedio intacto y no obliga a tocar el divisor del host.
+  // Se exige un minimo de pasadas porque la varianza de las primeras es ruido.
+  if (params.calidad.w > 0.0) {
+    float n_prev = float(params.counts.w - 1u) * float(params.dims.z);
+    if (n_prev >= 32.0) {
+      int ii = px.y * int(params.dims.x) + px.x;
+      vec4 acc = salida[ii];
+      float med = dot(acc.xyz, vec3(0.2126, 0.7152, 0.0722)) / n_prev;
+      float var = max(0.0, acc.w / n_prev - med * med);
+      if (sqrt(var) / max(1e-4, med) < params.calidad.w) {
+        salida[ii] = acc + vec4(acc.xyz / n_prev, med * med);
+        return;
+      }
+    }
+  }
   uint semilla_base = params.counts.w;
   float apertura = params.cam2.x;
   float foco = max(0.05, params.cam2.y);

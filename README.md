@@ -276,6 +276,11 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.14 — **adaptive sampling opcional** (`BTR_ADAPT`, apagado): los píxeles
+  con error relativo por debajo del umbral dejan de trazar y repiten su media,
+  así el divisor no cambia y la imagen sale idéntica. Escena `luces` 256 spp:
+  35,2 → 32,7 s (−7 %); backroom 256 spp: sin cambio (casi ningún píxel llega
+  al 5 % de error), por eso queda apagado por defecto.
 - v4.13 — **alpha cutout**: el cuarto byte de la textura lleva el alfa real de
   la imagen y el material corta a 0.5 cuando encuentra algún texel
   semitransparente (hojas, rejas, calados). El corte vale también para las
