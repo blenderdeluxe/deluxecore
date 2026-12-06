@@ -2782,6 +2782,16 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                 rs.size(), rs.empty() ? 0.0 : suma / (double)rs.size());
   }
   {
+    const char *dbg = std::getenv("BTR_EMI_GLOSSY");
+    if (dbg && std::atof(dbg) > 0.0005 && std::atof(dbg) < 0.01) {
+      double s = 0.0;
+      size_t n = 0;
+      for (size_t i = 0; i < (size_t)w * h; i++)
+        if (hdr[i * 4 + 1] > 20.0f) { s += hdr[i * 4]; n++; }
+      std::printf("DEBUG MIS: %zu px  p_sel/pdf_bvh medio %.3f\n", n, n ? s / (double)n : 0.0);
+    }
+  }
+  {
     // Bloom sutil por defecto: un halo apenas visible alrededor de las luces
     // quita el aspecto "digital" de un render limpio (es lo que hace Corona).
     // BTR_BLOOM=0 lo apaga.

@@ -1062,6 +1062,14 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       if (cos_l <= 0.0) continue;
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
+      if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
+        // DEPURACION: la ruta de ESTA luz viaja en su registro, asi que se
+        // recomprueba la pdf sin arrastrar nada entre rebotes. Si la
+        // reconstruccion esta bien, el cociente da 1.
+        float rec = pdf_luz_bvh(p, n, uint(L.color.w), uint(L.dir.w));
+        acum += vec3(p_sel / max(1e-9, rec), 1e6, 0.0);
+        continue;
+      }
       g_pdf_nee_ant = p_sel * (dist * dist) / max(1e-9, area_t * cos_l);
       // BTR_DEBUG_MIS: en vez de luz, las dos densidades de la MIS del emisivo
       // (R = 0.5+log2(pdf_nee)/12, G = 0.5+log2(pdf_bsdf)/12). Sirve para ver
