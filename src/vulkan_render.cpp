@@ -55,6 +55,8 @@ struct Material {
   Vec3 sheen_tint{1, 1, 1};
   int textura = -1;
   int normal_tex = -1;
+  int alpha_tex = -1;        // textura cuyo canal A corta el material
+  float alpha_corte = 0.5f;
   int rough_tex = -1;
   int metal_tex = -1;
   float proc[72] = {0};
@@ -224,6 +226,21 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
         if (std::fread(s.tex_data.data() + metas[i].offset, 4, size_t(tw) * th * 3, f) !=
             size_t(tw) * th * 3) break;
       }
+    }
+    // Alpha cutout: si el canal A de la textura base tiene algun texel
+    // semitransparente, el material corta ahi con umbral 0.5 (como Cycles).
+    // Las texturas opacas (A = 255, lo normal) no se tocan.
+    for (auto &m : s.mats) {
+      if (m.textura < 0 || m.textura >= (int)metas.size()) continue;
+      const TexMeta &tm = metas[m.textura];
+      if (tm.offset < 0 || tm.w <= 0 || tm.h <= 0) continue;
+      if ((size_t)tm.offset + (size_t)tm.w * tm.h > s.tex_data.size()) continue;
+      // tex_data guarda los RGBA8 empaquetados dentro de un float por texel
+      const uint32_t *emp = (const uint32_t *)(s.tex_data.data() + tm.offset);
+      bool corta = false;
+      for (long k = 0; k < (long)tm.w * tm.h; k++)
+        if ((emp[k] >> 24) < 250u) { corta = true; break; }
+      if (corta) { m.alpha_tex = m.textura; m.alpha_corte = 0.5f; }
     }
     s.tex_metas = metas;
   }
@@ -2172,7 +2189,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
                      m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, 0, 0, 0,
-                     (float)m.normal_tex, 0, 0, 0,
+                     (float)m.normal_tex, (float)m.alpha_tex, m.alpha_corte, 0,
                      (float)m.rough_tex, 0, 0, 0,
                      (float)m.metal_tex, 0, 0, 0,
                      // BTR7: coat y sheen (4 vec4 mas)

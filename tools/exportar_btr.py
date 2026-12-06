@@ -846,7 +846,15 @@ def main():
                     px = np.where(px <= 0.0031308, px * 12.92,
                                   1.055 * np.power(px, 1.0 / 2.4) - 0.055)
                 q = (np.clip(px, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint32)
-                emp = q[:, :, 0] | (q[:, :, 1] << 8) | (q[:, :, 2] << 16) | (255 << 24)
+                # el cuarto byte es el alfa: se copia de la imagen (cutout de
+                # hojas, rejas y calados). Si la imagen es opaca queda 255, que
+                # es lo que hacian todas las texturas antes.
+                px_alfa = np.clip(px4[:, :, 3], 0.0, 1.0)
+                if float(px_alfa.min()) >= 0.99:
+                    alfa8 = np.full(px_alfa.shape, 255, dtype=np.uint32)
+                else:
+                    alfa8 = (px_alfa * 255.0 + 0.5).astype(np.uint32)
+                emp = q[:, :, 0] | (q[:, :, 1] << 8) | (q[:, :, 2] << 16) | (alfa8 << 24)
                 datos = emp.astype("<u4").tobytes()
             else:
                 px = img.pixels[:]

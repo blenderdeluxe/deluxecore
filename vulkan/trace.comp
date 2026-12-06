@@ -472,13 +472,27 @@ bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out fl
   return hay;
 }
 
+float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas abajo
+
 bool ocluido(vec3 o, vec3 d, float dist) {
   // Se probo un any-hit puro (salir en el primer triangulo) y sale mas lento:
   // al no poder achicar tmax no se podan las cajas de atras, y en un interior
   // la mayoria de los rayos de sombra igual recorren medio arbol. Medido:
   // 0.0682 s/spp contra 0.0653 con closest-hit.
   float t; int ti; float u, v;
-  return trazar(o, d, dist * 0.999, t, ti, u, v);
+  // Con alpha cutout un impacto puede ser un texel transparente: en vez de
+  // darlo por oclusor se reanuda el rayo justo despues (trazar no acepta tmin).
+  float avance = 0.0;
+  for (int it = 0; it < 8; it++) {
+    if (!trazar(o + d * avance, d, dist * 0.999 - avance, t, ti, u, v)) return false;
+    Tri tr = tris[ti];
+    Mat m = mats[tr.md.x];
+    if (m.norm.y < -0.5) return true;
+    vec2 uvc = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+    if (alfa_textura(int(m.norm.y), uvc, vec2(0.0), vec2(0.0)) >= m.norm.z) return true;
+    avance += t + 1e-4;
+  }
+  return false;
 }
 
 vec3 normal_tri(Tri tr, float u, float v) {
@@ -535,6 +549,7 @@ void gradientes_uv(Tri tr, float dist, vec3 d, vec3 n, out vec2 gu, out vec2 gv)
 }
 
 vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas abajo
+float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv);       // idem
 
 // AOV del primer impacto: albedo y normal, para el denoiser
 // Oclusion ambiental para el pase AO: 12 rayos hemisfericos, cualquier impacto ocluye.
@@ -681,6 +696,24 @@ vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
   if (b == 6) return textureGrad(tex_arr6, c, gu, gv).rgb;
   if (b == 7) return textureGrad(tex_arr7, c, gu, gv).rgb;
   return vec3(1.0);
+}
+
+// Canal alfa de la textura, para el alpha cutout (hojas, rejas, calados).
+float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
+  if (idx < 0) return 1.0;
+  vec4 inf = meta_textura(idx);
+  if (inf.x <= 0.0) return 1.0;
+  vec4 c = vec4(uv, inf.z, 0.0);
+  int b = int(inf.w);
+  if (b == 0) return textureGrad(tex_arr0, c.xyz, gu, gv).a;
+  if (b == 1) return textureGrad(tex_arr1, c.xyz, gu, gv).a;
+  if (b == 2) return textureGrad(tex_arr2, c.xyz, gu, gv).a;
+  if (b == 3) return textureGrad(tex_arr3, c.xyz, gu, gv).a;
+  if (b == 4) return textureGrad(tex_arr4, c.xyz, gu, gv).a;
+  if (b == 5) return textureGrad(tex_arr5, c.xyz, gu, gv).a;
+  if (b == 6) return textureGrad(tex_arr6, c.xyz, gu, gv).a;
+  if (b == 7) return textureGrad(tex_arr7, c.xyz, gu, gv).a;
+  return 1.0;
 }
 
 // ---------------------------------------------------------------- entorno
@@ -1339,6 +1372,15 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     Mat m = mats[tr.md.x];
     vec2 gu, gv;
     gradientes_uv(tr, t, d, n, gu, gv);
+    if (m.norm.y > -0.5) {
+      // alpha cutout: el texel es transparente, el rayo sigue de largo sin
+      // sombrear ni sumar nada (las sombras lo resuelven en ocluido)
+      vec2 uva = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+      if (alfa_textura(int(m.norm.y), uva, gu, gv) < m.norm.z) {
+        o = p + d * 1e-3;
+        continue;
+      }
+    }
     if (m.norm.x > -0.5) {
       vec2 uvn = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
       n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,

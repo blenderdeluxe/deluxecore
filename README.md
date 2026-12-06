@@ -154,6 +154,12 @@ junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
 dos píxeles no se mezclan. Evita que el filtro pase iluminación entre dos
 superficies paralelas (una pared delante de otra). 0 lo apaga.
 
+**Alpha cutout.** Las texturas se empaquetan RGBA8 (un `uint32` por texel) y el
+cuarto byte es el alfa de la imagen. Si un material tiene algún texel con A<250
+se marca con `alpha_tex` y corta a 0.5, igual que Cycles: el rayo atraviesa el
+texel y la sombra también. Ojo: las luces de área no son geometría, así que un
+foco visto a través de un calado sale negro (en Cycles sale blanco).
+
 **AOV y AO**
 `BTR_AOV_INTERVALO` (4): cada cuántas pasadas se muestrean el albedo, la normal y
 un rayo de AO. Con 4 salen 8 muestras de AO a 128 spp (+0,5 % de tiempo); con 1
@@ -270,6 +276,11 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.13 — **alpha cutout**: el cuarto byte de la textura lleva el alfa real de
+  la imagen y el material corta a 0.5 cuando encuentra algún texel
+  semitransparente (hojas, rejas, calados). El corte vale también para las
+  sombras: `ocluido()` reanuda el rayo tras un texel transparente. Sin cambio
+  de formato; las texturas opacas siguen escribiendo 255.
 - v4.12 — el pase especular del denoiser usa las mismas 5 iteraciones que el
   difuso (antes 3). Escena backroom 128 spp: grano 0,00724 → 0,00686 (4 it.) →
   0,00666 (5 it.), media −0,3 %, denoise 41,9 → 49,3 ms. Se corta en 5 y no se
