@@ -142,6 +142,11 @@ junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
 `BTR_ROUGH_MIN` (0, path simplification), `BTR_JITTER_GAUSS` (1),
 `BTR_EMI_GLOSSY` (0), `BTR_TEX_LOD` (0), `BTR_APERTURA`, `BTR_FOCO`.
 
+**Denoiser (guías)**
+`BTR_DENOISE_PROF` (0,05): diferencia relativa de profundidad a partir de la cual
+dos píxeles no se mezclan. Evita que el filtro pase iluminación entre dos
+superficies paralelas (una pared delante de otra). 0 lo apaga.
+
 **AOV y AO**
 `BTR_AOV_INTERVALO` (4): cada cuántas pasadas se muestrean el albedo, la normal y
 un rayo de AO. Con 4 salen 8 muestras de AO a 128 spp (+0,5 % de tiempo); con 1
@@ -250,6 +255,8 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.8 — guía de profundidad en el denoiser: dos superficies paralelas a
+  distinta distancia ya no se mezclan.
 - v4.7 — el `aov()` aplica el normal map (el pase `normal`, el `ao` y la guía
   del denoiser estaban ciegos al relieve), el AO se acumula por pasadas, la
   bitangente lleva el signo de `det` y el Light BVH guarda la ruta de cada hoja

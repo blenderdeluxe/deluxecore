@@ -1550,6 +1550,10 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   pc.umbrales[1] = 0.9f;              // dot(normal) minimo
   pc.umbrales[2] = k_firefly;         // cuanto tiene que superar la mediana
   pc.umbrales[3] = peso_var;          // cuanto pesa la varianza (1 = todo)
+  // guia de profundidad: no mezclar superficies paralelas a distinta distancia
+  const char *ep = std::getenv("BTR_DENOISE_PROF");
+  float umbral_prof = ep ? (float)std::atof(ep) : 0.05f;   // 5% relativo
+  pc.dims[3] = (int32_t)(umbral_prof * 1000.0f);
   uint32_t grupos_x = (uint32_t)((w + 7) / 8), grupos_y = (uint32_t)((h + 7) / 8);
 
   bool ok = true;
