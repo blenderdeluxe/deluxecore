@@ -2670,6 +2670,9 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       for (size_t i = 0; i < (size_t)w * h; i++)
         if (aov_pos[i * 4 + 2] > 1e6f && aov_pos[i * 4 + 1] > 0.0f)
           v.push_back(aov_pos[i * 4] / aov_pos[i * 4 + 1]);
+      double pbh = 0.0, pbn = 0.0;
+      for (size_t i = 0; i < (size_t)w * h; i++)
+        if (aov_pos[i * 4 + 2] > 1e6f) { pbh += aov_pos[i * 4]; pbn += aov_pos[i * 4 + 1]; }
       double s = 0.0;
       for (float x : v) s += x;
       float mediana = 0.0f;
@@ -2677,8 +2680,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
         mediana = v[v.size() / 2];
       }
-      std::printf("DEBUG MIS: %zu px  ratio media %.3f  mediana %.3f\n",
-                  v.size(), v.empty() ? 0.0 : s / (double)v.size(), mediana);
+      std::printf("DEBUG MIS: %zu px  ratio media %.3f  mediana %.3f  pb_impacto %.4f  pb_nee %.4f\n",
+                  v.size(), v.empty() ? 0.0 : s / (double)v.size(), mediana,
+                  v.empty() ? 0.0 : pbh / (double)v.size(),
+                  v.empty() ? 0.0 : pbn / (double)v.size());
     }
   }
   std::vector<float> aov_pases((size_t)w * h * 5 * 4);

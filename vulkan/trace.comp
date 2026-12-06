@@ -270,6 +270,9 @@ float import_nodo(int n, vec3 p, vec3 nrm) {
 
 // Recorre el arbol bajando por el hijo mas importante. La pdf es el producto
 // de las probabilidades de cada decision (importancia compuesta).
+vec3 g_dir_nee = vec3(0.0);   // direccion del ultimo muestreo de NEE
+float g_pb_nee = -1.0;        // su pdf_bsdf, para comparar en el impacto
+
 int elegir_luz_bvh(vec3 p, vec3 nrm, float u, out float pdf) {
   int n = 0;
   pdf = 1.0;
@@ -1063,6 +1066,10 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
       if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
+        g_dir_nee = dir;
+        g_pb_nee = pdf_bsdf(n, V, dir, m, rough, alb);
+      }
+      if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
         // DEPURACION (BTR_EMI_GLOSSY en 0.0005..0.01 y BTR_AOV_INTERVALO
         // enorme para que el AOV no pise): p_sel del recorrido en vivo y la
         // reconstruida con pdf_luz_bvh() para ESA MISMA luz, crudas en el
@@ -1330,6 +1337,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
   // NEE de mallas emisivas: la emision que trae un rayo de BSDF difuso ya la
   // cubre el muestreo de luces, asi que solo se suma en el rayo de camara o
   // cuando el rebote anterior fue especular (espejo: NEE no puede hacerlo).
+  g_pb_nee = -1.0;
   bool delta_prev = true;
   g_pdf_nee_ant = 0.0;
   vec3 p_ant = o;                     // punto del rebote anterior (MIS de emisivos)
@@ -1484,6 +1492,14 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         float pd_h = psel * (dd * dd) / (area_t * cosl);
         ps.dif_ind += vec3(pd_h / g_pdf_nee_ant, 100.0, 0.0);
       }
+    }
+    if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01 && g_pb_nee > 0.0 &&
+        dot(d_entrada, g_dir_nee) > 0.999 && m.emi.w > 1e-4) {
+      // DEPURACION: R = pdf_bsdf en el impacto, G = la que uso la NEE para esa
+      // misma direccion. Si no coinciden, los pesos del MIS no suman 1.
+      float pb_h = pdf_bsdf(n_ant, V_ant, d_entrada, m_ant, rough_ant, alb_ant);
+      int ip = px.y * int(params.dims.x) + px.x;
+      posicion[ip] = vec4(pb_h, g_pb_nee, 1e9, 1.0);
     }
     if (m.emi.w > 1e-4 && (delta_prev || rough_ant < params.ajustes.x))
       ps.emi += peso * m.emi.rgb * m.emi.w;
