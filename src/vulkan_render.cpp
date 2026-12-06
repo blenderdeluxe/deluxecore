@@ -2768,14 +2768,14 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       std::printf("Causticas: %d fotones depositados (de %d)\n", dep, nf);
     }
   }
-  if (std::getenv("BTR_EMI_GLOSSY") && std::atof(std::getenv("BTR_EMI_GLOSSY")) > 1.5) {
+  if (std::getenv("BTR_ADAPT") && std::atof(std::getenv("BTR_ADAPT")) > 50.0) {
     // Depuracion del MIS de emisivos: el shader deja en el pase dif_ind el
     // cociente pdf(impacto)/pdf(NEE) del MISMO camino, con G = 1 de marca. Se
     // lee del HDR crudo, antes del bloom y la exposicion, para que nada lo
     // escale. Un cociente de 1 significa que los dos pesos suman 1.
     std::vector<float> rs;
     for (size_t i = 0; i < (size_t)w * h; i++)
-      if (hdr[i * 4 + 1] > 0.5f) rs.push_back(hdr[i * 4]);
+      if (hdr[i * 4 + 1] > 2.0f) rs.push_back(hdr[i * 4]);
     double suma = 0.0;
     for (float v : rs) suma += v;
     std::printf("DEBUG MIS: %zu px  ratio medio %.3f\n",

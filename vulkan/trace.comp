@@ -1062,7 +1062,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       if (cos_l <= 0.0) continue;
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
-      g_pdf_nee_ant = p_sel * float(K) * (dist * dist) / max(1e-9, area_t * cos_l);
+      g_pdf_nee_ant = p_sel * (dist * dist) / max(1e-9, area_t * cos_l);
       // BTR_DEBUG_MIS: en vez de luz, las dos densidades de la MIS del emisivo
       // (R = 0.5+log2(pdf_nee)/12, G = 0.5+log2(pdf_bsdf)/12). Sirve para ver
       // si el desbalance del MIS viene de este lado o del impacto.
@@ -1452,7 +1452,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     // +25% de energia (la emision de las tiras se sumaba por NEE y por BSDF a
     // la vez): falta un pase de depuracion por camino. Se deja la regla de
     // antes, que con BTR_EMI_GLOSSY=0 no doble cuenta.
-    if (params.ajustes.x > 1.5 && m.emi.w > 1e-4 && !delta_prev && g_pdf_nee_ant > 0.0) {
+    if (params.calidad.w > 50.0 && m.emi.w > 1e-4 && !delta_prev && g_pdf_nee_ant > 0.0) {
       // DEPURACION MIS: mismo camino, pdf de la NEE (rebote anterior) contra la
       // que se calcula en el impacto. R = ratio, G = marca.
       uint prof_e = tr.md.z > 0u ? tr.md.z - 1u : 0u;
@@ -1463,8 +1463,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
       if (area_t > 1e-12 && cosl > 1e-6 && dd > 1e-6 && prof_e > 0u) {
         float psel = pdf_luz_bvh(p_ant, n_ant, tr.md.y, prof_e);
         float kk_h = float(min(reb - 1 <= 0 ? (params.calidad.x > 0.0 ? int(params.calidad.x) : 2) : (params.calidad.y > 0.0 ? int(params.calidad.y) : 1), int(params.counts.z)));
-        float pd_h = psel * kk_h * (dd * dd) / (area_t * cosl);
-        ps.dif_ind += vec3(pd_h / g_pdf_nee_ant, 1.0, 1.0);
+        float pd_h = psel * (dd * dd) / (area_t * cosl);
+        ps.dif_ind += vec3(pd_h / g_pdf_nee_ant, 100.0, 0.0);
       }
     }
     if (m.emi.w > 1e-4 && (delta_prev || rough_ant < params.ajustes.x))
@@ -1659,7 +1659,7 @@ void main() {
   // Si el pixel ya convergio no se traza: se vuelve a sumar su propia media,
   // que deja el promedio intacto y no obliga a tocar el divisor del host.
   // Se exige un minimo de pasadas porque la varianza de las primeras es ruido.
-  if (params.calidad.w > 0.0) {
+  if (params.calidad.w > 0.0 && params.calidad.w < 1.0) {
     float n_prev = float(params.counts.w - 1u) * float(params.dims.z);
     if (n_prev >= 32.0) {
       int ii = px.y * int(params.dims.x) + px.x;
