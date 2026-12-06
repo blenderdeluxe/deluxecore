@@ -128,6 +128,13 @@ HARDWARE Y MEDICIONES REALES (no estimaciones)
     + prepaso anti-firefly con umbral en lineal + jitter gaussiano (-70%). La
     separacion difusa/especular no cambia el ruido pero conserva el reflejo:
     gradiente 0,0315 contra 0,0195 del filtro unico.
+  - Reparto de lobulos: en dielectricos la eleccion especular/difuso era 0,5
+    fijo (con el difuso multiplicado por 2). Con la probabilidad proporcional a
+    la energia real de cada lobulo el grano SIN denoise baja de 0,03424 a
+    0,02197 (-36%) en el backroom a 128 spp, con la media intacta.
+  - Clamp: BTR_CLAMP (64) sobre directa+emision y BTR_CLAMP_IND (8) sobre la
+    indirecta. Un solo limite de 64 dejaba pasar los fireflies de rebotes
+    secundarios; separarlo cuesta 1,2% de energia.
   - OJO al comparar ruido: RMSE contra una referencia de 1024 spp se satura si
     la referencia tambien tiene grano, y cualquier diferencia de tonemap o de
     autoexposicion entre las dos imagenes mete errores del 60% que no son bugs.
@@ -226,6 +233,18 @@ YA CORREGIDO EN ESTA VERSION (no reportar como hallazgo)
   - Camara: autoexposicion por media geometrica (log) y bloom con el umbral en
     unidades de pantalla. AgX se probo como default y se descarto con medicion
     (lava los colores), ACES sigue por defecto.
+  - Dielectricos: el reparto especular/difuso era una moneda (0,5 fijo) con el
+    difuso pesado por 2; ahora sale de Fresnel contra el albedo, y pdf_bsdf()
+    usa el mismo valor para que el MIS cuadre (recibe el albedo, y el MIS del
+    cielo necesita alb_ant).
+  - Un solo clamp para todo el pixel: ahora la indirecta tiene el suyo
+    (BTR_CLAMP_IND=8), que es donde viven los fireflies de rebotes.
+  - La varianza por pixel se suaviza 3x3 antes del denoiser: donde salia
+    subestimada quedaba una mota sin filtrar.
+  - Any-hit en ocluido(): probado y DESCARTADO, medido 0,0682 contra 0,0653
+    s/spp. Al no poder achicar tmax no poda las cajas de atras.
+  - BTR_K1/BTR_K2: luces por muestra (8/2). Con 2/1 es ~18% mas rapido pero
+    pierde 3% de energia con muchas luces, causa sin determinar.
   - Denoiser guiado por la varianza real del render (L y L^2 en el canal w del
     mismo buffer) y filtrado separado de difusa y especular. La L^2 se acumula
     POR MUESTRA: al principio se elevaba al cuadrado la suma del lote de 4 y el
