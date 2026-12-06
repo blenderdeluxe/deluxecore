@@ -142,6 +142,11 @@ junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
 `BTR_ROUGH_MIN` (0, path simplification), `BTR_JITTER_GAUSS` (1),
 `BTR_EMI_GLOSSY` (0), `BTR_TEX_LOD` (0), `BTR_APERTURA`, `BTR_FOCO`.
 
+**Muestreo de luces**
+`BTR_K1` (8, luces por muestra en el primer rebote), `BTR_K2` (2, en los
+siguientes), `BTR_CLAMP` (64, clamp por muestra de directa+emisión),
+`BTR_CLAMP_IND` (8, clamp de la contribución indirecta).
+
 **Entorno**
 `BTR_ENV_NEE=0` apaga la NEE del entorno (solo BSDF), `BTR_ENV_MAX` (2048 al
 exportar).
@@ -194,6 +199,8 @@ BTR_TONEMAP=lineal BTR_EXPOSURE=1 BTR_DENOISE=0 ./blendtrace_vk escena.btr out.p
 | Coat / sheen vs Cycles | 1,02–1,03 / dentro del 4 % |
 | Ruido a 64 spp en el HDRI | RMSE 5,36 con NEE vs 11,16 sin NEE |
 | Grano del denoiser (backroom, 128 spp) | 0,0358 sin filtro → 0,0250 filtro único → **0,0074** con varianza real + prepaso + FIS (−70 %) |
+| Reparto Fresnel de lóbulos (sin denoise, 128 spp) | 0,03424 → 0,02197 (−36 %) con la media intacta |
+| Clamp de la indirecta en 8 | cuesta 1,2 % de energía y quita los fireflies de rebotes |
 
 Aviso para medir ruido: un RMSE contra una referencia de 1024 spp se satura si la
 referencia todavía tiene grano, y cualquier diferencia de tonemap o de
@@ -205,8 +212,12 @@ autoexposición entre las dos imágenes introduce errores del 60 % que no son bu
   10 M de triángulos y 27 s de carga. La rama `instancing-tlas` quedó abandonada
   (con más de una instancia el rayo golpeaba solo la primera).
 - **Sin MIS para mallas emisivas.** La NEE de triángulos usa peso 1: en un metal
-  pulido que refleja un panel chico queda grano. Falta la pdf de selección de la
-  luz en el punto de impacto.
+  pulido que refleja un panel chico queda grano (se ve en el borde de la esfera
+  del backroom a 128 spp). Falta la pdf de selección de la luz en el punto de
+  impacto, que necesita un mapa triángulo → luz en el SSBO.
+- **`BTR_K2` por debajo de 2 pierde energía** con muchas luces (~3 % medido a
+  512 spp en el backroom): la probabilidad que devuelve el Light BVH no cuadra
+  exactamente con la del estimador. Por eso el default sigue en 8/2.
 - **Motion vector solo de cámara.**
 - **HDRI con sol chico.** La CDF de 64×32 no tiene muestreo jerárquico ni conos:
   un sol concentrado sigue siendo ruidoso.
@@ -232,6 +243,9 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.6 — reparto de lóbulos por Fresnel (sin cambiar la media), clamp separado
+  de la indirecta, varianza suavizada 3×3 y recorrido ordenado del BVH con el
+  tnear en la pila. `BTR_K1`/`BTR_K2` para las luces por muestra.
 - v4.5 — la varianza del denoiser se acumula por muestra (antes elevaba al
   cuadrado la suma del lote y daba un valor constante), el prepaso anti-firefly
   usa un umbral absoluto en lineal (1e-4) y la emisión ya no pasa por el filtro
