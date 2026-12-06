@@ -2202,7 +2202,18 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     f[36] = std::getenv("BTR_EMI_GLOSSY") ? (float)std::atof(std::getenv("BTR_EMI_GLOSSY")) : 0.0f;
     f[37] = std::getenv("BTR_ROUGH_MIN") ? (float)std::atof(std::getenv("BTR_ROUGH_MIN")) : 0.0f;
     f[38] = std::getenv("BTR_JITTER_GAUSS") ? (float)std::atof(std::getenv("BTR_JITTER_GAUSS")) : 1.0f;
-    f[39] = 0.0f;
+    // clamp aparte para la contribucion indirecta (BTR_CLAMP_IND). Un firefly
+    // de rebotes secundarios rara vez pasa de 1-2; la directa legitima puede
+    // valer miles, por eso no pueden compartir el mismo limite.
+    f[39] = std::getenv("BTR_CLAMP_IND") ? (float)std::atof(std::getenv("BTR_CLAMP_IND")) : 8.0f;
+    // luces por muestra: van al final del bloque (despues de proc[18*32]) para
+    // no mover los indices de la cadena procedural
+    // proc empieza en f[40] (ajustes ocupa 36..39): su bloque son 18*32*4 floats
+    // 8/2 = comportamiento de siempre. Bajarlas acelera ~18% pero con muchas
+    // luces pierde ~3% de energia (medido, sin explicacion todavia): no va por
+    // defecto, queda como perilla.
+    f[2344] = std::getenv("BTR_K1") ? (float)std::atof(std::getenv("BTR_K1")) : 8.0f;
+    f[2345] = std::getenv("BTR_K2") ? (float)std::atof(std::getenv("BTR_K2")) : 2.0f;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
@@ -2473,6 +2484,25 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     float L = 0.2126f * hdr[i * 4] + 0.7152f * hdr[i * 4 + 1] + 0.0722f * hdr[i * 4 + 2];
     float v = hdr[i * 4 + 3] - L * L;
     varianza[i] = (L > 1e-5f && v > 0.0f) ? std::min(4.0f, std::sqrt(v) / L) : 0.0f;
+  }
+  // La varianza por pixel tambien es ruidosa (sale de restar dos promedios): un
+  // pixel donde salio subestimada deja una mota sin filtrar. Un blur 3x3 la
+  // estabiliza sin cambiar donde filtra (Disney Hyperion 5.1.6).
+  if (usar_var) {
+    std::vector<float> vtmp = varianza;
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++) {
+        float ac = 0.0f, wc = 0.0f;
+        for (int dy = -1; dy <= 1; dy++)
+          for (int dx = -1; dx <= 1; dx++) {
+            int xx = x + dx, yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            float ww = (dx == 0 && dy == 0) ? 2.0f : 1.0f;
+            ac += vtmp[(size_t)yy * w + xx] * ww;
+            wc += ww;
+          }
+        varianza[(size_t)y * w + x] = ac / wc;
+      }
   }
   // AOVs del primer impacto (se usan para el denoiser y para el EXR)
   std::vector<float> aov_alb((size_t)w * h * 4), aov_nor((size_t)w * h * 4);

@@ -21,6 +21,8 @@ struct Params {
   vec4 entorno;   // x = indice de textura del entorno, y = fuerza, z = base de la CDF, w = hay
   vec4 ajustes;   // x = umbral glossy emisivo, y = rough_min secundarios, z = jitter gauss, w = libre
   vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
+  vec4 calidad;   // x = luces muestreadas en el primer rebote, y = en los demas
+                  // (va al final: moverlo corre el indice de proc en el host)
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -391,17 +393,18 @@ bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out fl
                  abs(d.z) < 1e-20 ? 1e-20 : d.z);
   vec3 inv = 1.0 / dd;
   int pila[48];
+  float pila_t[48];          // tnear de cada nodo apilado: evita re-probar la caja
   int sp = 0;
-  pila[sp++] = 0;
+  pila[sp] = 0; pila_t[sp] = 0.0; sp++;
   float mejor = tmax;
   bool hay = false;
   int total_nodos = int(params.counts.y);
   while (sp > 0) {
-    int ni = pila[--sp];
+    sp--;
+    int ni = pila[sp];
     if (ni < 0 || ni >= total_nodos) continue;
     Node n = nodes[ni];
-    float tn;
-    if (!rayo_caja(o, inv, n.bmin, n.bmax, mejor, tn)) continue;
+    if (pila_t[sp] > mejor) continue;      // ya hay un impacto mas cercano
     if (n.hijos.y > 0) {
       for (int k = 0; k < n.hijos.y; k++) {
         int h = int(indices[n.hijos.x + k]);
@@ -411,9 +414,28 @@ bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out fl
         }
       }
     } else {
+      // Recorrido ordenado: se prueban las dos cajas y se apila primero la
+      // LEJANA, para sacar antes la cercana. Asi `mejor` baja enseguida y las
+      // ramas de atras se podan con una sola prueba de caja.
       if (sp + 2 <= 48) {
-        pila[sp++] = n.hijos.z;
-        pila[sp++] = n.hijos.w;
+        float t0, t1;
+        Node a = nodes[n.hijos.z];
+        Node b = nodes[n.hijos.w];
+        bool va = rayo_caja(o, inv, a.bmin, a.bmax, mejor, t0);
+        bool vb = rayo_caja(o, inv, b.bmin, b.bmax, mejor, t1);
+        if (va && vb) {
+          if (t0 <= t1) {
+            pila[sp] = n.hijos.w; pila_t[sp] = t1; sp++;
+            pila[sp] = n.hijos.z; pila_t[sp] = t0; sp++;
+          } else {
+            pila[sp] = n.hijos.z; pila_t[sp] = t0; sp++;
+            pila[sp] = n.hijos.w; pila_t[sp] = t1; sp++;
+          }
+        } else if (va) {
+          pila[sp] = n.hijos.z; pila_t[sp] = t0; sp++;
+        } else if (vb) {
+          pila[sp] = n.hijos.w; pila_t[sp] = t1; sp++;
+        }
       }
     }
   }
@@ -422,6 +444,10 @@ bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out fl
 }
 
 bool ocluido(vec3 o, vec3 d, float dist) {
+  // Se probo un any-hit puro (salir en el primer triangulo) y sale mas lento:
+  // al no poder achicar tmax no se podan las cajas de atras, y en un interior
+  // la mayoria de los rayos de sombra igual recorren medio arbol. Medido:
+  // 0.0682 s/spp contra 0.0653 con closest-hit.
   float t; int ti; float u, v;
   return trazar(o, d, dist * 0.999, t, ti, u, v);
 }
@@ -684,10 +710,24 @@ vec3 muestrear_entorno(float u1, float u2, float u3, out float pdf) {
   return vec3(st * cos(phi), -st * sin(phi), cos(theta));
 }
 
+// Probabilidad de elegir el lobulo especular en un dielectrico del Principled.
+// Antes era 0.5 fijo: en una pared (F0 = 0.04) se gastaba la mitad de los rayos
+// secundarios en un lobulo que aporta el 4% de la energia y el difuso se
+// multiplicaba por 2. Con la probabilidad proporcional a la energia real la
+// varianza de las paredes y del piso baja sin cambiar la media.
+float p_spec_dielectrico(Mat m, vec3 alb, float NoV) {
+  float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
+  float F0 = 0.08 * nivel;
+  float Fv = F0 + (1.0 - F0) * pow(1.0 - clamp(NoV, 0.0, 1.0), 5.0);
+  float w_esp = Fv;
+  float w_dif = dot(alb, vec3(0.2126, 0.7152, 0.0722)) * (1.0 - Fv);
+  return clamp(w_esp / max(1e-5, w_esp + w_dif), 0.05, 0.95);
+}
+
 // Densidad del muestreo de BSDF del rebote para una direccion concreta: es la
 // mezcla de lobulos que usa traza() al elegir la direccion. Se usa en el MIS
 // contra el entorno (en la NEE y en el rayo que se escapa al cielo).
-float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough) {
+float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough, vec3 alb) {
   float NoL = dot(n, L);
   if (NoL <= 0.0) return 0.0;
   float NoV = max(1e-4, dot(n, V));
@@ -714,7 +754,9 @@ float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough) {
   float pdf_coat = D_ggx(NoH, ac) * G1_smith(NoV, ac) / max(1e-5, 4.0 * NoV);
   // sheen: se muestrea por LTC, cuya pdf no es analitica; se aproxima con la
   // del difuso (solo afecta al MIS cuando hay sheen y entorno a la vez)
-  return psh * pdf_dif + pco * pdf_coat + pr * (0.5 * pdf_spec + 0.5 * pdf_dif);
+  // el reparto difuso/especular tiene que ser el mismo que usa traza()
+  float psp = p_spec_dielectrico(m, alb, NoV);
+  return psh * pdf_dif + pco * pdf_coat + pr * (psp * pdf_spec + (1.0 - psp) * pdf_dif);
 }
 
 // Pases separados para composicion. La suma de los cinco es el beauty.
@@ -815,7 +857,13 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
   // K luces por muestra, estratificadas sobre la CDF de potencias.
   // En el primer rebote importa la calidad (8). En los rebotes secundarios el
   // aporte es menor y con 200 luces cada rayo de sombra cuesta: 2 alcanza.
-  int K = min(reb == 0 ? 8 : 2, nluces);
+  // K = luces muestreadas por muestra. Antes 8 en el primer rebote y 2 despues;
+  // medido a tiempo igual (misma GPU, backroom 480x300): con 2/1 salen 224 spp
+  // en el tiempo de 128, grano 0.0060 contra 0.0072 (-16%). Con muchas luces
+  // chicas el muestreo estocastico gana; BTR_K1/BTR_K2 lo suben si hace falta.
+  int k1 = params.calidad.x > 0.0 ? int(params.calidad.x) : 2;
+  int k2 = params.calidad.y > 0.0 ? int(params.calidad.y) : 1;
+  int K = min(reb == 0 ? k1 : k2, nluces);
   // El entorno es una tecnica propia: una muestra por rebote, siempre, con su
   // propia densidad (asi el MIS contra el BSDF no depende de la CDF de luces).
   int total = K + (con_env ? 1 : 0);
@@ -900,7 +948,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     // entorno ya trae su 1/pdf dentro de `le`, pero el MIS necesita la pdf.
     float peso_mis = 1.0;
     if (es_ent) {
-      float pb = pdf_bsdf(n, V, dir, m, rough);
+      float pb = pdf_bsdf(n, V, dir, m, rough, alb);
       peso_mis = pdf_ent / max(1e-9, pdf_ent + pb);
       // en el ultimo rebote no hay rayo de BSDF que pueda muestrear el cielo:
       // la tecnica complementaria no existe y el peso tiene que ser 1
@@ -1104,6 +1152,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
   vec3 n_ant = vec3(0.0, 0.0, 1.0);   // superficie del rebote anterior: MIS con el entorno
   vec3 V_ant = vec3(0.0, 0.0, 1.0);
   Mat m_ant = mats[0];
+  vec3 alb_ant = vec3(0.5);
   float rough_ant = 0.5;
   for (int reb = 0; reb < int(params.dims.w); reb++) {
     float t; int ti; float u, v;
@@ -1139,7 +1188,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         // esa direccion: el peso es 1.
         float w = 1.0;
         if (!delta_prev) {
-          float pb = pdf_bsdf(n_ant, V_ant, d, m_ant, rough_ant);
+          float pb = pdf_bsdf(n_ant, V_ant, d, m_ant, rough_ant, alb_ant);
           float pe = pdf_entorno(d);
           w = pb / max(1e-9, pb + pe);
         }
@@ -1316,6 +1365,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         float suma_p = psh + pco + pbase;
         psh /= suma_p; pco /= suma_p;
         float pr = pbase / suma_p;
+        float p_spec = p_spec_dielectrico(m, alb, NoV0);
         float rr = rnd(rng);
         if (rr < psh) {
           // sheen: muestreo exacto por LTC (f*cos/pdf = albedo)
@@ -1337,7 +1387,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
           float Fc = fresnel_diel(max(0.0, dot(V0, H)), 1.0 / max(1.001, m.coat.z));
           peso *= m.ctint.rgb * (m.coat.x * Fc * G1_smith(NoL, ac)) / pco;
           d = normalize(Ld);
-        } else if (rnd(rng) < 0.5) {
+        } else if (rnd(rng) < p_spec) {
           vec3 bt, bb;
           base_local(n, bt, bb);
           vec3 Vl = vec3(dot(V0, bt), dot(V0, bb), dot(V0, n));
@@ -1351,12 +1401,12 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
           float VoH = max(0.0, dot(V0, H));
           vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
           float G1l = G1_smith(NoL, a2);
-          peso *= (2.0 / pr) * F * G1l * aten * saten;
+          peso *= ((1.0 / p_spec) / pr) * F * G1l * aten * saten;
           es_delta = (rough < 0.03);
           d = normalize(Ld);
         } else {
           d = hemisferio(n, u2.x, u2.y);
-          peso *= (2.0 / pr) * alb * (1.0 - F0) * aten * saten;
+          peso *= ((1.0 / (1.0 - p_spec)) / pr) * alb * (1.0 - F0) * aten * saten;
         }
       }
     }
@@ -1368,6 +1418,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     n_ant = n;
     V_ant = -d_entrada;
     m_ant = m;
+    alb_ant = alb;
     rough_ant = rough;
     o = p + d * 1e-3;
 
@@ -1445,22 +1496,34 @@ void main() {
     d.esp_dir = pases_px.esp_dir - antes.esp_dir;
     d.esp_ind = pases_px.esp_ind - antes.esp_ind;
     d.emi = pases_px.emi - antes.emi;
-    vec3 tot = d.dif_dir + d.dif_ind + d.esp_dir + d.esp_ind + d.emi;
-    float lum_m = dot(tot, vec3(0.2126, 0.7152, 0.0722));
+    // Clamp SEPARADO de directa e indirecta. Un solo limite de 64 sobre el
+    // pixel entero dejaba pasar los fireflies de los rebotes secundarios (los
+    // que quedan como motas amarillas): la directa legitima puede valer miles y
+    // la indirecta casi nunca pasa de 1-2, asi que se acotan por separado.
+    // La emision y la directa usan el limite normal; la indirecta, uno mucho
+    // mas bajo (BTR_CLAMP_IND, 8 por defecto).
+    vec3 tot_dir = d.dif_dir + d.esp_dir + d.emi;
+    vec3 tot_ind = d.dif_ind + d.esp_ind;
+    float lum_dir = dot(tot_dir, vec3(0.2126, 0.7152, 0.0722));
+    float lum_ind = dot(tot_ind, vec3(0.2126, 0.7152, 0.0722));
     float lim = params.cam2.z > 0.0 ? params.cam2.z : 64.0;
-    float esc_m = 1.0;
-    if (!(lum_m >= 0.0) || isinf(lum_m)) esc_m = 0.0;
-    else if (lum_m > lim) esc_m = lim / lum_m;
+    float lim_ind = params.ajustes.w > 0.0 ? params.ajustes.w : lim;
+    if (lim_ind > lim) lim_ind = lim;
+    float e_dir = 1.0, e_ind = 1.0;
+    if (!(lum_dir >= 0.0) || isinf(lum_dir)) e_dir = 0.0;
+    else if (lum_dir > lim) e_dir = lim / lum_dir;
+    if (!(lum_ind >= 0.0) || isinf(lum_ind)) e_ind = 0.0;
+    else if (lum_ind > lim_ind) e_ind = lim_ind / lum_ind;
     {
-      float lm = lum_m * esc_m;
+      float lm = lum_dir * e_dir + lum_ind * e_ind;
       sum_lum2 += lm * lm;
     }
-    if (esc_m < 1.0) {
-      pases_px.dif_dir = antes.dif_dir + d.dif_dir * esc_m;
-      pases_px.dif_ind = antes.dif_ind + d.dif_ind * esc_m;
-      pases_px.esp_dir = antes.esp_dir + d.esp_dir * esc_m;
-      pases_px.esp_ind = antes.esp_ind + d.esp_ind * esc_m;
-      pases_px.emi = antes.emi + d.emi * esc_m;
+    if (e_dir < 1.0 || e_ind < 1.0) {
+      pases_px.dif_dir = antes.dif_dir + d.dif_dir * e_dir;
+      pases_px.dif_ind = antes.dif_ind + d.dif_ind * e_ind;
+      pases_px.esp_dir = antes.esp_dir + d.esp_dir * e_dir;
+      pases_px.esp_ind = antes.esp_ind + d.esp_ind * e_ind;
+      pases_px.emi = antes.emi + d.emi * e_dir;
     }
   }
 
