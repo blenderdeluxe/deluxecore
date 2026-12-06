@@ -1701,7 +1701,17 @@ void main() {
       float med = dot(acc.xyz, vec3(0.2126, 0.7152, 0.0722)) / n_prev;
       float var = max(0.0, acc.w / n_prev - med * med);
       if (sqrt(var) / max(1e-4, med) < params.calidad.w) {
-        salida[ii] = acc + vec4(acc.xyz / n_prev, med * med);
+        // Un pase son params.dims.z muestras: al no trazarlas hay que sumar la
+        // media tantas veces como muestras se saltan, o el host (que divide por
+        // pasa * por_pasada) deja el pixel cada vez mas oscuro.
+        float pp = float(params.dims.z);
+        salida[ii] = acc + vec4(acc.xyz * (pp / n_prev), pp * med * med);
+        // Los pases tambien: pases_salida guarda la suma de la pasada y su w
+        // sube 1 por PASADA (no por muestra), asi que se replica una pasada.
+        for (int k = 0; k < 5; k++) {
+          vec4 pk = pases_salida[ii * 5 + k];
+          pases_salida[ii * 5 + k] = pk + vec4(pk.rgb / max(1.0, pk.w), 1.0);
+        }
         return;
       }
     }
