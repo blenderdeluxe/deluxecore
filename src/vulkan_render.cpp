@@ -234,11 +234,17 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       if (m.textura < 0 || m.textura >= (int)metas.size()) continue;
       const TexMeta &tm = metas[m.textura];
       if (tm.offset < 0 || tm.w <= 0 || tm.h <= 0) continue;
+      if (tm.tipo == 2) continue;   // HDR: vive en tex_data16, sin alfa
       if ((size_t)tm.offset + (size_t)tm.w * tm.h > s.tex_data.size()) continue;
-      // tex_data guarda los RGBA8 empaquetados dentro de un float por texel
+      // tex_data guarda los RGBA8 empaquetados dentro de un float por texel.
+      // Con texturas grandes no se recorren los 16M de texeles de una 4K: basta
+      // con muestrear 1 de cada 4 (una mascara de corte nunca ocupa un solo
+      // texel) y se corta en el primero que aparezca.
       const uint32_t *emp = (const uint32_t *)(s.tex_data.data() + tm.offset);
+      const long total = (long)tm.w * tm.h;
+      const long paso = total > 1 << 20 ? 4 : 1;
       bool corta = false;
-      for (long k = 0; k < (long)tm.w * tm.h; k++)
+      for (long k = 0; k < total; k += paso)
         if ((emp[k] >> 24) < 250u) { corta = true; break; }
       if (corta) { m.alpha_tex = m.textura; m.alpha_corte = 0.5f; }
     }
