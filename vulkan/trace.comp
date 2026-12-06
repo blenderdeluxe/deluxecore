@@ -688,8 +688,8 @@ vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
 // +X, la fila 0 (abajo) es el nadir, y u = atan2(-y, x)/2pi + 0.5. Verificado
 // contra Cycles con un entorno de cuadrantes: con atan2(y, x) y v = acos(z)/pi
 // el cielo salia espejado y cabeza abajo.
-const int ENV_GW = 64;
-const int ENV_GH = 32;
+const int ENV_GW = 256;
+const int ENV_GH = 128;
 
 bool hay_entorno() { return params.entorno.w > 0.5; }
 

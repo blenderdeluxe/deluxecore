@@ -103,7 +103,7 @@ diámetro angular) y spot (`spot_size`/`spot_blend`); las mallas emisivas se
 muestrean como triángulos (hasta 8192; más que eso y el Light BVH se hace caro).
 El Light BVH agrupa luces por mediana de potencia y lleva un **cono de emisión**
 por nodo para no gastar rayos de sombra en paneles que apuntan al otro lado. El
-entorno HDRI equirect se muestrea por importancia con una CDF 2D de 64×32
+entorno HDRI equirect se muestrea por importancia con una CDF 2D de 256×128
 (luminancia × sin θ) y entra al MIS contra la BSDF.
 
 **Cámara.** Pinhole con jitter de píxel; `BTR_JITTER_GAUSS=1` (por defecto) usa
@@ -239,7 +239,8 @@ autoexposición entre las dos imágenes introduce errores del 60 % que no son bu
   512 spp en el backroom): la probabilidad que devuelve el Light BVH no cuadra
   exactamente con la del estimador. Por eso el default sigue en 8/2.
 - **Motion vector solo de cámara.**
-- **HDRI con sol chico.** La CDF de 64×32 no tiene muestreo jerárquico ni conos:
+- **HDRI con sol muy chico.** La CDF de 256×128 (celda de 1,4°) sigue sin
+  muestreo jerárquico ni conos: un sol más fino que una celda se reparte:
   un sol concentrado sigue siendo ruidoso.
 - **iGPU con 11 storage buffers por stage y sin bindless.** Todo lo que no es
   textura va en un único SSBO y los ocho samplers son un `switch` constante.
@@ -263,6 +264,9 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.10 — CDF del entorno a 256×128 (antes 64×32): un sol de 1° ya no se
+  reparte dentro de una celda. Escena `sol.blend`, 64 spp: grano 0,1257 →
+  0,1203 (−4,3 %) por 128 KB más de buffer.
 - v4.9 — luces de Blender completas: área con las cuatro formas y `spread`,
   spot con borde suave, radio en las de punto y ángulo en el sol (`.btr` BTRB).
 - v4.8 — guía de profundidad en el denoiser: dos superficies paralelas a

@@ -2026,7 +2026,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       }
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    const int GW = 64, GH = 32;
+    const int GW = 256, GH = 128;
     cdf_entorno.assign((size_t)GW * GH, 0.0f);
     double total = 0.0, suma_sin = 0.0;
     for (int cy = 0; cy < GH; cy++) {
@@ -2066,8 +2066,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     if (nee_entorno) {
       // la luz NO entra en s.lights: el shader la muestrea como tecnica propia
       // (una direccion por rebote), asi el MIS no depende de la CDF de luces
-      std::printf("Entorno: %dx%d (tipo %d), lum media %.4f, NEE por importancia 64x32\n",
-                  em.w, em.h, em.tipo, lum_media);
+      std::printf("Entorno: %dx%d (tipo %d), lum media %.4f, NEE por importancia %dx%d\n",
+                  em.w, em.h, em.tipo, lum_media, GW, GH);
     } else {
       std::printf("Entorno: %dx%d (tipo %d), lum media %.4f, sin NEE (solo BSDF)\n",
                   em.w, em.h, em.tipo, lum_media);
