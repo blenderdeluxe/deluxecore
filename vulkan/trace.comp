@@ -1063,6 +1063,16 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
       if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
+        // DEPURACION (BTR_EMI_GLOSSY en 0.0005..0.01 y BTR_AOV_INTERVALO
+        // enorme para que el AOV no pise): p_sel del recorrido en vivo y la
+        // reconstruida con pdf_luz_bvh() para ESA MISMA luz, crudas en el
+        // buffer de posiciones (sin pases, sin exposicion, sin clamp).
+        float rec = pdf_luz_bvh(p, n, uint(L.color.w), uint(L.dir.w));
+        int ip = px.y * int(params.dims.x) + px.x;
+        posicion[ip] = vec4(p_sel, rec, 1e9, 1.0);
+        continue;
+      }
+      if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
         // DEPURACION: la ruta de ESTA luz viaja en su registro, asi que se
         // recomprueba la pdf sin arrastrar nada entre rebotes. Si la
         // reconstruccion esta bien, el cociente da 1.

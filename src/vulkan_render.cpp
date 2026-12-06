@@ -2661,6 +2661,26 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   }
   std::vector<float> aov_pos((size_t)w * h * 4);
   std::memcpy(aov_pos.data(), b_pos.map, aov_pos.size() * sizeof(float));
+  {
+    const char *dbg = std::getenv("BTR_EMI_GLOSSY");
+    if (dbg && std::atof(dbg) > 0.0005 && std::atof(dbg) < 0.01) {
+      // ratio p_sel/pdf_luz_bvh() del mismo muestreo, leido del buffer de
+      // posiciones (crudo: ni pases, ni exposicion, ni clamp de fireflies)
+      std::vector<float> v;
+      for (size_t i = 0; i < (size_t)w * h; i++)
+        if (aov_pos[i * 4 + 2] > 1e6f && aov_pos[i * 4 + 1] > 0.0f)
+          v.push_back(aov_pos[i * 4] / aov_pos[i * 4 + 1]);
+      double s = 0.0;
+      for (float x : v) s += x;
+      float mediana = 0.0f;
+      if (!v.empty()) {
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        mediana = v[v.size() / 2];
+      }
+      std::printf("DEBUG MIS: %zu px  ratio media %.3f  mediana %.3f\n",
+                  v.size(), v.empty() ? 0.0 : s / (double)v.size(), mediana);
+    }
+  }
   std::vector<float> aov_pases((size_t)w * h * 5 * 4);
   std::memcpy(aov_pases.data(), b_pases.map, aov_pases.size() * sizeof(float));
   for (auto &v : aov_pases) v *= inv;   // mismo promedio que el beauty
