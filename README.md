@@ -239,6 +239,12 @@ autoexposición entre las dos imágenes introduce errores del 60 % que no son bu
   512 spp en el backroom): la probabilidad que devuelve el Light BVH no cuadra
   exactamente con la del estimador. Por eso el default sigue en 8/2.
 - **Motion vector solo de cámara.**
+- **`BTR_EMI_GLOSSY` no conviene subirlo.** El txt de mejoras proponía 0,35
+  para las mallas emisivas; medido en backroom a 128 spp con el denoiser, el
+  default 0 (NEE del emisivo en todos los rebotes y el BSDF solo para los
+  caminos delta) da grano 0,00724, mientras que 0,25 da 0,02863 y 0,35 da
+  0,03077 — cuatro veces más ruido a cambio de 0,3 % de energía. El umbral
+  existe solo para depurar.
 - **HDRI con sol muy chico.** La CDF de 256×128 (celda de 1,4°) sigue sin
   muestreo jerárquico ni conos: un sol más fino que una celda se reparte:
   un sol concentrado sigue siendo ruidoso.
@@ -264,6 +270,10 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.11 — barrido de `BTR_EMI_GLOSSY` (0, 0,25, 0,35, 0,5): el default 0 es
+  el más limpio por 4×; el umbral del txt empeora. MIS de emisivos sigue
+  abierto: con los pesos puestos la energía sube +25 % aunque la pdf de los dos
+  lados coincide.
 - v4.10 — CDF del entorno a 256×128 (antes 64×32): un sol de 1° ya no se
   reparte dentro de una celda. Escena `sol.blend`, 64 spp: grano 0,1257 →
   0,1203 (−4,3 %) por 128 KB más de buffer.
