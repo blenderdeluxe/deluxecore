@@ -1027,6 +1027,16 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       if (cos_l <= 0.0) continue;
       area_luz = area_t;
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
+      // BTR_DEBUG_MIS: en vez de luz, las dos densidades de la MIS del emisivo
+      // (R = 0.5+log2(pdf_nee)/12, G = 0.5+log2(pdf_bsdf)/12). Sirve para ver
+      // si el desbalance del MIS viene de este lado o del impacto.
+      if (extra[2347] > 0.5) {
+        float pdf_nee_d = p_sel * float(K) * (dist * dist) / max(1e-9, area_t * cos_l);
+        float pb_d = pdf_bsdf(n, V, dir, m, rough, alb);
+        acum += vec3(0.5 + log2(max(1e-9, pdf_nee_d)) / 12.0,
+                     0.5 + log2(max(1e-9, pb_d)) / 12.0, 0.0);
+        continue;
+      }
     } else if (L.props.w < 4.5) {    // spot: punto con cono
       vec3 dq = L.pos.xyz - p;
       dist = length(dq);

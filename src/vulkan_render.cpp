@@ -2248,6 +2248,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // de rebotes secundarios rara vez pasa de 1-2; la directa legitima puede
     // valer miles, por eso no pueden compartir el mismo limite.
     f[39] = std::getenv("BTR_CLAMP_IND") ? (float)std::atof(std::getenv("BTR_CLAMP_IND")) : 8.0f;
+    // BTR_DEBUG_MIS=1: el pase `emi` sale con las pdf del MIS en lugar de luz
+    // (R = 0.5+log2(pdf_nee)/12, G = 0.5+log2(pdf_bsdf)/12, B = peso). Sirve
+    // para ver de que lado del MIS esta el desbalance; no es una imagen.
+    if (std::getenv("BTR_DEBUG_MIS")) f[2347] = 1.0f;
     // luces por muestra: van al final del bloque (despues de proc[18*32]) para
     // no mover los indices de la cadena procedural
     // proc empieza en f[40] (ajustes ocupa 36..39): su bloque son 18*32*4 floats
