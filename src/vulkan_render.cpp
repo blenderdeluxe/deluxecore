@@ -2658,6 +2658,13 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       float l = std::sqrt(nx * nx + ny * ny + nz * nz);
       if (l > 1e-6f) { aov_nor[k * 4] = nx / l; aov_nor[k * 4 + 1] = ny / l; aov_nor[k * 4 + 2] = nz / l; }
     }
+    // El denoiser de GPU lee los mismos buffers, no las copias de CPU. Si no se
+    // devuelven promediados: nor[] llega con longitud ~veces, asi que el filtro
+    // de bordes por normal (dot < 0.9) nunca dispara, y alb[] llega multiplicado
+    // por veces, asi que da > 0.20 rechaza casi todos los vecinos y queda grano
+    // justo en las superficies con textura.
+    std::memcpy(b_alb.map, aov_alb.data(), aov_alb.size() * sizeof(float));
+    std::memcpy(b_nor.map, aov_nor.data(), aov_nor.size() * sizeof(float));
   }
   std::vector<float> aov_pos((size_t)w * h * 4);
   std::memcpy(aov_pos.data(), b_pos.map, aov_pos.size() * sizeof(float));

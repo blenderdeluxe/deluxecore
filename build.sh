@@ -36,7 +36,8 @@ print("denoise_spv.h:", n, "bytes")
 EOF
 
 g++ -O2 -std=c++17 src/vulkan_render.cpp \
-    -I"$VKINC" -I"$IMATH" \
-    -l:libvulkan.so.1 -l:libOpenEXR-3_1.so.30 -l:libImath-3_1.so.29 -lz \
+    -I"$VKINC" -I"$IMATH" ${EXTRA_INC:-} \
+    -l:libvulkan.so.1 -l:libOpenEXR-3_1.so.30 -l:libImath-3_1.so.29 \
+    -l:libIex-3_1.so.30 -l:libIlmThread-3_1.so.30 -lz \
     -o blendtrace_vk
 echo "ok: ./blendtrace_vk"
