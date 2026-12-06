@@ -243,6 +243,10 @@ YA CORREGIDO EN ESTA VERSION (no reportar como hallazgo)
     subestimada quedaba una mota sin filtrar.
   - Any-hit en ocluido(): probado y DESCARTADO, medido 0,0682 contra 0,0653
     s/spp. Al no poder achicar tmax no poda las cajas de atras.
+  - Luces (BTRB): area con 4 formas y spread, spot con spot_blend, radio en las
+    de punto y angulo en el sol. El spread se normaliza por pi*sin^2(theta_c)
+    con el perfil cos aparte: con 1/(1-cos) salia 7,7% oscuro. Validado contra
+    Cycles en Standard: +0,9% de media.
   - BTR_K1/BTR_K2: luces por muestra (8/2). Con 2/1 es ~18% mas rapido pero
     pierde 3% de energia con muchas luces, causa sin determinar.
   - Denoiser guiado por la varianza real del render (L y L^2 en el canal w del

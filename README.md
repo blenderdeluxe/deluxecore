@@ -81,7 +81,11 @@ Binario little-endian escrito por `tools/exportar_btr.py`. Cabecera `BTRA`
    o 4 medios float por texel en las HDR.
 6. **mallas** — vértices con normal, triángulos con índice de material y la lista
    de matrices de instancia.
-7. **luces** — área, punto, sol y mallas emisivas, con potencia para la CDF.
+7. **luces** — desde BTRB cada luz ocupa 20 floats: `tipo`, posición, dirección,
+   color, potencia, `size_x`, `size_y`, `spread`, eje X local, `spot_size`,
+   `spot_blend`, radio de sombra suave y forma (0 cuadrado, 1 rectángulo,
+   2 disco, 3 elipse). El lector acepta BTR5..BTRB; en los archivos viejos las
+   áreas se muestrean como disco de diámetro `size`.
 
 ## Qué hace el motor
 
@@ -92,7 +96,10 @@ especular dieléctrico, coat (con su propia rugosidad e IOR), sheen por LTC
 un subsurface aproximado por transmisión difusa. Las texturas procedurales de
 Blender se hornean a imagen en el exportador.
 
-**Luces y muestreo.** NEE para luces de área, punto y sol; las mallas emisivas se
+**Luces y muestreo.** NEE para luces de área (cuadrado, rectángulo, disco y
+elipse, con el eje X del objeto y el recorte por `spread` normalizado por
+π·sin²θ), punto (con `shadow_soft_size` para sombras suaves), sol (con su
+diámetro angular) y spot (`spot_size`/`spot_blend`); las mallas emisivas se
 muestrean como triángulos (hasta 8192; más que eso y el Light BVH se hace caro).
 El Light BVH agrupa luces por mediana de potencia y lleva un **cono de emisión**
 por nodo para no gastar rayos de sombra en paneles que apuntan al otro lado. El
@@ -211,6 +218,7 @@ BTR_TONEMAP=lineal BTR_EXPOSURE=1 BTR_DENOISE=0 ./blendtrace_vk escena.btr out.p
 | Grano del denoiser (backroom, 128 spp) | 0,0358 sin filtro → 0,0250 filtro único → **0,0074** con varianza real + prepaso + FIS (−70 %) |
 | Reparto Fresnel de lóbulos (sin denoise, 128 spp) | 0,03424 → 0,02197 (−36 %) con la media intacta |
 | Clamp de la indirecta en 8 | cuesta 1,2 % de energía y quita los fireflies de rebotes |
+| Luces completas (escena `luces`) vs Cycles | +0,9 % de media (rectángulo con spread 60°, disco, spot con `blend` 0,35 y punto con radio 0,4) |
 
 Aviso para medir ruido: un RMSE contra una referencia de 1024 spp se satura si la
 referencia todavía tiene grano, y cualquier diferencia de tonemap o de
@@ -255,6 +263,8 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.9 — luces de Blender completas: área con las cuatro formas y `spread`,
+  spot con borde suave, radio en las de punto y ángulo en el sol (`.btr` BTRB).
 - v4.8 — guía de profundidad en el denoiser: dos superficies paralelas a
   distinta distancia ya no se mezclan.
 - v4.7 — el `aov()` aplica el normal map (el pase `normal`, el `ao` y la guía
