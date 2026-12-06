@@ -2681,7 +2681,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         // de albedo (el reflejo no se modula por el color base, ahi solo manda
         // la normal). Con 2 el grano especular sobrevivia; 3 con el prepaso
         // arreglado limpia sin borrar el reflejo.
-        int it_esp = std::max(2, (int)(iters_dn * 0.6f));
+        int it_esp = std::max(2, (int)(iters_dn * 1.0f));
         // La varianza pesa igual en los dos pases: se probo 0.35 en el
         // especular para "cuidar el reflejo" y solo dejaba motas sueltas.
         const float peso_var_esp = 1.0f;

@@ -270,6 +270,11 @@ escenas/                escenas de prueba en .blend
 
 ## Historial corto
 
+- v4.12 — el pase especular del denoiser usa las mismas 5 iteraciones que el
+  difuso (antes 3). Escena backroom 128 spp: grano 0,00724 → 0,00686 (4 it.) →
+  0,00666 (5 it.), media −0,3 %, denoise 41,9 → 49,3 ms. Se corta en 5 y no se
+  sube más porque `grano` no mide nitidez: más iteraciones siempre bajan la
+  métrica aunque el reflejo se ablande.
 - v4.11 — barrido de `BTR_EMI_GLOSSY` (0, 0,25, 0,35, 0,5): el default 0 es
   el más limpio por 4×; el umbral del txt empeora. MIS de emisivos sigue
   abierto: con los pesos puestos la energía sube +25 % aunque la pdf de los dos
