@@ -33,6 +33,13 @@ por material y se aplica en la GPU (también a los gradientes del mipmap). Un
 árbol que no encaje en esos casos informa un error en vez de exportar cualquier
 cosa.
 
+La cadena procedural que corre en la GPU admite **Object y Generated por
+objeto**: el motor guarda, por triángulo, el índice de la instancia, y una tabla
+con su matriz mundo→objeto y su caja local. Así dos objetos que comparten
+material y están rotados o separados reciben cada uno su propia coordenada, como
+en Blender, en vez de compartir la caja del material. `BTR_SIN_OBJETOS=1` apaga
+la tabla para comparar contra el comportamiento anterior.
+
 El World usa su salida activa. Un HDRI equirectangular directo se exporta sin
 horneado; Nishita, Mapping y otros árboles de World se evalúan con Cycles en una
 escena vacía y un proceso aislado, generando un mapa HDR que ilumina el trazador

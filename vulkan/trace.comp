@@ -307,7 +307,27 @@ vec3 bru_rampa(int m, int n, float f, int modo, int colmodo, int hue) {
   return mezcla_color(c0, c1, t, colmodo, hue);
 }
 
-vec3 evaluar_proc(int m, vec2 uv, vec3 pw) {
+// Tabla de objetos dentro del SSBO `extra` (base en params.film.w): 12 floats
+// de world_to_object (3 filas) y la caja local en 12..17. Sin binding nuevo.
+bool caja_objeto(int obj, out vec3 bmin, out vec3 bmax) {
+  int base = int(params.film.w);
+  if (base < 0 || obj < 0) return false;
+  int o = base + obj * 24;
+  bmin = vec3(extra[o + 12], extra[o + 13], extra[o + 14]);
+  bmax = vec3(extra[o + 15], extra[o + 16], extra[o + 17]);
+  return true;
+}
+
+vec3 punto_objeto(int obj, vec3 pw) {
+  int base = int(params.film.w);
+  if (base < 0 || obj < 0) return pw;
+  int o = base + obj * 24;
+  return vec3(dot(vec3(extra[o + 0], extra[o + 1], extra[o + 2]), pw) + extra[o + 3],
+              dot(vec3(extra[o + 4], extra[o + 5], extra[o + 6]), pw) + extra[o + 7],
+              dot(vec3(extra[o + 8], extra[o + 9], extra[o + 10]), pw) + extra[o + 11]);
+}
+
+vec3 evaluar_proc(int m, vec2 uv, vec3 pw, int obj) {
   if (m < 0 || m >= 32 || pf(m, 0) < 0.5) return vec3(-1.0);
   int coord = int(pf(m, 1));
   int npar = int(pf(m, 2));
@@ -316,12 +336,19 @@ vec3 evaluar_proc(int m, vec2 uv, vec3 pw) {
   if (coord == 0) {
     p = vec3(uv, 0.0);
   } else if (coord == 2) {
-    p = pw;
+    // Object: posicion en espacio del objeto (antes era la de mundo)
+    p = punto_objeto(obj, pw);
   } else {
-    vec3 bmin = vec3(pf(m, 64), pf(m, 65), pf(m, 66));
-    vec3 bmax = vec3(pf(m, 68), pf(m, 69), pf(m, 70));
+    // Generated: 0..1 dentro de la caja LOCAL del objeto; si no hay tabla de
+    // objetos se cae a la caja por material de siempre.
+    vec3 bmin, bmax;
+    vec3 po = punto_objeto(obj, pw);
+    if (!caja_objeto(obj, bmin, bmax)) {
+      bmin = vec3(pf(m, 64), pf(m, 65), pf(m, 66));
+      bmax = vec3(pf(m, 68), pf(m, 69), pf(m, 70));
+    }
     vec3 d = bmax - bmin;
-    p = (pw - bmin) / mix(vec3(1.0), d, step(vec3(1e-6), abs(d)));
+    p = (po - bmin) / mix(vec3(1.0), d, step(vec3(1e-6), abs(d)));
   }
   // Mapping: (p - loc) rotado y dividido por scale
   p -= vec3(pf(m, 4), pf(m, 5), pf(m, 6));
@@ -705,7 +732,7 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   gradientes_uv(tr, tt, d, n_geo, gu, gv);
   gu *= m.uvx.xy; gv *= m.uvx.xy;
   vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
-  vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt);
+  vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt, int(tr.uv1.z));
   if (proc.x >= 0.0) base = proc;
   // Vidrio liso: el G-buffer guarda el albedo del objeto que se ve a traves
   // (un rebote refractado). Sin esto el denoiser ve una esfera plana y borra
@@ -726,7 +753,7 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
         gradientes_uv(tr2, t2, rr, normal_tri(tr2, u2, v2), g2u, g2v);
         g2u *= m2.uvx.xy; g2v *= m2.uvx.xy;
         vec3 b2 = m2.base.rgb * muestrear_textura(int(m2.tex.x), uv2, g2u, g2v);
-        vec3 p2 = evaluar_proc(int(tr2.md.x), uv2, o + d * tt + rr * t2);
+        vec3 p2 = evaluar_proc(int(tr2.md.x), uv2, o + d * tt + rr * t2, int(tr2.uv1.z));
         base = (p2.x >= 0.0) ? p2 : b2;
       }
     }
@@ -1627,7 +1654,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
     }
     vec2 uv_t = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
-    vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p);
+    vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p, int(tr.uv1.z));
     if (proc.x >= 0.0) alb = proc;
     float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
     float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t, gu, gv).r : m.props.x;

@@ -71,10 +71,20 @@ struct Material {
 
 struct TexMeta { int w = 0, h = 0, offset = 0, tipo = 0; };   // tipo: 0 color sRGB, 1 dato
 
+// Transformacion inversa y caja de un objeto/instancia. Permite que las
+// coordenadas Object y Generated sean por objeto (con dos objetos que comparten
+// material y rotan, la posicion en mundo no sirve como coordenada local).
+struct ObjXform {
+  float w2o[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};  // 3 filas (xyz + t)
+  float bmin[3] = {0, 0, 0};
+  float bmax[3] = {1, 1, 1};
+};
+
 struct Tri {
   Vec3 a, b, c, na, nb, nc;
   Vec2 ua, ub, uc;
   int mat = 0;
+  int obj = -1;   // indice en Scene::objetos
 };
 
 struct Light {
@@ -107,6 +117,7 @@ struct Scene {
   float cam_apertura = 0.0f;   // radio del diafragma en metros (BTR8)
   float cam_foco = 5.0f;       // distancia de foco en metros (BTR8)
   std::vector<Tri> tris;
+  std::vector<ObjXform> objetos;
   std::vector<Light> lights;
   std::vector<float> tex_data;          // BTR5/6: RGBA8 empaquetado en 1 float
   std::vector<uint16_t> tex_data16;     // BTR9: tipos HDR, 4 medios float por texel
@@ -316,6 +327,16 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       if (std::fread(mats.data(), 4, mats.size(), f) != mats.size()) break;
     }
 
+    // caja de la malla en espacio local (la usan Generated y el Object ID)
+    float lmin[3] = {1e30f, 1e30f, 1e30f}, lmax[3] = {-1e30f, -1e30f, -1e30f};
+    for (uint32_t i = 0; i < nv; i++) {
+      const Vec3 &q = p[i];
+      lmin[0] = std::min(lmin[0], q.x); lmax[0] = std::max(lmax[0], q.x);
+      lmin[1] = std::min(lmin[1], q.y); lmax[1] = std::max(lmax[1], q.y);
+      lmin[2] = std::min(lmin[2], q.z); lmax[2] = std::max(lmax[2], q.z);
+    }
+    if (nv == 0) { lmin[0] = lmin[1] = lmin[2] = 0; lmax[0] = lmax[1] = lmax[2] = 1; }
+
     for (uint32_t ins = 0; ins < ninst; ins++) {
       float M[16];
       if (ninst == 1 && mats.empty()) {
@@ -328,6 +349,34 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
                     M[4] * q.x + M[5] * q.y + M[6] * q.z + M[7],
                     M[8] * q.x + M[9] * q.y + M[10] * q.z + M[11]);
       };
+      // Objeto de esta instancia: inversa afin 3x4 + caja local.
+      ObjXform obj;
+      {
+        double a00 = M[0], a01 = M[1], a02 = M[2];
+        double a10 = M[4], a11 = M[5], a12 = M[6];
+        double a20 = M[8], a21 = M[9], a22 = M[10];
+        double det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) +
+                     a02 * (a10 * a21 - a11 * a20);
+        if (std::fabs(det) > 1e-12) {
+          double id = 1.0 / det;
+          double i00 = (a11 * a22 - a12 * a21) * id, i01 = (a02 * a21 - a01 * a22) * id,
+                 i02 = (a01 * a12 - a02 * a11) * id;
+          double i10 = (a12 * a20 - a10 * a22) * id, i11 = (a00 * a22 - a02 * a20) * id,
+                 i12 = (a02 * a10 - a00 * a12) * id;
+          double i20 = (a10 * a21 - a11 * a20) * id, i21 = (a01 * a20 - a00 * a21) * id,
+                 i22 = (a00 * a11 - a01 * a10) * id;
+          double t0 = M[3], t1 = M[7], t2 = M[11];
+          obj.w2o[0] = (float)i00; obj.w2o[1] = (float)i01; obj.w2o[2] = (float)i02;
+          obj.w2o[3] = (float)-(i00 * t0 + i01 * t1 + i02 * t2);
+          obj.w2o[4] = (float)i10; obj.w2o[5] = (float)i11; obj.w2o[6] = (float)i12;
+          obj.w2o[7] = (float)-(i10 * t0 + i11 * t1 + i12 * t2);
+          obj.w2o[8] = (float)i20; obj.w2o[9] = (float)i21; obj.w2o[10] = (float)i22;
+          obj.w2o[11] = (float)-(i20 * t0 + i21 * t1 + i22 * t2);
+        }
+        for (int k = 0; k < 3; k++) { obj.bmin[k] = lmin[k]; obj.bmax[k] = lmax[k]; }
+      }
+      const int idx_obj = (int)s.objetos.size();
+      s.objetos.push_back(obj);
       auto xfn = [&](const Vec3 &q) {
         Vec3 r(M[0] * q.x + M[1] * q.y + M[2] * q.z,
                M[4] * q.x + M[5] * q.y + M[6] * q.z,
@@ -343,6 +392,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
         tri.na = xfn(n[tl.a]); tri.nb = xfn(n[tl.b]); tri.nc = xfn(n[tl.c]);
         tri.ua = uv[tl.a]; tri.ub = uv[tl.b]; tri.uc = uv[tl.c];
         tri.mat = (int)tl.mat;
+        tri.obj = idx_obj;
         s.tris.push_back(tri);
       }
     }
@@ -2248,6 +2298,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<BucketTex> buckets;
   std::vector<int> bucket_de, capa_de;
   int base_entorno = -1;   // base de la CDF del entorno dentro de `extra`
+  int base_objetos = -1;   // base de la tabla de objetos dentro de `extra`
   if (!crear_texturas_vk(c, s, buckets, bucket_de, capa_de)) return false;
   {
     size_t texeles = 0;
@@ -2282,7 +2333,33 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       base_entorno = (int)extra.size();
       extra.insert(extra.end(), cdf_entorno.begin(), cdf_entorno.end());
     }
+    // Tabla de objetos (world_to_object + caja local): la usan las coordenadas
+    // Object/Generated por objeto. Su base viaja en params.film.w.
+    // BTR_SIN_OBJETOS=1 apaga la tabla: las coordenadas vuelven a resolverse con
+    // la caja por material (comportamiento anterior). Sirve para el A/B.
+    if (!s.objetos.empty() && !std::getenv("BTR_SIN_OBJETOS")) {
+      base_objetos = (int)extra.size();
+      extra.resize(extra.size() + 24 * s.objetos.size(), 0.0f);
+      for (size_t i = 0; i < s.objetos.size(); i++) {
+        const ObjXform &ob = s.objetos[i];
+        float *o = extra.data() + base_objetos + i * 24;
+        for (int k = 0; k < 12; k++) o[k] = ob.w2o[k];
+        for (int k = 0; k < 3; k++) { o[12 + k] = ob.bmin[k]; o[15 + k] = ob.bmax[k]; }
+      }
+    }
     if (extra.empty()) extra.push_back(0.0f);
+    if (std::getenv("BTR_DEBUG_OBJ")) {
+      std::fprintf(stderr, "[obj] objetos=%zu base=%d extra=%zu\n", s.objetos.size(), base_objetos,
+                   extra.size());
+      for (size_t k = 0; base_objetos >= 0 && k < s.objetos.size(); k++) {
+        const float *o = extra.data() + base_objetos + k * 24;
+        std::fprintf(stderr, "[obj] #%zu w2o %g %g %g %g | caja %g %g %g .. %g %g %g\n", k,
+                     o[0], o[1], o[2], o[3], o[12], o[13], o[14], o[15], o[16], o[17]);
+      }
+      for (size_t i = 0; i < s.tris.size(); i += 12)
+        std::fprintf(stderr, "[obj] tri %zu mat=%d obj=%d a=(%g %g %g)\n", i, s.tris[i].mat,
+                     s.tris[i].obj, s.tris[i].a.x, s.tris[i].a.y, s.tris[i].a.z);
+    }
     if (!crear_buffer(c, sizeof(float) * extra.size(),
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_extra)) return false;
     std::memcpy(b_extra.map, extra.data(), sizeof(float) * extra.size());
@@ -2301,7 +2378,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                      t.nb.x, t.nb.y, t.nb.z, 0, t.nc.x, t.nc.y, t.nc.z, 0,
                      0, 0, 0, 0,
                      t.ua.x, t.ua.y, t.ub.x, t.ub.y,
-                     t.uc.x, t.uc.y, 0, 0};
+                     t.uc.x, t.uc.y, (float)t.obj, 0};
       for (int k = 0; k < 36; k++) p[i * 36 + k] = v[k];
       ((uint32_t *)p)[i * 36 + 24] = (uint32_t)t.mat;
       ((uint32_t *)p)[i * 36 + 25] = 0;
@@ -2416,6 +2493,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     p[2348] = g_seed;
     p[2349] = s.transparent ? 1u : 0u;
     p[2350] = 0;
+    p[2351] = (uint32_t)base_objetos;   // film.w: base de la tabla de objetos
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
