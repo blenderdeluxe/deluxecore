@@ -2766,6 +2766,14 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // BTR_ADAPT: error relativo por pixel a partir del cual se deja de trazar
     // (0 = apagado). calidad.w va al final del bloque de params.
     if (std::getenv("BTR_ADAPT")) f[2347] = (float)std::atof(std::getenv("BTR_ADAPT"));
+    // Cryptomatte y muestreo adaptativo no se llevan: el pixel que corta antes
+    // deja de acumular ids, y la cobertura (conteo / muestras) saldria por
+    // debajo de 1 en zonas ya convergidas. Con Cryptomatte pedido se apaga el
+    // adaptativo; el coste es tiempo, no correctitud.
+    if ((crypto_obj > 0 || crypto_mat > 0) && f[2347] > 0.0f) {
+      std::fprintf(stderr, "Cryptomatte: muestreo adaptativo desactivado (la cobertura lo necesita)\n");
+      f[2347] = 0.0f;
+    }
     // luces por muestra: van al final del bloque (despues de proc[18*32]) para
     // no mover los indices de la cadena procedural
     // proc empieza en f[40] (ajustes ocupa 36..39): su bloque son 18*32*4 floats
