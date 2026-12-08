@@ -655,6 +655,422 @@ def detectar_procedural(mat, socket="Base Color"):
             "hue_rampa": {"NEAR": 0, "FAR": 1, "CW": 2, "CCW": 3}.get(hue_rampa, 0)}
 
 
+# ---------------------------------------------------------------- VM de nodos
+# Primer tramo de la maquina virtual: SetC, Coord, Mapping, Checker, Ramp, Noise
+# y BW. Cada instruccion son 8 floats: op, dst, s1, s2, s3, const_off, p1, p2.
+VM_MAX_REGS = 16
+VM_OPS = {"SETC": 1, "COORD": 2, "MAPPING": 3, "CHECKER": 4, "RAMP": 5,
+          "NOISE": 6, "BW": 7, "MATH": 8, "VECT": 9, "MAPR": 10, "CLAMP": 11,
+          "SEPA": 12, "COMB": 13, "GEOM": 19, "MIXC": 20, "HSV": 21,
+          "INVERT": 22, "GRAD": 23, "WAVE": 24, "VORONOI": 25}
+
+# Operaciones de ShaderNodeMath -> indice del interprete (trace.comp, op 8)
+MATH_OPS = {"ADD": 0, "SUBTRACT": 1, "MULTIPLY": 2, "DIVIDE": 3, "POWER": 4,
+            "LOGARITHM": 5, "SQRT": 6, "ABSOLUTE": 7, "EXPONENT": 8,
+            "MINIMUM": 9, "MAXIMUM": 10, "LESS_THAN": 11, "GREATER_THAN": 12,
+            "SIGN": 13, "ROUND": 14, "FLOOR": 15, "CEIL": 16, "FRACT": 17,
+            "MODULO": 18, "SINE": 19, "COSINE": 20, "TANGENT": 21,
+            "ARCTAN2": 22, "MULTIPLY_ADD": 23}
+# ShaderNodeVectorMath -> indice (trace.comp, op 9)
+VECT_OPS = {"ADD": 0, "SUBTRACT": 1, "MULTIPLY": 2, "DIVIDE": 3, "CROSS_PRODUCT": 4,
+            "PROJECT": 5, "REFLECT": 6, "DOT_PRODUCT": 7, "DISTANCE": 8,
+            "LENGTH": 9, "NORMALIZE": 10, "FLOOR": 11, "CEIL": 12, "ABSOLUTE": 13,
+            "FRACTION": 14, "MINIMUM": 15, "MAXIMUM": 16, "SCALE": 17}
+VM = {}          # nombre de material -> (instr_off, n_instr, out_reg)
+VM_INSTR = []    # floats
+VM_CONST = []    # floats
+
+
+class _VM:
+    def __init__(self):
+        self.instr = []
+        self.consts = []
+        self.n = 0
+
+    def reg(self):
+        r = self.n
+        self.n += 1
+        if self.n > VM_MAX_REGS:
+            raise ValueError("grafo demasiado grande para la VM")
+        return r
+
+    def const(self, vals):
+        off = len(self.consts)
+        self.consts.extend(float(v) for v in vals)
+        return off
+
+    def emit(self, op, dst, s1=-1, s2=-1, s3=-1, coff=-1, p1=0.0, p2=0.0):
+        self.instr.extend([float(VM_OPS[op]), float(dst), float(s1), float(s2),
+                           float(s3), float(coff), float(p1), float(p2)])
+
+
+def _color_socket(sock):
+    if sock is None or sock.is_linked:
+        return None
+    return tuple(sock.default_value[:3])
+
+
+def _sock_valor(sock, defecto=0.0):
+    """Valor escalar de un socket sin enlazar."""
+    if sock is None or sock.is_linked:
+        return float(defecto)
+    v = sock.default_value
+    return float(v[0]) if hasattr(v, "__len__") else float(v)
+
+
+def _compilar_vec(vm, sock):
+    """TexCoord o Mapping -> registro con el vector."""
+    if sock is None or not sock.is_linked:
+        return None
+    nodo = sock.links[0].from_node
+    if nodo.type == "MAPPING":
+        loc = tuple(nodo.inputs["Location"].default_value)
+        rot = tuple(nodo.inputs["Rotation"].default_value)
+        sc = tuple(nodo.inputs["Scale"].default_value)
+        base = _compilar_vector(vm, nodo.inputs["Vector"])
+        if base is None:
+            return None
+        d = vm.reg()
+        vm.emit("MAPPING", d, base, coff=vm.const(list(loc) + list(rot) + list(sc)))
+        return d
+    if nodo.type == "TEX_COORD":
+        if nodo.outputs["Object"].is_linked:
+            modo = 2
+        elif nodo.outputs["UV"].is_linked:
+            modo = 0
+        elif nodo.outputs["Generated"].is_linked:
+            modo = 1
+        else:
+            return None
+        d = vm.reg()
+        vm.emit("COORD", d, p1=modo)
+        return d
+    return None
+
+
+def _const_vec(vm, v):
+    d = vm.reg()
+    vm.emit("SETC", d, coff=vm.const([float(v[0]), float(v[1]), float(v[2])]))
+    return d
+
+
+def _const_scalar(vm, x):
+    return _const_vec(vm, (x, x, x))
+
+
+def _compilar_vector(vm, sock):
+    """Socket de vector -> registro con xyz."""
+    if sock is None:
+        return None
+    if not sock.is_linked:
+        v = sock.default_value
+        if hasattr(v, "__len__"):
+            return _const_vec(vm, v[:3])
+        return _const_scalar(vm, v)
+    nodo = sock.links[0].from_node
+    if nodo.type in ("TEX_COORD", "MAPPING"):
+        return _compilar_vec(vm, sock)
+    if nodo.type == "COMBINE_XYZ":
+        x = _compilar_scalar(vm, nodo.inputs[0])
+        y = _compilar_scalar(vm, nodo.inputs[1])
+        z = _compilar_scalar(vm, nodo.inputs[2])
+        if x is None or y is None or z is None:
+            return None
+        d = vm.reg()
+        vm.emit("COMB", d, x, y, z)
+        return d
+    if nodo.type == "VECT_MATH":
+        op = VECT_OPS.get(nodo.operation)
+        if op is None:
+            return None
+        a = _compilar_vector(vm, nodo.inputs[0])
+        if a is None:
+            return None
+        entradas = [e for e in nodo.inputs if e.enabled]
+        if op == 17:                       # SCALE: segundo socket escalar
+            b = _compilar_scalar(vm, entradas[-1] if entradas else nodo.inputs[1])
+            if b is None:
+                return None
+            d = vm.reg()
+            vm.emit("VECT", d, a, b, coff=vm.const([0.0]), p1=op)
+            return d
+        b = _compilar_vector(vm, nodo.inputs[1])
+        if b is None:
+            return None
+        d = vm.reg()
+        vm.emit("VECT", d, a, b, p1=op)
+        return d
+    if nodo.type == "NEW_GEOMETRY":
+        nombre = sock.name
+        idx = {"Position": 0, "Normal": 1, "Incoming": 2}.get(nombre, 0)
+        d = vm.reg()
+        vm.emit("GEOM", d, p1=idx)
+        return d
+    if nodo.type == "SEPARATE_XYZ":
+        pass
+    return None
+
+
+def _compilar_scalar(vm, sock):
+    """Color o Fac de un nodo -> registro cuyo .x es el escalar."""
+    if sock is None:
+        return None
+    if not sock.is_linked:
+        return _const_scalar(vm, _sock_valor(sock))
+    nodo = sock.links[0].from_node
+    if nodo.type == "TEX_CHECKER":
+        col = _compilar_color(vm, nodo)
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("BW", d, col)
+        return d
+    if nodo.type == "TEX_NOISE":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        d = vm.reg()
+        vm.emit("NOISE", d, vec, coff=vm.const([
+            _sock_valor(nodo.inputs["Scale"], 5.0),
+            _sock_valor(nodo.inputs["Detail"], 2.0),
+            _sock_valor(nodo.inputs["Roughness"], 0.5),
+            _sock_valor(nodo.inputs["Distortion"], 0.0)]))
+        return d
+    if nodo.type == "VALTORGB":
+        fac = _compilar_scalar(vm, nodo.inputs["Fac"])
+        if fac is None:
+            return None
+        col = _rampa(vm, nodo, fac)
+        d = vm.reg()
+        vm.emit("BW", d, col)
+        return d
+    if nodo.type == "MATH":
+        op = MATH_OPS.get(nodo.operation)
+        if op is None:
+            return None
+        a = _compilar_scalar(vm, nodo.inputs[0])
+        b = _compilar_scalar(vm, nodo.inputs[1])
+        if a is None or b is None:
+            return None
+        s3 = -1
+        if op == 23:                       # MULTIPLY_ADD: A*B + C
+            s3 = _compilar_scalar(vm, nodo.inputs[2])
+            if s3 is None:
+                return None
+        usa = bool(getattr(nodo, "use_clamp", False))
+        cm, cmin, cmax = (3, 0.0, 1.0) if usa else (0, 0.0, 0.0)
+        d = vm.reg()
+        vm.emit("MATH", d, a, b, s3, vm.const([0.0, 0.0, cmin, cmax]), p1=op, p2=cm)
+        return d
+    if nodo.type == "MAP_RANGE":
+        for nombre in ("From Min", "From Max", "To Min", "To Max"):
+            e = nodo.inputs.get(nombre)
+            if e is not None and e.is_linked:
+                return None
+        v = _compilar_scalar(vm, nodo.inputs["Value"])
+        if v is None:
+            return None
+        def val(nombre, defec):
+            e = nodo.inputs.get(nombre)
+            return _sock_valor(e, defec) if e is not None else float(defec)
+        d = vm.reg()
+        vm.emit("MAPR", d, v, coff=vm.const([
+            val("From Min", 0.0), val("From Max", 1.0),
+            val("To Min", 0.0), val("To Max", 1.0),
+            1.0 if getattr(nodo, "clamp", True) else 0.0]))
+        return d
+    if nodo.type == "CLAMP":
+        for nombre in ("Min", "Max"):
+            e = nodo.inputs.get(nombre)
+            if e is not None and e.is_linked:
+                return None
+        v = _compilar_scalar(vm, nodo.inputs["Value"])
+        if v is None:
+            return None
+        d = vm.reg()
+        vm.emit("CLAMP", d, v, coff=vm.const([_sock_valor(nodo.inputs["Min"], 0.0),
+                                              _sock_valor(nodo.inputs["Max"], 1.0)]))
+        return d
+    if nodo.type == "SEPARATE_XYZ":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        canal = {"X": 0, "Y": 1, "Z": 2}.get(sock.name, 0)
+        d = vm.reg()
+        vm.emit("SEPA", d, vec, p1=canal)
+        return d
+    if nodo.type in ("HUE_SAT", "INVERT", "TEX_WAVE", "TEX_VORONOI", "TEX_GRADIENT"):
+        col = _compilar_color(vm, nodo)
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("BW", d, col)
+        return d
+    return None
+
+
+def _rampa(vm, nodo, fac):
+    paradas = nodo.color_ramp.elements
+    n = min(8, len(paradas))
+    modo = {"LINEAR": 0, "CONSTANT": 1}.get(getattr(nodo.color_ramp, "interpolation", "LINEAR"), 0)
+    vals = [float(n), float(modo), 0.0, 0.0]
+    for el in list(paradas)[:n]:
+        vals.extend([float(el.position)] + [float(c) for c in el.color[:3]])
+    d = vm.reg()
+    vm.emit("RAMP", d, fac, coff=vm.const(vals))
+    return d
+
+
+MEZCLAS = {"MIX": 0, "ADD": 1, "MULTIPLY": 2, "SCREEN": 3, "OVERLAY": 4,
+           "DIFFERENCE": 5, "DARKEN": 6, "LIGHTEN": 7}
+
+
+def _sock_nodo(nodo, nombre, respaldo=None):
+    """Socket por identificador estable ("A_Color"), con respaldo por nombre."""
+    for e in nodo.inputs:
+        if e.identifier == nombre:
+            return e
+    if respaldo:
+        for e in nodo.inputs:
+            if e.identifier == respaldo:
+                return e
+        return nodo.inputs.get(respaldo)
+    return None
+
+
+def _compilar_color(vm, nodo):
+    if nodo is None:
+        return None
+    if nodo.type == "TEX_CHECKER":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        c1 = _color_socket(nodo.inputs["Color1"]) or (0.0, 0.0, 0.0)
+        c2 = _color_socket(nodo.inputs["Color2"]) or (1.0, 1.0, 1.0)
+        d = vm.reg()
+        vm.emit("CHECKER", d, vec, coff=vm.const(
+            [_sock_valor(nodo.inputs["Scale"], 5.0)] + list(c1) + list(c2)))
+        return d
+    if nodo.type == "VALTORGB":
+        fac = _compilar_scalar(vm, nodo.inputs["Fac"])
+        if fac is None:
+            return None
+        return _rampa(vm, nodo, fac)
+    if nodo.type == "MIX" and getattr(nodo, "data_type", "") == "RGBA":
+        fac = _compilar_scalar(vm, _sock_nodo(nodo, "Factor_Float", "Factor"))
+        a = _compilar_color(vm, _sock_nodo(nodo, "A_Color", "A").links[0].from_node) \
+            if _sock_nodo(nodo, "A_Color", "A").is_linked else \
+            _const_vec(vm, _color_socket(_sock_nodo(nodo, "A_Color", "A")) or (0, 0, 0))
+        b_sock = _sock_nodo(nodo, "B_Color", "B")
+        b = _compilar_color(vm, b_sock.links[0].from_node) if b_sock.is_linked else \
+            _const_vec(vm, _color_socket(b_sock) or (1, 1, 1))
+        if fac is None or a is None or b is None:
+            return None
+        d = vm.reg()
+        vm.emit("MIXC", d, fac, a, b, p1=MEZCLAS.get(getattr(nodo, "blend_type", "MIX"), 0))
+        return d
+    if nodo.type == "HUE_SAT":
+        col = _compilar_color(vm, nodo.inputs["Color"].links[0].from_node) \
+            if nodo.inputs["Color"].is_linked else \
+            _const_vec(vm, _color_socket(nodo.inputs["Color"]) or (1, 1, 1))
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("HSV", d, col, coff=vm.const([
+            _sock_valor(nodo.inputs["Hue"], 0.5) - 0.5,
+            _sock_valor(nodo.inputs["Saturation"], 1.0) - 1.0,
+            _sock_valor(nodo.inputs["Value"], 1.0) - 1.0,
+            _sock_valor(nodo.inputs["Fac"], 1.0)]))
+        return d
+    if nodo.type == "INVERT":
+        col = _compilar_color(vm, nodo.inputs["Color"].links[0].from_node) \
+            if nodo.inputs["Color"].is_linked else \
+            _const_vec(vm, _color_socket(nodo.inputs["Color"]) or (0, 0, 0))
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("INVERT", d, col, coff=vm.const([_sock_valor(nodo.inputs["Fac"], 1.0)]))
+        return d
+    if nodo.type == "TEX_GRADIENT":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        tipo = {"LINEAR": 0, "QUADRATIC": 1, "EASING": 2, "DIAGONAL": 3,
+                "RADIAL": 4, "QUADRATIC_SPHERE": 5, "SPHERICAL": 6}.get(
+            getattr(nodo, "gradient_type", "LINEAR"), 0)
+        d = vm.reg()
+        vm.emit("GRAD", d, vec, p1=tipo)
+        return d
+    if nodo.type == "TEX_WAVE":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        tipo = 1 if getattr(nodo, "wave_type", "BANDS") == "RINGS" else 0
+        d = vm.reg()
+        vm.emit("WAVE", d, vec, coff=vm.const([
+            _sock_valor(nodo.inputs["Scale"], 5.0),
+            _sock_valor(nodo.inputs["Distortion"], 0.0),
+            _sock_valor(nodo.inputs["Detail"], 2.0),
+            _sock_valor(nodo.inputs["Detail Scale"], 1.0),
+            _sock_valor(nodo.inputs["Detail Roughness"], 0.5),
+            _sock_valor(nodo.inputs["Phase Offset"], 0.0)]), p1=tipo)
+        return d
+    if nodo.type == "TEX_VORONOI":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        d = vm.reg()
+        vm.emit("VORONOI", d, vec, coff=vm.const([
+            _sock_valor(nodo.inputs["Scale"], 5.0),
+            _sock_valor(nodo.inputs["Randomness"], 1.0)]))
+        return d
+    if nodo.type in ("TEX_NOISE", "MATH", "MAP_RANGE", "CLAMP"):
+        # nodos escalares usados como color: se replican en rgb
+        return _compilar_scalar(vm, nodo.outputs[0])
+    if nodo.type == "COMBINE_COLOR":
+        r = _compilar_scalar(vm, nodo.inputs[0])
+        g = _compilar_scalar(vm, nodo.inputs[1])
+        b = _compilar_scalar(vm, nodo.inputs[2])
+        if r is None or g is None or b is None:
+            return None
+        d = vm.reg()
+        vm.emit("COMB", d, r, g, b)
+        return d
+    if nodo.type == "RGB":
+        return _const_vec(vm, tuple(nodo.outputs[0].default_value[:3]))
+    return None
+
+
+def compilar_vm(mat):
+    """Bytecode para Base Color, o None si el grafo no entra en este tramo."""
+    global VM_INSTR, VM_CONST
+    b = _principled(mat)
+    if not b:
+        return None
+    ent = b.inputs.get("Base Color")
+    if not ent or not ent.is_linked:
+        return None
+    vm = _VM()
+    try:
+        out = _compilar_color(vm, ent.links[0].from_node)
+    except (ValueError, KeyError, AttributeError):
+        return None
+    if out is None or not vm.instr:
+        return None
+    off = len(VM_INSTR) // 8
+    # Los offsets del pool son relativos a ESTE material; el interprete suma
+    # una sola base para todo el pool, asi que se pasan a absolutos.
+    base_const = len(VM_CONST)
+    for i in range(5, len(vm.instr), 8):
+        if vm.instr[i] >= 0.0:
+            vm.instr[i] += float(base_const)
+    VM_INSTR.extend(vm.instr)
+    VM_CONST.extend(vm.consts)
+    VM[mat.name] = (off, len(vm.instr) // 8, out)
+    print("BTR: vm", mat.name, "instrucciones", len(vm.instr) // 8, "regs", vm.n)
+    return VM[mat.name]
+
+
 def escribir_procedural(f, mat):
     d = PROCEDURALES.get(mat.name) if mat else None
     datos = [0.0] * 72
@@ -816,8 +1232,11 @@ def main():
         bbmax = [1.0, 1.0, 1.0]
 
     forzar = bool(os.environ.get("BTR_FORZAR_BAKE"))
+    if not forzar:
+        for mat in mats:
+            compilar_vm(mat)
     for mat in mats:
-        d = None if forzar else detectar_procedural(mat)
+        d = None if (forzar or mat.name in VM) else detectar_procedural(mat)
         if d:
             b0 = [1e30, 1e30, 1e30]
             b1 = [-1e30, -1e30, -1e30]
@@ -1026,7 +1445,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRE")
+        f.write(b"BTRF")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -1132,10 +1551,13 @@ def main():
             f.write(struct.pack("<3f", *coat_tint))
             f.write(struct.pack("<2f", sheen_w, sheen_rough))
             f.write(struct.pack("<3f", *sheen_tint))
-            # BTRE: UV (4), alpha cutout (indice + corte), fuerza del normal map
+            # BTRF: UV (4), alpha cutout (indice + corte), fuerza del normal map,
+            # y la VM de nodos: offset de instrucciones, cantidad y registro de
+            # salida (0 = el material no usa la VM).
             f.write(struct.pack("<4f", *uvs))
-            f.write(struct.pack("<3f", float(ai), 0.5, float(nfuerza)))
-            f.write(struct.pack("<f", 0.0))
+            f.write(struct.pack("<4f", float(ai), 0.5, float(nfuerza), 0.0))
+            vmo, vmn, vmr = VM.get(mat.name, (0, 0, 0))
+            f.write(struct.pack("<4f", float(vmo), float(vmn), float(vmr), 0.0))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))
@@ -1230,6 +1652,14 @@ def main():
             f.write(struct.pack("<10f", pot, sx, sy, spread, eu[0], eu[1], eu[2],
                                 spot_size, spot_blend, soft))
             f.write(struct.pack("<f", float(forma)))
+
+        # Bloque de la VM de nodos: n_instr (en instrucciones), n_const (floats)
+        # y despues las instrucciones (8 floats cada una) y el pool de constantes.
+        f.write(struct.pack("<2I", len(VM_INSTR) // 8, len(VM_CONST)))
+        for v in VM_INSTR:
+            f.write(struct.pack("<f", v))
+        for v in VM_CONST:
+            f.write(struct.pack("<f", v))
 
     os.replace(temporal, salida)
 

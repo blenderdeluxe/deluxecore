@@ -66,6 +66,8 @@ struct Material {
   float uv_escala_u = 1.0f, uv_escala_v = 1.0f, uv_offset_u = 0.0f, uv_offset_v = 0.0f;
   // BTRE: fuerza del nodo Normal Map (1 = tal cual, 0 = sin relieve)
   float normal_strength = 1.0f;
+  // BTRF: VM de nodos (offset de instrucciones, cantidad y registro de salida)
+  int vm_off = 0, vm_cnt = 0, vm_out = 0;
   float proc[72] = {0};
 };
 
@@ -118,6 +120,7 @@ struct Scene {
   float cam_foco = 5.0f;       // distancia de foco en metros (BTR8)
   std::vector<Tri> tris;
   std::vector<ObjXform> objetos;
+  std::vector<float> vm_instr, vm_const;   // BTRF: bytecode de nodos
   std::vector<Light> lights;
   std::vector<float> tex_data;          // BTR5/6: RGBA8 empaquetado en 1 float
   std::vector<uint16_t> tex_data16;     // BTR9: tipos HDR, 4 medios float por texel
@@ -129,9 +132,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'E') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'F') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTRE=14): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRF=15): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -187,8 +190,10 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     if (magic[3] >= '7' && std::fread(cy, 4, 11, f) != 11) { error = "bloque de materiales truncado"; return false; }
     int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
     // BTRD: transformacion de UV del material + alpha cutout
-    float uvt[8] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f};
-    if (magic[3] >= 'E') {
+    float uvt[12] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (magic[3] >= 'F') {
+      if (std::fread(uvt, 4, 12, f) != 12) { error = "bloque uv truncado"; return false; }
+    } else if (magic[3] >= 'E') {
       if (std::fread(uvt, 4, 8, f) != 8) { error = "bloque uv truncado"; return false; }
     } else if (magic[3] >= 'D') {
       if (std::fread(uvt, 4, 6, f) != 6) { error = "bloque uv truncado"; return false; }
@@ -222,6 +227,11 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].alpha_tex = (int)uvt[4];
     s.mats[i].alpha_corte = uvt[5];
     s.mats[i].normal_strength = (magic[3] >= 'E') ? uvt[6] : 1.0f;
+    if (magic[3] >= 'F') {
+      s.mats[i].vm_off = (int)uvt[8];
+      s.mats[i].vm_cnt = (int)uvt[9];
+      s.mats[i].vm_out = (int)uvt[10];
+    }
   }
 
   // datos procedurales (64 floats por material, BTR5)
@@ -433,6 +443,22 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       L.angle = v[11];
       L.forma = 2;              // antes el area se muestreaba como disco
       L.spread = 3.14159265f;
+    }
+  }
+  if (magic[3] >= 'F') {
+    uint32_t vm_n[2] = {0, 0};
+    if (std::fread(vm_n, 4, 2, f) == 2) {
+      uint32_t n_instr = vm_n[0] * 8, n_const = vm_n[1];
+      if (n_instr < (1u << 22) && n_const < (1u << 22)) {
+        s.vm_instr.resize(n_instr);
+        s.vm_const.resize(n_const);
+        if (n_instr && std::fread(s.vm_instr.data(), 4, n_instr, f) != n_instr) {
+          s.vm_instr.clear(); s.vm_const.clear();
+        }
+        if (n_const && std::fread(s.vm_const.data(), 4, n_const, f) != n_const) {
+          s.vm_instr.clear(); s.vm_const.clear();
+        }
+      }
     }
   }
   std::fclose(f);
@@ -2299,6 +2325,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<int> bucket_de, capa_de;
   int base_entorno = -1;   // base de la CDF del entorno dentro de `extra`
   int base_objetos = -1;   // base de la tabla de objetos dentro de `extra`
+  int base_vm_i = -1, base_vm_c = -1;   // bases del bytecode de la VM
   if (!crear_texturas_vk(c, s, buckets, bucket_de, capa_de)) return false;
   {
     size_t texeles = 0;
@@ -2347,7 +2374,27 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         for (int k = 0; k < 3; k++) { o[12 + k] = ob.bmin[k]; o[15 + k] = ob.bmax[k]; }
       }
     }
+    // VM de nodos: instrucciones (8 floats) y pool de constantes, al final.
+    if (!s.vm_instr.empty()) {
+      base_vm_i = (int)extra.size();
+      extra.insert(extra.end(), s.vm_instr.begin(), s.vm_instr.end());
+      base_vm_c = (int)extra.size();
+      extra.insert(extra.end(), s.vm_const.begin(), s.vm_const.end());
+    }
     if (extra.empty()) extra.push_back(0.0f);
+    if (std::getenv("BTR_DEBUG_VM")) {
+      std::fprintf(stderr, "[vm] base_i=%d base_c=%d instr=%zu const=%zu extra=%zu\n",
+                   base_vm_i, base_vm_c, s.vm_instr.size(), s.vm_const.size(), extra.size());
+      for (size_t i = 0; base_vm_i >= 0 && i + 8 <= s.vm_instr.size(); i += 8)
+        std::fprintf(stderr, "[vm] i%zu: op=%g dst=%g s1=%g s2=%g s3=%g coff=%g\n", i / 8,
+                     s.vm_instr[i], s.vm_instr[i + 1], s.vm_instr[i + 2], s.vm_instr[i + 3],
+                     s.vm_instr[i + 4], s.vm_instr[i + 5]);
+      for (size_t i = 0; i < s.vm_const.size(); i++)
+        std::fprintf(stderr, "[vm] c%zu = %g\n", i, s.vm_const[i]);
+      for (size_t i = 0; i < s.mats.size(); i++)
+        std::fprintf(stderr, "[vm] mat %zu: off=%d cnt=%d out=%d\n", i, s.mats[i].vm_off,
+                     s.mats[i].vm_cnt, s.mats[i].vm_out);
+    }
     if (std::getenv("BTR_DEBUG_OBJ")) {
       std::fprintf(stderr, "[obj] objetos=%zu base=%d extra=%zu\n", s.objetos.size(), base_objetos,
                    extra.size());
@@ -2395,7 +2442,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       float v[52] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
                      m.transmision, m.ior, m.spec_level, 0,
-                     (float)m.textura, 0, 0, 0,
+                     (float)m.textura, (float)m.vm_off, (float)m.vm_cnt, (float)m.vm_out,
                      (float)m.normal_tex, (float)m.alpha_tex, m.alpha_corte, m.normal_strength,
                      (float)m.rough_tex, 0, 0, 0,
                      (float)m.metal_tex, 0, 0, 0,
@@ -2494,6 +2541,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     p[2349] = s.transparent ? 1u : 0u;
     p[2350] = 0;
     p[2351] = (uint32_t)base_objetos;   // film.w: base de la tabla de objetos
+    p[2352] = (uint32_t)base_vm_i;      // vm.x: base de instrucciones
+    p[2353] = (uint32_t)base_vm_c;      // vm.y: base del pool de constantes
+    p[2354] = (uint32_t)((base_vm_i >= 0 && !std::getenv("BTR_VM_OFF")) ? 1 : 0);
+    p[2355] = std::getenv("BTR_VM_DEBUG") ? (uint32_t)std::atoi(std::getenv("BTR_VM_DEBUG")) : 0u;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
