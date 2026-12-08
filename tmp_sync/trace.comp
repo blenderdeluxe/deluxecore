@@ -1,0 +1,1862 @@
+#version 450
+// BlendTrace - path tracer en Vulkan compute
+// BVH, NEE, blue noise para jitter de pixel y direcciones.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
+struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
+struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex;
+             vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; };
+struct Light {
+  vec4 pos;    // xyz pos; w = forma (area) o area (triangulo)
+  vec4 dir;    // xyz direccion; w = size_y (area) o cos_out (spot)
+  vec4 color;  // rgb; w = spread (area) o cos_in (spot)
+  vec4 props;  // x potencia, y size_x/radio, z angulo del sol, w tipo
+  vec4 eje_u;  // xyz eje X local del area; w radio de sombra suave
+};
+struct Params {
+  uvec4 dims;     // w, h, spp, bounces
+  uvec4 counts;   // ntris, nnodes, nlights, pasada (desde 1)
+  vec4 mundo;     // rgb, fuerza
+  vec4 camPos;
+  vec4 camTarget;
+  vec4 camUp;     // xyz up, w = fov
+  vec4 medio;     // sigma_t, albedo, anisotropia, altura de caida (0 = homogeneo)
+  vec4 cam2;      // x = radio de apertura (m), y = foco (m), z = clamp, w = sesgo LOD
+  vec4 entorno;   // x = indice de textura del entorno, y = fuerza, z = base de la CDF, w = hay
+  vec4 ajustes;   // x = umbral glossy emisivo, y = rough_min secundarios, z = jitter gauss, w = libre
+  vec4 proc[18 * 32];  // 18 vec4 por material: cadena procedural
+  vec4 calidad;   // x = luces en el 1er rebote, y = en los demas, z = cada cuantas
+                  // pasadas se muestrea el AOV/AO (va al final: moverlo corre
+                  // el indice de proc en el host)
+  uvec4 film;     // semilla del render, transparente, muestras anteriores, reservado
+};
+
+layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
+layout(std430, binding = 1) readonly buffer Nodes { Node nodes[]; };
+layout(std430, binding = 2) readonly buffer Idx { uint indices[]; };
+layout(std430, binding = 3) readonly buffer Mats { Mat mats[]; };
+layout(std430, binding = 4) readonly buffer Lights { Light lights[]; };
+layout(std430, binding = 5) readonly buffer P { Params params; };
+layout(std430, binding = 6) buffer Out { vec4 salida[]; };
+layout(std430, binding = 7) readonly buffer Blue { uint blue_datos[]; };
+layout(std430, binding = 8) buffer Alb { vec4 albedo[]; };   // acumula por pasada
+layout(std430, binding = 9) buffer Nor { vec4 normal[]; };   // acumula por pasada
+layout(std430, binding = 10) readonly buffer Extra { float extra[]; };
+layout(std430, binding = 11) writeonly buffer Pos { vec4 posicion[]; };
+// 5 pases por pixel: 0 dif_dir, 1 dif_ind, 2 esp_dir, 3 esp_ind, 4 emi
+layout(std430, binding = 12) buffer PasesBuf { vec4 pases_salida[]; };
+// Light BVH: 3 vec4 por nodo -> (mn.xyz, pot), (mx.xyz, _), (izq, der, luz, _)
+// luz >= 0 => hoja con ese indice; luz < 0 => nodo interno.
+layout(std430, binding = 13) readonly buffer LuzNodos { vec4 luz_nodos[]; };
+
+// Texturas como VkImage: una sampler2DArray por "bucket" (mismas w,h,tipo).
+// El indice de bucket es una constante en cada rama del switch, asi que no
+// hace falta indexing dinamico de samplers (extension que la iGPU no da).
+layout(binding = 14) uniform sampler2DArray tex_arr0;
+layout(binding = 15) uniform sampler2DArray tex_arr1;
+layout(binding = 16) uniform sampler2DArray tex_arr2;
+layout(binding = 17) uniform sampler2DArray tex_arr3;
+layout(binding = 18) uniform sampler2DArray tex_arr4;
+layout(binding = 19) uniform sampler2DArray tex_arr5;
+layout(binding = 20) uniform sampler2DArray tex_arr6;
+layout(binding = 21) uniform sampler2DArray tex_arr7;
+
+// elige una luz con probabilidad proporcional a su potencia (CDF en el host)
+float cdf_val(int i) { return extra[i]; }
+
+// ================= ruido procedural compatible con Blender =================
+// Port de source/blender/blenlib/intern/noise.cc (Jenkins hash + Perlin + fBm).
+uint bru_rotl(uint x, uint k) { return (x << k) | (x >> (32u - k)); }
+
+void bru_mixbits(inout uint a, inout uint b, inout uint c) {
+  a -= c; a ^= bru_rotl(c, 4u);  c += b;
+  b -= a; b ^= bru_rotl(a, 6u);  a += c;
+  c -= b; c ^= bru_rotl(b, 8u);  b += a;
+  a -= c; a ^= bru_rotl(c, 16u); c += b;
+  b -= a; b ^= bru_rotl(a, 19u); a += c;
+  c -= b; c ^= bru_rotl(b, 4u);  b += a;
+}
+
+void bru_finalbits(inout uint a, inout uint b, inout uint c) {
+  c ^= b; c -= bru_rotl(b, 14u);
+  a ^= c; a -= bru_rotl(c, 11u);
+  b ^= a; b -= bru_rotl(a, 25u);
+  c ^= b; c -= bru_rotl(b, 16u);
+  a ^= c; a -= bru_rotl(c, 4u);
+  b ^= a; b -= bru_rotl(a, 14u);
+  c ^= b; c -= bru_rotl(b, 24u);
+}
+
+uint bru_hash2(uint kx, uint ky) {
+  uint a = 0xdeadbeefu + (2u << 2u) + 13u;
+  uint b = a, c = a;
+  b += ky; a += kx;
+  bru_finalbits(a, b, c);
+  return c;
+}
+
+uint bru_hash3(ivec3 k) {
+  uint a = 0xdeadbeefu + (3u << 2u) + 13u;
+  uint b = a, c = a;
+  c += uint(k.z); b += uint(k.y); a += uint(k.x);
+  bru_mixbits(a, b, c);
+  bru_finalbits(a, b, c);
+  return c;
+}
+
+float bru_grad(uint h, float x, float y, float z) {
+  h &= 15u;
+  float u = h < 8u ? x : y;
+  float vt = (h == 12u || h == 14u) ? x : z;
+  float v = h < 4u ? y : vt;
+  return ((h & 1u) != 0u ? -u : u) + ((h & 2u) != 0u ? -v : v);
+}
+
+float bru_fade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+
+float bru_perlin(vec3 p) {
+  vec3 fl = floor(p);
+  vec3 fr = p - fl;
+  ivec3 i = ivec3(fl);
+  float u = bru_fade(fr.x), v = bru_fade(fr.y), w = bru_fade(fr.z);
+  float n000 = bru_grad(bru_hash3(i), fr.x, fr.y, fr.z);
+  float n100 = bru_grad(bru_hash3(i + ivec3(1, 0, 0)), fr.x - 1.0, fr.y, fr.z);
+  float n010 = bru_grad(bru_hash3(i + ivec3(0, 1, 0)), fr.x, fr.y - 1.0, fr.z);
+  float n110 = bru_grad(bru_hash3(i + ivec3(1, 1, 0)), fr.x - 1.0, fr.y - 1.0, fr.z);
+  float n001 = bru_grad(bru_hash3(i + ivec3(0, 0, 1)), fr.x, fr.y, fr.z - 1.0);
+  float n101 = bru_grad(bru_hash3(i + ivec3(1, 0, 1)), fr.x - 1.0, fr.y, fr.z - 1.0);
+  float n011 = bru_grad(bru_hash3(i + ivec3(0, 1, 1)), fr.x, fr.y - 1.0, fr.z - 1.0);
+  float n111 = bru_grad(bru_hash3(i + ivec3(1, 1, 1)), fr.x - 1.0, fr.y - 1.0, fr.z - 1.0);
+  float x00 = mix(n000, n100, u), x10 = mix(n010, n110, u);
+  float x01 = mix(n001, n101, u), x11 = mix(n011, n111, u);
+  return mix(mix(x00, x10, v), mix(x01, x11, v), w);
+}
+
+float bru_perlin_signed(vec3 p) {
+  vec3 corr = 0.5 * step(vec3(1000000.0), abs(p));
+  p = mod(p, vec3(100000.0)) + corr;
+  return bru_perlin(p) * 0.9820;
+}
+
+float bru_fbm(vec3 p, float detail, float rough, float lac, bool normalizar) {
+  float fscale = 1.0, amp = 1.0, maxamp = 0.0, sum = 0.0;
+  int n = int(detail);
+  for (int i = 0; i <= n; i++) {
+    sum += bru_perlin_signed(fscale * p) * amp;
+    maxamp += amp;
+    amp *= rough;
+    fscale *= lac;
+  }
+  float rmd = detail - floor(detail);
+  if (rmd != 0.0) {
+    float t = bru_perlin_signed(fscale * p);
+    float s2 = sum + t * amp;
+    return normalizar ? mix(0.5 * sum / maxamp + 0.5, 0.5 * s2 / (maxamp + amp) + 0.5, rmd)
+                      : mix(sum, s2, rmd);
+  }
+  return normalizar ? 0.5 * sum / maxamp + 0.5 : sum;
+}
+
+float bru_offset(int k) {
+  return 100.0 + float(bru_hash2(0u, uint(k))) / 4294967295.0 * 100.0;
+}
+
+vec3 bru_distorsion(vec3 p, float fuerza) {
+  return vec3(bru_perlin_signed(p + vec3(bru_offset(0))),
+              bru_perlin_signed(p + vec3(bru_offset(1))),
+              bru_perlin_signed(p + vec3(bru_offset(2)))) * fuerza;
+}
+
+// ------------------- evaluacion de la cadena de nodos -----------------------
+float pf(int m, int i) {
+  int base = m * 18;
+  vec4 v = params.proc[base + (i >> 2)];
+  return v[i & 3];
+}
+
+vec3 bru_rotar(vec3 p, vec3 r) {
+  float cx = cos(r.x), sx = sin(r.x);
+  p = vec3(p.x, cx * p.y - sx * p.z, sx * p.y + cx * p.z);
+  float cy = cos(r.y), sy = sin(r.y);
+  p = vec3(cy * p.x + sy * p.z, p.y, -sy * p.x + cy * p.z);
+  float cz = cos(r.z), sz = sin(r.z);
+  return vec3(cz * p.x - sz * p.y, sz * p.x + cz * p.y, p.z);
+}
+
+vec3 bru_rampa(int m, int n, float f) {
+  if (n <= 0) return vec3(f);
+  if (f <= pf(m, 24)) return vec3(pf(m, 25), pf(m, 26), pf(m, 27));
+  for (int i = 1; i < n; i++) {
+    int b = 24 + i * 4;
+    float p1 = pf(m, b);
+    if (f <= p1) {
+      int a0 = 24 + (i - 1) * 4;
+      float p0 = pf(m, a0);
+      float t = (p1 - p0) > 1e-6 ? clamp((f - p0) / (p1 - p0), 0.0, 1.0) : 0.0;
+      return mix(vec3(pf(m, a0 + 1), pf(m, a0 + 2), pf(m, a0 + 3)),
+                 vec3(pf(m, b + 1), pf(m, b + 2), pf(m, b + 3)), t);
+    }
+  }
+  int u = 24 + (n - 1) * 4;
+  return vec3(pf(m, u + 1), pf(m, u + 2), pf(m, u + 3));
+}
+
+vec3 evaluar_proc(int m, vec2 uv, vec3 pw) {
+  if (m < 0 || m >= 32 || pf(m, 0) < 0.5) return vec3(-1.0);
+  int coord = int(pf(m, 1));
+  int npar = int(pf(m, 2));
+  int tipo = int(pf(m, 3));
+  vec3 p;
+  if (coord == 0) {
+    p = vec3(uv, 0.0);
+  } else if (coord == 2) {
+    p = pw;
+  } else {
+    vec3 bmin = vec3(pf(m, 64), pf(m, 65), pf(m, 66));
+    vec3 bmax = vec3(pf(m, 68), pf(m, 69), pf(m, 70));
+    vec3 d = bmax - bmin;
+    p = (pw - bmin) / mix(vec3(1.0), d, step(vec3(1e-6), abs(d)));
+  }
+  // Mapping: (p - loc) rotado y dividido por scale
+  p -= vec3(pf(m, 4), pf(m, 5), pf(m, 6));
+  p = bru_rotar(p, vec3(pf(m, 8), pf(m, 9), pf(m, 10)));
+  vec3 sc = vec3(pf(m, 12), pf(m, 13), pf(m, 14));
+  p *= sc;
+
+  p *= pf(m, 16);
+  float dist = pf(m, 19);
+  if (dist != 0.0) p += bru_distorsion(p, dist);
+  float f = bru_fbm(p, pf(m, 17), pf(m, 18), pf(m, 20), true);
+
+  if (tipo == 1) {
+    float fac = (npar > 0) ? bru_rampa(m, npar, f).x : f;
+    return mix(vec3(pf(m, 56), pf(m, 57), pf(m, 58)),
+               vec3(pf(m, 60), pf(m, 61), pf(m, 62)), fac);
+  }
+  return bru_rampa(m, npar, f);
+}
+
+
+// Importancia de un nodo vista desde p: potencia repartida por la distancia al
+// punto mas cercano de la caja, corregida por el cono de emision del nodo y por
+// el coseno contra la normal de la superficie. Las hojas ya no dependen de la
+// posicion: con 200 luces, una luz potente detras de una pared se elegia
+// siempre y solo gastaba rayos de sombra.
+float import_nodo(int n, vec3 p, vec3 nrm) {
+  int i4 = n * 4;
+  vec4 mn = luz_nodos[i4 + 0];
+  vec4 mx = luz_nodos[i4 + 1];
+  // punto mas cercano de la caja: con el centro, una luz grande y cerca parece
+  // mas lejana de lo que esta
+  vec3 q = clamp(p, mn.xyz, mx.xyz);
+  vec3 dv = q - p;
+  float d2 = max(dot(dv, dv), 0.05);
+  float w = mn.w / d2;
+  vec3 c = 0.5 * (mn.xyz + mx.xyz);
+  vec3 dir = normalize(c - p);
+  if (dot(nrm, nrm) > 1e-6) {
+    // cara trasera: casi nunca aporta (0.05 de piso para no anular la pdf)
+    w *= 0.05 + 0.95 * max(0.0, dot(dir, nrm));
+  }
+  float cos_t = mx.w;
+  if (cos_t > -0.999) {
+    // cono de emision: si el nodo apunta para otro lado, no gasta rayo
+    float c1 = dot(-dir, luz_nodos[i4 + 3].xyz);
+    w *= 0.02 + 0.98 * smoothstep(cos_t - 0.15, cos_t + 0.25, c1);
+  }
+  return w;
+}
+
+// Recorre el arbol bajando por el hijo mas importante. La pdf es el producto
+// de las probabilidades de cada decision (importancia compuesta).
+vec3 g_dir_nee = vec3(0.0);   // direccion del ultimo muestreo de NEE
+float g_pb_nee = -1.0;        // su pdf_bsdf, para comparar en el impacto
+
+int elegir_luz_bvh(vec3 p, vec3 nrm, float u, out float pdf) {
+  int n = 0;
+  pdf = 1.0;
+  for (int it = 0; it < 48; it++) {
+    vec4 info = luz_nodos[n * 4 + 2];
+    if (info.z >= 0.0) return int(info.z);
+    int i = int(info.x), d = int(info.y);
+    float pi = import_nodo(i, p, nrm);
+    float pd = import_nodo(d, p, nrm);
+    float tot = pi + pd;
+    float pr = (tot > 1e-12) ? pi / tot : 0.5;
+    pr = clamp(pr, 1e-4, 1.0 - 1e-4);
+    bool izq = (u < pr);
+    pdf *= izq ? pr : (1.0 - pr);
+    u = izq ? (u / pr) : ((u - pr) / (1.0 - pr));
+    n = izq ? i : d;
+  }
+  pdf = 1.0;
+  return 0;
+}
+
+// Probabilidad con la que el Light BVH elige una luz concreta desde (p, nrm),
+// dada la ruta (bitmask) y la profundidad de su hoja. Es el producto de las
+// mismas decisiones que toma elegir_luz_bvh(), asi que sirve como pdf de la NEE
+// para el MIS del impacto en un triangulo emisivo.
+float pdf_luz_bvh(vec3 p, vec3 nrm, uint ruta, uint prof) {
+  int n = 0;
+  float pdf = 1.0;
+  for (uint bit = 0u; bit < prof; bit++) {
+    vec4 info = luz_nodos[n * 4 + 2];
+    if (info.z >= 0.0) break;
+    int i = int(info.x), d = int(info.y);
+    float pi = import_nodo(i, p, nrm);
+    float pd = import_nodo(d, p, nrm);
+    float tot = pi + pd;
+    float pr = clamp((tot > 1e-12) ? pi / tot : 0.5, 1e-4, 1.0 - 1e-4);
+    bool der = ((ruta >> bit) & 1u) != 0u;
+    pdf *= der ? (1.0 - pr) : pr;
+    n = der ? d : i;
+  }
+  return pdf;
+}
+
+int elegir_luz(float u) {
+  int n = int(params.counts.z);
+  int lo = 0, hi = n - 1;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (cdf_val(mid) < u) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+const float PI = 3.14159265359;
+const int BLUE = 64;
+
+// ---------------------------------------------------------------- azar
+uint hash_u(uint x) {
+  x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+  return x;
+}
+float rnd(inout uint s) {
+  s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+  return float(s >> 8) * (1.0 / 16777216.0);
+}
+
+// blue noise: textura 64x64 RGBA, dos muestras 2D por texel
+// Indice de muestra global (pasada*por_pasada + s). Antes se usaba solo el
+// numero de pasada, asi que las 4 muestras de una misma pasada leian el mismo
+// numero aleatorio y la estratificacion se desperdiciaba.
+int g_muestra = 0;
+
+vec2 bn(ivec2 px, int canal, int rebote) {
+  uint scramble = hash_u(params.film.x ^ uint(canal * 131 + rebote * 719));
+  ivec2 c = ivec2((px.x + canal * 23 + rebote * 7 + int(scramble & 63u)) & (BLUE - 1),
+                  (px.y + canal * 41 + rebote * 13 + int((scramble >> 6) & 63u)) & (BLUE - 1));
+  uint v = blue_datos[c.y * BLUE + c.x];
+  // Cuatro pares de bytes distintos segun el canal: con solo dos pares, los
+  // canales 1,2,5,6 leian siempre (B,A) y eso metia correlacion espacial
+  // (patron de rejilla/diagonal visible en el suelo con esferas emisivas).
+  uint a, b;
+  int par = canal & 3;
+  if (par == 0)      { a = v & 0xFFu;         b = (v >> 8) & 0xFFu; }
+  else if (par == 1) { a = (v >> 16) & 0xFFu; b = (v >> 24) & 0xFFu; }
+  else if (par == 2) { a = (v >> 8) & 0xFFu;  b = (v >> 16) & 0xFFu; }
+  else               { a = (v >> 24) & 0xFFu; b = v & 0xFFu; }
+  vec2 base = (vec2(float(a), float(b)) + 0.5) * (1.0 / 256.0);
+  // Cranley-Patterson con la secuencia R2 (Roberts): dos irrationales
+  // independientes por pasada. La version anterior no era una R2 valida.
+  float n = float(g_muestra + 1);
+  vec2 r2 = fract(vec2(0.7548776662466927, 0.5698402909980532) * n);
+  vec2 rotacion = vec2(hash_u(scramble), hash_u(scramble ^ 0xa511e9b3u)) * (1.0 / 4294967296.0);
+  return fract(base + r2 + rotacion);
+}
+
+vec3 esfera_dir(float u1, float u2) {
+  float z = 1.0 - 2.0 * u1;
+  float r = sqrt(max(0.0, 1.0 - z * z));
+  float a = 2.0 * PI * u2;
+  return vec3(r * cos(a), r * sin(a), z);
+}
+
+vec3 hemisferio(vec3 n, float u1, float u2) {
+  // muestreo por coseno
+  float r = sqrt(u1);
+  float phi = 2.0 * PI * u2;
+  float x = r * cos(phi), y = r * sin(phi), z = sqrt(max(0.0, 1.0 - u1));
+  vec3 t = abs(n.z) < 0.9 ? normalize(cross(n, vec3(0, 0, 1))) : normalize(cross(n, vec3(1, 0, 0)));
+  vec3 b = cross(n, t);
+  return normalize(t * x + b * y + n * z);
+}
+
+// ---------------------------------------------------------------- BVH
+bool rayo_caja(vec3 o, vec3 inv, vec4 mn, vec4 mx, float tmax, out float tnear) {
+  vec3 t0 = (mn.xyz - o) * inv;
+  vec3 t1 = (mx.xyz - o) * inv;
+  vec3 tv = min(t0, t1);
+  vec3 tw = max(t0, t1);
+  float a = max(max(tv.x, tv.y), max(tv.z, 0.0));
+  float b = min(min(tw.x, tw.y), tw.z);
+  tnear = a;
+  return b >= a && a <= tmax;
+}
+
+bool interseccion(int i, vec3 o, vec3 d, inout float t_mejor, out float u_out, out float v_out) {
+  Tri tr = tris[i];
+  vec3 e1 = tr.b.xyz - tr.a.xyz;
+  vec3 e2 = tr.c.xyz - tr.a.xyz;
+  vec3 p = cross(d, e2);
+  float det = dot(e1, p);
+  if (abs(det) < 1e-12) return false;
+  float inv = 1.0 / det;
+  vec3 tv = o - tr.a.xyz;
+  float u = dot(tv, p) * inv;
+  if (u < 0.0 || u > 1.0) return false;
+  vec3 q = cross(tv, e1);
+  float v = dot(q, d) * inv;
+  if (v < 0.0 || u + v > 1.0) return false;
+  float t = dot(e2, q) * inv;
+  if (t > 1e-4 && t < t_mejor) {
+    t_mejor = t;
+    u_out = u;
+    v_out = v;
+    return true;
+  }
+  return false;
+}
+
+bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out float u_sal, out float v_sal) {
+  if (params.counts.x == 0u) return false;
+  vec3 dd = vec3(abs(d.x) < 1e-20 ? 1e-20 : d.x,
+                 abs(d.y) < 1e-20 ? 1e-20 : d.y,
+                 abs(d.z) < 1e-20 ? 1e-20 : d.z);
+  vec3 inv = 1.0 / dd;
+  int pila[48];
+  float pila_t[48];          // tnear de cada nodo apilado: evita re-probar la caja
+  int sp = 0;
+  pila[sp] = 0; pila_t[sp] = 0.0; sp++;
+  float mejor = tmax;
+  bool hay = false;
+  int total_nodos = int(params.counts.y);
+  while (sp > 0) {
+    sp--;
+    int ni = pila[sp];
+    if (ni < 0 || ni >= total_nodos) continue;
+    Node n = nodes[ni];
+    if (pila_t[sp] > mejor) continue;      // ya hay un impacto mas cercano
+    if (n.hijos.y > 0) {
+      for (int k = 0; k < n.hijos.y; k++) {
+        int h = int(indices[n.hijos.x + k]);
+        float u, v;
+        if (interseccion(h, o, d, mejor, u, v)) {
+          hay = true; tri_sal = h; u_sal = u; v_sal = v;
+        }
+      }
+    } else {
+      // Recorrido ordenado: se prueban las dos cajas y se apila primero la
+      // LEJANA, para sacar antes la cercana. Asi `mejor` baja enseguida y las
+      // ramas de atras se podan con una sola prueba de caja.
+      if (sp + 2 <= 48) {
+        float t0, t1;
+        Node a = nodes[n.hijos.z];
+        Node b = nodes[n.hijos.w];
+        bool va = rayo_caja(o, inv, a.bmin, a.bmax, mejor, t0);
+        bool vb = rayo_caja(o, inv, b.bmin, b.bmax, mejor, t1);
+        if (va && vb) {
+          if (t0 <= t1) {
+            pila[sp] = n.hijos.w; pila_t[sp] = t1; sp++;
+            pila[sp] = n.hijos.z; pila_t[sp] = t0; sp++;
+          } else {
+            pila[sp] = n.hijos.z; pila_t[sp] = t0; sp++;
+            pila[sp] = n.hijos.w; pila_t[sp] = t1; sp++;
+          }
+        } else if (va) {
+          pila[sp] = n.hijos.z; pila_t[sp] = t0; sp++;
+        } else if (vb) {
+          pila[sp] = n.hijos.w; pila_t[sp] = t1; sp++;
+        }
+      }
+    }
+  }
+  t_sal = mejor;
+  return hay;
+}
+
+float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas abajo
+
+bool ocluido(vec3 o, vec3 d, float dist) {
+  // Se probo un any-hit puro (salir en el primer triangulo) y sale mas lento:
+  // al no poder achicar tmax no se podan las cajas de atras, y en un interior
+  // la mayoria de los rayos de sombra igual recorren medio arbol. Medido:
+  // 0.0682 s/spp contra 0.0653 con closest-hit.
+  float t; int ti; float u, v;
+  // Con alpha cutout un impacto puede ser un texel transparente: en vez de
+  // darlo por oclusor se reanuda el rayo justo despues (trazar no acepta tmin).
+  float avance = 0.0;
+  for (int it = 0; it < 8; it++) {
+    if (!trazar(o + d * avance, d, dist * 0.999 - avance, t, ti, u, v)) return false;
+    Tri tr = tris[ti];
+    Mat m = mats[tr.md.x];
+    if (m.norm.y < -0.5) return true;
+    vec2 uvc = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+    if (alfa_textura(int(m.norm.y), uvc, vec2(0.0), vec2(0.0)) >= m.norm.z) return true;
+    avance += t + 1e-4;
+  }
+  return false;
+}
+
+vec3 normal_tri(Tri tr, float u, float v) {
+  float w = 1.0 - u - v;
+  vec3 nn = tr.na.xyz * w + tr.nb.xyz * u + tr.nc.xyz * v;
+  float l = length(nn);
+  if (l > 1e-8) return nn / l;
+  // normales canceladas (costuras, malla sin normales): usar la cara
+  vec3 fc = cross(tr.b.xyz - tr.a.xyz, tr.c.xyz - tr.a.xyz);
+  float lc = length(fc);
+  return lc > 1e-12 ? fc / lc : vec3(0.0, 0.0, 1.0);
+}
+// Mundo por pixel a distancia 1 (2*tan(fov/2)/alto). Se fija en main(). En un
+// compute shader no existen las derivadas implicitas (dFdx), asi que el LOD de
+// las texturas se calcula a mano con el tamaño del pixel proyectado.
+float g_fp_pixel = 0.0;
+vec3 g_cam_rt = vec3(1.0, 0.0, 0.0);   // base de la camara, para el diferencial
+vec3 g_cam_up = vec3(0.0, 1.0, 0.0);
+
+// Gradientes de UV por pixel. Se calculan los dos desplazamientos del punto de
+// impacto (dx e dy del pixel) sobre el plano del triangulo y se convierten a UV
+// resolviendo dp = a*T + b*B con T/B = mundo por unidad de u/v. Asi el
+// estiramiento por angulo rasante queda SOLO en el eje que corresponde, y el
+// filtrado anisotropico del hardware puede hacer su trabajo (antes se inflaban
+// los dos ejes con 1/cos y la textura salia 2 octavas mas borrosa).
+void gradientes_uv(Tri tr, float dist, vec3 d, vec3 n, out vec2 gu, out vec2 gv) {
+  gu = vec2(0.0);
+  gv = vec2(0.0);
+  vec2 du1 = tr.uv0.zw - tr.uv0.xy;   // UB - UA
+  vec2 du2 = tr.uv1.xy - tr.uv0.xy;   // UC - UA
+  float det = du1.x * du2.y - du2.x * du1.y;
+  if (abs(det) < 1e-12) return;
+  vec3 T = (tr.b.xyz - tr.a.xyz) * du2.y - (tr.c.xyz - tr.a.xyz) * du1.y;
+  vec3 B = (tr.c.xyz - tr.a.xyz) * du1.x - (tr.b.xyz - tr.a.xyz) * du2.x;
+  T /= det;
+  B /= det;
+
+  float den = dot(d, n);
+  if (abs(den) < 1e-4) den = (den < 0.0) ? -1e-4 : 1e-4;
+  float esc = dist * g_fp_pixel;
+  vec3 dx = (g_cam_rt - d * (dot(g_cam_rt, n) / den)) * esc;
+  vec3 dy = (g_cam_up - d * (dot(g_cam_up, n) / den)) * esc;
+
+  float tt = dot(T, T), tb = dot(T, B), bb = dot(B, B);
+  float detG = tt * bb - tb * tb;
+  if (abs(detG) < 1e-16) return;
+  float inv = 1.0 / detG;
+  float dxt = dot(dx, T), dxb = dot(dx, B);
+  float dyt = dot(dy, T), dyb = dot(dy, B);
+  gu = clamp(vec2((dxt * bb - dxb * tb) * inv, (dxb * tt - dxt * tb) * inv),
+             vec2(-1.0), vec2(1.0));
+  gv = clamp(vec2((dyt * bb - dyb * tb) * inv, (dyb * tt - dyt * tb) * inv),
+             vec2(-1.0), vec2(1.0));
+}
+
+vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas abajo
+float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv);       // idem
+
+// AOV del primer impacto: albedo y normal, para el denoiser
+// Oclusion ambiental para el pase AO: 12 rayos hemisfericos, cualquier impacto ocluye.
+// normal_mapeada() esta definida mas abajo (la usa traza): prototipo para
+// poder llamarla desde aov()
+vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc,
+                    vec2 gu, vec2 gv);
+
+// Una muestra de AO. El origen se desplaza por la normal GEOMETRICA (con un
+// normal map muy inclinado, p + n_mapeada * eps nace dentro de la superficie) y
+// el hemisferio se orienta por la normal mapeada.
+float ao_muestra(vec3 p, vec3 n_geo, vec3 n_sombra, vec2 u, uint rng) {
+  vec3 d = hemisferio(n_sombra, u.x, u.y);
+  float tt; int ti; float uu, v;
+  if (trazar(p + n_geo * 5e-2, d, 1.0, tt, ti, uu, v)) return 0.0;   // oclusion de contacto
+  return 1.0;
+}
+
+void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
+         out float dist, out vec3 pos, out float ao, out float rough) {
+  float tt; int ti; float u, v;
+  if (!trazar(o, d, 1e30, tt, ti, u, v)) {
+    alb = vec3(0.0);
+    nor = vec3(0.0, 0.0, 1.0);
+    dist = 0.0;
+    pos = vec3(0.0);
+    ao = 1.0;
+    rough = 1.0;
+    return;
+  }
+  Tri tr = tris[ti];
+  vec3 n_geo = normal_tri(tr, u, v);
+  if (dot(n_geo, d) > 0.0) n_geo = -n_geo;
+  // El AOV debe llevar el albedo CON textura/procedural: si va plano, el
+  // denoiser no distingue las manchas del material y las promedia todas.
+  Mat m = mats[tr.md.x];
+  vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+  vec2 gu, gv;
+  gradientes_uv(tr, tt, d, n_geo, gu, gv);
+  vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
+  vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt);
+  if (proc.x >= 0.0) base = proc;
+  // El normal map faltaba aca: el pase normal salia liso, el AO se orientaba
+  // con la normal geometrica y el denoiser borraba todo el relieve del mapeado.
+  vec3 n_map = n_geo;
+  if (m.norm.x > -0.5)
+    n_map = normal_mapeada(n_geo, int(m.norm.x), uv_t, tr.a.xyz, tr.b.xyz, tr.c.xyz,
+                           tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
+  alb = base;
+  nor = n_map;
+  dist = tt;
+  pos = o + d * tt;
+  // Rugosidad efectiva del primer impacto: la usa el denoiser para no borrar un
+  // reflejo nitido (vidrio pulido) y limpiar mas donde el especular es rugoso.
+  rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
+  ao = ao_muestra(pos, n_geo, n_map, bn(px, 2, int(semilla & 7u)), hash_u(uint(px.x) * 733u + uint(px.y) * 929u + semilla * 7919u) | 1u);
+}
+
+
+
+// ---------------------------------------------------------------- sombreado
+// --- microfacetas GGX (Heitz 2018, muestreo VNDF) ---
+float D_ggx(float NoH, float a) {
+  float a2 = a * a;
+  float d = NoH * NoH * (a2 - 1.0) + 1.0;
+  return a2 / max(1e-8, PI * d * d);
+}
+float G1_smith(float NoV, float a) {
+  float a2 = a * a;
+  return 2.0 * NoV / max(1e-6, NoV + sqrt(a2 + (1.0 - a2) * NoV * NoV));
+}
+
+
+// Fresnel dielectrico exacto (sin polarizacion): devuelve la reflectancia.
+float fresnel_diel(float cosi, float eta) {
+  float s2 = eta * eta * (1.0 - cosi * cosi);
+  if (s2 >= 1.0) return 1.0;               // reflexion total interna
+  float cost = sqrt(1.0 - s2);
+  float rs = (eta * cosi - cost) / (eta * cosi + cost);
+  float rp = (cosi - eta * cost) / (cosi + eta * cost);
+  return 0.5 * (rs * rs + rp * rp);
+}
+
+// albedo direccional del single-scattering GGX (Lazarov / MaterialX), con F=1
+float Ess_ggx(float NoV, float alpha) {
+  const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+  const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+  vec4 r = alpha * c0 + c1;
+  float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+  vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
+  return AB.x + AB.y;
+}
+
+// Turquin 2019, ec. 16: compensa la energia que se pierde entre microfacets.
+// Sin esto un metal rugoso se ve mas oscuro de lo que corresponde.
+vec3 compensacion_energia(vec3 F0, float NoV, float alpha) {
+  float Ess = clamp(Ess_ggx(NoV, alpha), 0.05, 1.0);
+  return 1.0 + F0 * (1.0 - Ess) / Ess;
+}
+
+// Devuelve la normal del microfaceta en espacio local (N = +Z).
+vec3 sample_vndf(vec3 Ve, float a, vec2 u) {
+  vec3 Vh = normalize(vec3(a * Ve.x, a * Ve.y, Ve.z));
+  float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+  vec3 T1 = lensq > 0.0 ? vec3(-Vh.y, Vh.x, 0.0) / sqrt(lensq) : vec3(1.0, 0.0, 0.0);
+  vec3 T2 = cross(Vh, T1);
+  float r = sqrt(u.x);
+  float phi = 2.0 * PI * u.y;
+  float t = r * cos(phi);
+  float s = r * sin(phi);
+  float d = 0.5 * (1.0 + Vh.z);
+  s = (1.0 - d) * sqrt(max(0.0, 1.0 - t * t)) + d * s;
+  vec3 Nh = T1 * t + T2 * s + Vh * sqrt(max(0.0, 1.0 - t * t - s * s));
+  return normalize(vec3(a * Nh.x, a * Nh.y, max(1e-6, Nh.z)));
+}
+vec3 base_local(vec3 n, out vec3 t, out vec3 b) {
+  t = abs(n.z) < 0.9 ? normalize(cross(n, vec3(0.0, 0.0, 1.0)))
+                     : normalize(cross(n, vec3(1.0, 0.0, 0.0)));
+  b = cross(n, t);
+  return t;
+}
+
+
+// Texturas como VkImage (BTR8). El host sube cada textura a una capa de la
+// sampler2DArray de su bucket, con cadena completa de mips generada en CPU
+// (box filter en lineal para las de color). Del SSBO solo queda la metadata:
+//   [0, nl)            CDF de luces
+//   [nl, nl+nt*4)      metadatos por textura (w, h, capa, bucket)
+vec4 meta_textura(int idx) {
+  int b = int(params.counts.z) + idx * 4;
+  return vec4(extra[b], extra[b + 1], extra[b + 2], extra[b + 3]);
+}
+
+vec3 muestrear_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
+  if (idx < 0) return vec3(1.0);
+  vec4 inf = meta_textura(idx);
+  if (inf.x <= 0.0) return vec3(1.0);
+  // El formato de la imagen ya distingue color (SRGB) de dato (UNORM): el
+  // hardware hace la conversion a lineal, sin pow() en el shader.
+  vec3 c = vec3(uv, inf.z);
+  int b = int(inf.w);
+  if (b == 0) return textureGrad(tex_arr0, c, gu, gv).rgb;
+  if (b == 1) return textureGrad(tex_arr1, c, gu, gv).rgb;
+  if (b == 2) return textureGrad(tex_arr2, c, gu, gv).rgb;
+  if (b == 3) return textureGrad(tex_arr3, c, gu, gv).rgb;
+  if (b == 4) return textureGrad(tex_arr4, c, gu, gv).rgb;
+  if (b == 5) return textureGrad(tex_arr5, c, gu, gv).rgb;
+  if (b == 6) return textureGrad(tex_arr6, c, gu, gv).rgb;
+  if (b == 7) return textureGrad(tex_arr7, c, gu, gv).rgb;
+  return vec3(1.0);
+}
+
+// Canal alfa de la textura, para el alpha cutout (hojas, rejas, calados).
+float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv) {
+  if (idx < 0) return 1.0;
+  vec4 inf = meta_textura(idx);
+  if (inf.x <= 0.0) return 1.0;
+  vec4 c = vec4(uv, inf.z, 0.0);
+  int b = int(inf.w);
+  if (b == 0) return textureGrad(tex_arr0, c.xyz, gu, gv).a;
+  if (b == 1) return textureGrad(tex_arr1, c.xyz, gu, gv).a;
+  if (b == 2) return textureGrad(tex_arr2, c.xyz, gu, gv).a;
+  if (b == 3) return textureGrad(tex_arr3, c.xyz, gu, gv).a;
+  if (b == 4) return textureGrad(tex_arr4, c.xyz, gu, gv).a;
+  if (b == 5) return textureGrad(tex_arr5, c.xyz, gu, gv).a;
+  if (b == 6) return textureGrad(tex_arr6, c.xyz, gu, gv).a;
+  if (b == 7) return textureGrad(tex_arr7, c.xyz, gu, gv).a;
+  return 1.0;
+}
+
+// ---------------------------------------------------------------- entorno
+// Mapa equirect con la convencion de Blender: el centro de la imagen mira a
+// +X, la fila 0 (abajo) es el nadir, y u = atan2(-y, x)/2pi + 0.5. Verificado
+// contra Cycles con un entorno de cuadrantes: con atan2(y, x) y v = acos(z)/pi
+// el cielo salia espejado y cabeza abajo.
+const int ENV_GW = 256;
+const int ENV_GH = 128;
+
+bool hay_entorno() { return params.entorno.w > 0.5; }
+
+vec2 entorno_uv(vec3 d) {
+  float u = atan(-d.y, d.x) * (0.5 / PI) + 0.5;
+  float v = 1.0 - acos(clamp(d.z, -1.0, 1.0)) / PI;
+  return vec2(u, v);
+}
+
+// radiancia del entorno en la direccion d. Los gradientes son una estimacion
+// del footprint (el entorno se ve a traves de un rayo, no hay dFdx).
+vec3 entorno(vec3 d) {
+  if (!hay_entorno()) return vec3(0.0);
+  vec2 uv = entorno_uv(d);
+  float fp = g_fp_pixel * 1.5;
+  vec2 gu = vec2(fp * 0.5 / PI, 0.0);
+  vec2 gv = vec2(0.0, fp / PI);
+  return muestrear_textura(int(params.entorno.x), uv, gu, gv) * params.entorno.y;
+}
+
+// pdf (por angulo solido) del muestreo por importancia del entorno. Devuelve 0
+// si la NEE del entorno esta apagada (BTR_ENV_NEE=0): en ese caso el rayo de
+// BSDF que se escapa lleva peso 1, porque no hay tecnica complementaria.
+float pdf_entorno(vec3 d) {
+  if (!hay_entorno() || params.entorno.w < 1.5) return 0.0;
+  vec2 uv = entorno_uv(d);
+  int cx = clamp(int(uv.x * float(ENV_GW)), 0, ENV_GW - 1);
+  int cy = clamp(int(uv.y * float(ENV_GH)), 0, ENV_GH - 1);
+  int c = cy * ENV_GW + cx;
+  int base = int(params.entorno.z);
+  float p = extra[base + c] - (c > 0 ? extra[base + c - 1] : 0.0);
+  float theta = uv.y * PI;
+  // dW = 2 pi^2 sin(theta) du dv ; la celda tiene densidad uniforme
+  return p * float(ENV_GW * ENV_GH) / (2.0 * PI * PI * max(1e-3, sin(theta)));
+}
+
+// elige una direccion del entorno con probabilidad proporcional a
+// luminancia * sin(theta) (CDF 64x32 construida en el host)
+vec3 muestrear_entorno(float u1, float u2, float u3, out float pdf) {
+  int base = int(params.entorno.z);
+  int n = ENV_GW * ENV_GH;
+  int lo = 0, hi = n - 1;
+  for (int it = 0; it < 12; it++) {
+    if (lo >= hi) break;
+    int mid = (lo + hi) >> 1;
+    if (extra[base + mid] <= u1) lo = mid + 1; else hi = mid;
+  }
+  int celda = clamp(lo, 0, n - 1);
+  float p_celda = extra[base + celda] - (celda > 0 ? extra[base + celda - 1] : 0.0);
+  float cu = (float(celda % ENV_GW) + u2) / float(ENV_GW);
+  float cv = (float(celda / ENV_GW) + u3) / float(ENV_GH);
+  float theta = (1.0 - cv) * PI;      // v = 0 es el nadir
+  float phi = (cu - 0.5) * 2.0 * PI;
+  float st = sin(theta);
+  pdf = max(1e-6, p_celda * float(n) / (2.0 * PI * PI * max(1e-3, st)));
+  return vec3(st * cos(phi), -st * sin(phi), cos(theta));
+}
+
+// Probabilidad de elegir el lobulo especular en un dielectrico del Principled.
+// Antes era 0.5 fijo: en una pared (F0 = 0.04) se gastaba la mitad de los rayos
+// secundarios en un lobulo que aporta el 4% de la energia y el difuso se
+// multiplicaba por 2. Con la probabilidad proporcional a la energia real la
+// varianza de las paredes y del piso baja sin cambiar la media.
+float p_spec_dielectrico(Mat m, vec3 alb, float NoV) {
+  float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
+  float F0 = 0.08 * nivel;
+  float Fv = F0 + (1.0 - F0) * pow(1.0 - clamp(NoV, 0.0, 1.0), 5.0);
+  float w_esp = Fv;
+  float w_dif = dot(alb, vec3(0.2126, 0.7152, 0.0722)) * (1.0 - Fv);
+  return clamp(w_esp / max(1e-5, w_esp + w_dif), 0.05, 0.95);
+}
+
+// Densidad del muestreo de BSDF del rebote para una direccion concreta: es la
+// mezcla de lobulos que usa traza() al elegir la direccion. Se usa en el MIS
+// contra el entorno (en la NEE y en el rayo que se escapa al cielo).
+float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough, vec3 alb) {
+  float NoL = dot(n, L);
+  if (NoL <= 0.0) return 0.0;
+  float NoV = max(1e-4, dot(n, V));
+  vec3 H = normalize(V + L);
+  float NoH = max(0.0, dot(n, H));
+  float a2 = max(0.02, rough * rough);
+  float D = D_ggx(NoH, a2);
+  float pdf_spec = D * G1_smith(NoV, a2) / max(1e-5, 4.0 * NoV);
+  float pdf_dif = NoL / PI;
+  if (m.props.x > 0.5) {                    // metal
+    float pco_m = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+    float ac = max(0.02, m.coat.y * m.coat.y);
+    float Dc = D_ggx(NoH, ac);
+    float pdf_coat = Dc * G1_smith(NoV, ac) / max(1e-5, 4.0 * NoV);
+    return pco_m * pdf_coat + max(0.1, 1.0 - pco_m) * pdf_spec;
+  }
+  float psh = clamp(m.sheen.x, 0.0, 1.0) * 0.5;
+  float pco = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+  float pbase = max(0.10, 1.0 - psh - pco);
+  float suma = psh + pco + pbase;
+  psh /= suma; pco /= suma;
+  float pr = pbase / suma;
+  float ac = max(0.02, m.coat.y * m.coat.y);
+  float pdf_coat = D_ggx(NoH, ac) * G1_smith(NoV, ac) / max(1e-5, 4.0 * NoV);
+  // sheen: se muestrea por LTC, cuya pdf no es analitica; se aproxima con la
+  // del difuso (solo afecta al MIS cuando hay sheen y entorno a la vez)
+  // el reparto difuso/especular tiene que ser el mismo que usa traza()
+  float psp = p_spec_dielectrico(m, alb, NoV);
+  return psh * pdf_dif + pco * pdf_coat + pr * (psp * pdf_spec + (1.0 - psp) * pdf_dif);
+}
+
+// Pases separados para composicion. La suma de los cinco es el beauty.
+struct Pases {
+  vec3 dif_dir;
+  vec3 dif_ind;
+  vec3 esp_dir;
+  vec3 esp_ind;
+  vec3 emi;
+};
+
+// ---------------------------------------------------------------- sheen
+// Lobe de sheen segun Zeltner, Burley y Chiang (SIGGRAPH 2022): una capa
+// volumetrica de fibras alineadas con la normal, aproximada por una LTC.
+// La tabla de 32x32 (rugosidad x cos(theta_i)) trae (transformA, transformB,
+// albedo) y viaja detras del blue noise en el mismo SSBO.
+const int SHEEN_RES = 32;
+const int SHEEN_OFF = 64 * 64;   // en uints: 64*64 texeles de 4 bytes
+
+vec3 sheen_tab(int i) {
+  int b = SHEEN_OFF + i * 3;
+  return vec3(uintBitsToFloat(blue_datos[b]),
+              uintBitsToFloat(blue_datos[b + 1]),
+              uintBitsToFloat(blue_datos[b + 2]));
+}
+
+// filas = rugosidad, columnas = mu; interpolacion bilineal como Blender
+vec3 sheen_params(float mu, float rough) {
+  float x = clamp(mu, 0.0, 1.0) * float(SHEEN_RES - 1);
+  float y = clamp(rough, 0.0, 1.0) * float(SHEEN_RES - 1);
+  int x0 = int(floor(x)), y0 = int(floor(y));
+  int x1 = min(x0 + 1, SHEEN_RES - 1), y1 = min(y0 + 1, SHEEN_RES - 1);
+  float tx = x - float(x0), ty = y - float(y0);
+  vec3 a0 = mix(sheen_tab(y0 * SHEEN_RES + x0), sheen_tab(y0 * SHEEN_RES + x1), tx);
+  vec3 a1 = mix(sheen_tab(y1 * SHEEN_RES + x0), sheen_tab(y1 * SHEEN_RES + x1), tx);
+  return mix(a0, a1, ty);
+}
+
+// marco local con la direccion de VISTA como eje (asi lo hace Blender)
+void sheen_base(vec3 n, vec3 v, out vec3 T, out vec3 B) {
+  vec3 t = v - n * dot(n, v);
+  float l = length(t);
+  if (l < 1e-6) t = abs(n.z) < 0.9 ? normalize(cross(n, vec3(0, 0, 1))) : normalize(cross(n, vec3(1, 0, 0)));
+  else t /= l;
+  T = t;
+  B = cross(n, T);
+}
+
+// BRDF*cos (que es tambien la pdf del lobe) para la direccion de luz L
+float sheen_eval(vec3 n, vec3 V, vec3 L, float rough) {
+  vec3 T, B;
+  sheen_base(n, V, T, B);
+  vec3 o = vec3(dot(L, T), dot(L, B), dot(L, n));
+  vec3 p = sheen_params(max(dot(n, V), 0.0), rough);
+  float a = p.x, b = p.y;
+  // ojo: pow(x, 2.0) con x<0 es indefinido en GLSL y mete NaN; se eleva al
+  // cuadrado con multiplicacion
+  float lx = a * o.x + b * o.z;
+  float ly = a * o.y;
+  float lenSqr = lx * lx + ly * ly + o.z * o.z;
+  float ra = a / max(lenSqr, 1e-8);
+  float val = (1.0 / PI) * max(o.z, 0.0) * ra * ra;
+  return val * p.z;
+}
+
+// Refractancia de la capa de sheen en ese angulo: la base se atenua por
+// (1 - peso*albedo) para no sumar energia de mas (layering de Cycles/OpenPBR).
+float sheen_albedo(vec3 n, vec3 V, float rough) {
+  return sheen_params(max(dot(n, V), 0.0), clamp(rough, 0.02, 1.0)).z;
+}
+
+float g_pdf_nee_ant = 0.0;   // pdf de la NEE del ultimo rebote (depuracion MIS)
+
+vec2 sample_disk(vec2 u) {
+  float r = sqrt(clamp(u.x, 0.0, 1.0));
+  float ang = 2.0 * PI * u.y;
+  return vec2(r * cos(ang), r * sin(ang));
+}
+
+// muestrea el lobe de sheen; devuelve la direccion y el peso peso_brdf (tint*alb*weight)
+vec3 sheen_sample(vec3 n, vec3 V, float rough, vec2 u, out float factor) {
+  vec3 T, B;
+  sheen_base(n, V, T, B);
+  vec3 p = sheen_params(max(dot(n, V), 0.0), rough);
+  float a = p.x, b = p.y;
+  vec2 disk = sample_disk(u);
+  float diskZ = sqrt(max(0.0, 1.0 - dot(disk, disk)));
+  vec3 lo = normalize(vec3(disk.x - diskZ * b, disk.y, diskZ * a));
+  factor = p.z;                       // f*cos/pdf = albedo (la LTC ya es pdf)
+  return normalize(T * lo.x + B * lo.y + n * lo.z);
+}
+
+vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb,
+                 vec3 alb, float rough, out vec3 esp_out) {
+  vec3 acum = vec3(0);
+  esp_out = vec3(0);
+  int nluces = int(params.counts.z);
+  bool con_env = hay_entorno() && params.entorno.w > 1.5;
+  if (nluces <= 0 && !con_env) return acum;
+  // K luces por muestra, estratificadas sobre la CDF de potencias.
+  // En el primer rebote importa la calidad (8). En los rebotes secundarios el
+  // aporte es menor y con 200 luces cada rayo de sombra cuesta: 2 alcanza.
+  // K = luces muestreadas por muestra. Antes 8 en el primer rebote y 2 despues;
+  // medido a tiempo igual (misma GPU, backroom 480x300): con 2/1 salen 224 spp
+  // en el tiempo de 128, grano 0.0060 contra 0.0072 (-16%). Con muchas luces
+  // chicas el muestreo estocastico gana; BTR_K1/BTR_K2 lo suben si hace falta.
+  int k1 = params.calidad.x > 0.0 ? int(params.calidad.x) : 2;
+  int k2 = params.calidad.y > 0.0 ? int(params.calidad.y) : 1;
+  int K = min(reb == 0 ? k1 : k2, nluces);
+  // El entorno es una tecnica propia: una muestra por rebote, siempre, con su
+  // propia densidad (asi el MIS contra el BSDF no depende de la CDF de luces).
+  int total = K + (con_env ? 1 : 0);
+  for (int k = 0; k < total; k++) {
+    bool es_ent = (k == K && con_env);
+    float p_sel = 1.0;
+    int i = -1;
+    if (!es_ent) {
+      float u_sel = (float(k) + rnd(rng)) / float(K);
+      i = elegir_luz_bvh(p, n, u_sel, p_sel);
+      if (p_sel <= 0.0) p_sel = max(1e-6, cdf_val(i) - (i > 0 ? cdf_val(i - 1) : 0.0));
+    }
+    if (!es_ent && nluces <= 0) { break; }
+    Light L = es_ent ? lights[0] : lights[i];
+    vec3 dir;
+    float dist = 0.0;
+    vec3 le;
+    float area_luz = 0.0, cos_l = 1.0;
+    float pdf_ent = 0.0;
+    float peso_mis = 1.0;           // lo fija la rama del entorno o la del triangulo
+    if (es_ent) {                   // entorno equirect: direccion por importancia
+      dir = muestrear_entorno(rnd(rng), rnd(rng), rnd(rng), pdf_ent);
+      // el cielo no esta a distancia infinita "sin geometria": hay que tirar el
+      // rayo de sombra igual, o la esfera no ocluye nada y todo sale de mas
+      if (ocluido(p + n * 1e-3, dir, 1e29)) continue;
+      le = entorno(dir) / max(1e-6, pdf_ent);   // el 1/pdf va en le, como en las luces
+      dist = 1e30;
+    } else if (L.props.w < 0.5) {          // area: cuadrado/rectangulo/disco/elipse
+      vec3 nL = normalize(L.dir.xyz);
+      // los ejes vienen del exportador (rotacion del objeto en Blender); si no
+      // hay eje util se arma una base cualquiera como antes
+      vec3 t1 = L.eje_u.xyz;
+      if (dot(t1, t1) < 1e-6) t1 = abs(nL.z) < 0.9 ? cross(nL, vec3(0, 0, 1)) : cross(nL, vec3(1, 0, 0));
+      t1 = normalize(t1 - nL * dot(nL, t1));
+      vec3 t2 = normalize(cross(nL, t1));
+      float sx = max(0.001, L.props.y);
+      float sy = max(0.001, L.dir.w);
+      int forma = int(L.pos.w + 0.5);          // 0 cuadrado, 1 rect, 2 disco, 3 elipse
+      vec2 u = bn(px, 1 + (i & 1), reb);
+      vec3 q;
+      if (forma == 0 || forma == 1) {
+        q = L.pos.xyz + t1 * ((u.x - 0.5) * sx) + t2 * ((u.y - 0.5) * sy);
+        area_luz = sx * sy;
+      } else {
+        float r = sqrt(u.x), a = 2.0 * PI * u.y;
+        q = L.pos.xyz + t1 * (0.5 * sx * r * cos(a)) + t2 * (0.5 * sy * r * sin(a));
+        area_luz = 0.25 * PI * sx * sy;
+      }
+      vec3 dq = q - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      cos_l = dot(nL, -dir);
+      if (cos_l <= 0.0) continue;
+      // spread (Blender): el emisor es lambertiano pero solo dentro del cono y
+      // la potencia se normaliza por la integral del coseno en ese cono
+      // (pi*sin^2(tc)), asi un haz estrecho concentra la misma energia. El
+      // perfil cos(theta) es el `cos_l` extra.
+      float fs = 1.0;
+      float spread = L.color.w;
+      if (spread > 1e-3 && spread < PI - 1e-3) {
+        float cos_sp = cos(0.5 * spread);
+        if (cos_l <= cos_sp) continue;
+        float s2 = max(1e-4, 1.0 - cos_sp * cos_sp);
+        fs = cos_l / s2;
+      }
+      le = L.color.rgb * (L.props.x / (area_luz * PI)) * (area_luz * cos_l / (dist * dist)) * fs;
+    } else if (L.props.w < 1.5) {   // punto (con radio: sombras suaves)
+      vec3 dq = L.pos.xyz - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      float radio = L.props.y;
+      if (radio > 1e-4) {
+        // sombras suaves: un punto del disco visible de la esfera emisora
+        vec3 t1 = abs(dir.z) < 0.9 ? normalize(cross(dir, vec3(0, 0, 1))) : normalize(cross(dir, vec3(1, 0, 0)));
+        vec3 t2 = cross(dir, t1);
+        vec2 u = bn(px, 1 + (i & 1), reb);
+        float r = radio * sqrt(u.x), a = 2.0 * PI * u.y;
+        vec3 q = L.pos.xyz + (t1 * cos(a) + t2 * sin(a)) * r;
+        dq = q - p;
+        dist = length(dq);
+        if (dist < 1e-6) continue;
+        dir = dq / dist;
+      }
+      le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist));
+    } else if (L.props.w < 2.5) {    // sol (con angulo: sombras suaves)
+      vec3 base = normalize(-L.dir.xyz);
+      float ang = L.props.z;
+      if (ang > 1e-4) {
+        vec2 u = bn(px, 1 + (i & 1), reb);
+        float ct = cos(0.5 * ang);
+        float cz = 1.0 - u.x * (1.0 - ct);
+        float sz = sqrt(max(0.0, 1.0 - cz * cz));
+        float phi = 2.0 * PI * u.y;
+        vec3 t1 = abs(base.z) < 0.9 ? normalize(cross(base, vec3(0, 0, 1))) : normalize(cross(base, vec3(1, 0, 0)));
+        vec3 t2 = cross(base, t1);
+        dir = normalize(t1 * (sz * cos(phi)) + t2 * (sz * sin(phi)) + base * cz);
+      } else {
+        dir = base;
+      }
+      le = L.color.rgb * L.props.x;
+      dist = 1e30;
+    } else if (L.props.w < 3.5) {    // triangulo emisivo (tipo 3)
+      // Lóbulo estrecho: NEE muestrea el triangulo en area y el BSDF en el
+      // lóbulo; para un glossy el estimador de NEE tiene varianza enorme (los
+      // pocos rayos que caen dentro del lóbulo pesan muchisimo) y los fireflies
+      // que se ven en un metal rugosidad 0.1 reflejando un panel salen de aca.
+      // Se deja que el rayo de BSDF encuentre el emisor (ver el impacto, abajo,
+      // con el mismo umbral): una sola tecnica por camino, sin doble conteo.
+      if (rough < params.ajustes.x) continue;
+      vec3 v0 = L.pos.xyz, v1 = L.dir.xyz, v2 = L.color.xyz;
+      float area_t = L.pos.w;
+      vec2 uu = bn(px, 3 + (i & 1), reb);
+      float su = sqrt(uu.x);
+      vec3 q = v0 * (1.0 - su) + v1 * (su * (1.0 - uu.y)) + v2 * (su * uu.y);
+      vec3 dq = q - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      vec3 nLt = normalize(cross(v1 - v0, v2 - v0));
+      cos_l = dot(nLt, -dir);
+      if (cos_l <= 0.0) continue;
+      area_luz = area_t;
+      le = L.props.rgb * (area_t * cos_l / (dist * dist));
+      if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
+        g_dir_nee = dir;
+        g_pb_nee = pdf_bsdf(n, V, dir, m, rough, alb);
+      }
+      if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
+        // DEPURACION (BTR_EMI_GLOSSY en 0.0005..0.01 y BTR_AOV_INTERVALO
+        // enorme para que el AOV no pise): p_sel del recorrido en vivo y la
+        // reconstruida con pdf_luz_bvh() para ESA MISMA luz, crudas en el
+        // buffer de posiciones (sin pases, sin exposicion, sin clamp).
+        float rec = pdf_luz_bvh(p, n, uint(L.color.w), uint(L.dir.w));
+        int ip = px.y * int(params.dims.x) + px.x;
+        posicion[ip] = vec4(p_sel, rec, 1e9, 1.0);
+        continue;
+      }
+      if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
+        // DEPURACION: la ruta de ESTA luz viaja en su registro, asi que se
+        // recomprueba la pdf sin arrastrar nada entre rebotes. Si la
+        // reconstruccion esta bien, el cociente da 1.
+        float rec = pdf_luz_bvh(p, n, uint(L.color.w), uint(L.dir.w));
+        acum += vec3(p_sel / max(1e-9, rec), 1e6, 0.0);
+        continue;
+      }
+      g_pdf_nee_ant = p_sel * (dist * dist) / max(1e-9, area_t * cos_l);
+      // BTR_DEBUG_MIS: en vez de luz, las dos densidades de la MIS del emisivo
+      // (R = 0.5+log2(pdf_nee)/12, G = 0.5+log2(pdf_bsdf)/12). Sirve para ver
+      // si el desbalance del MIS viene de este lado o del impacto.
+      if (extra[2347] > 0.5) {
+        float pdf_nee_d = p_sel * float(K) * (dist * dist) / max(1e-9, area_t * cos_l);
+        float pb_d = pdf_bsdf(n, V, dir, m, rough, alb);
+        acum += vec3(0.5 + log2(max(1e-9, pdf_nee_d)) / 12.0,
+                     0.5 + log2(max(1e-9, pb_d)) / 12.0, 0.0);
+        continue;
+      }
+    } else if (L.props.w < 4.5) {    // spot: punto con cono
+      vec3 dq = L.pos.xyz - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      float radio = L.eje_u.w;
+      if (radio > 1e-4) {
+        vec3 t1 = abs(dir.z) < 0.9 ? normalize(cross(dir, vec3(0, 0, 1))) : normalize(cross(dir, vec3(1, 0, 0)));
+        vec3 t2 = cross(dir, t1);
+        vec2 u = bn(px, 1 + (i & 1), reb);
+        float r = radio * sqrt(u.x), a = 2.0 * PI * u.y;
+        vec3 q = L.pos.xyz + (t1 * cos(a) + t2 * sin(a)) * r;
+        dq = q - p;
+        dist = length(dq);
+        if (dist < 1e-6) continue;
+        dir = dq / dist;
+      }
+      float cspot = dot(normalize(L.dir.xyz), -dir);
+      float co = L.dir.w, ci = L.color.w;
+      if (cspot <= co) continue;
+      float ts = clamp((cspot - co) / max(1e-5, ci - co), 0.0, 1.0);
+      float at = ts * ts * (3.0 - 2.0 * ts);
+      le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist)) * at;
+      // MIS con el rayo de BSDF: pdf de la luz en angulo solido y peso de
+      // potencia contra la pdf de la BSDF. Antes la NEE iba con peso 1 y el
+      // impacto del emisor por BSDF se descartaba: en un metal pulido la NEE
+      // sola deja el grano del borde.
+      // MIS pendiente: ver la nota del impacto emisivo. Con el peso puesto aca
+      // la emision de las tiras se contaba dos veces (+25% de energia).
+    }
+    float cos_s = dot(n, dir);
+    if (cos_s <= 0.0) continue;
+    if (dist < 1e29 && ocluido(p + n * 1e-3, dir, dist * 0.9999)) continue;
+
+    // densidad de probabilidad del muestreo de la luz (angulo solido). El
+    // entorno ya trae su 1/pdf dentro de `le`, pero el MIS necesita la pdf.
+    if (es_ent) {
+      float pb = pdf_bsdf(n, V, dir, m, rough, alb);
+      peso_mis = pdf_ent / max(1e-9, pdf_ent + pb);
+      // en el ultimo rebote no hay rayo de BSDF que pueda muestrear el cielo:
+      // la tecnica complementaria no existe y el peso tiene que ser 1
+      if (reb >= int(params.dims.w) - 1) peso_mis = 1.0;
+    }
+    vec3 bsdf = vec3(0);
+    vec3 dif = vec3(0), esp_t = vec3(0);   // se llenan en el caso difuso
+    float w_dif = 1.0, w_esp = 1.0;
+    // --- coat y sheen: aplican igual sobre dielectrico y sobre metal ---
+    float aten = 1.0, saten = 1.0, sheen_t = 0.0;
+    vec3 coat_t = vec3(0.0);
+    {
+      float NoVc = max(1e-4, dot(n, V));
+      if (m.coat.x > 1e-4) {
+        float iorc = max(1.001, m.coat.z);
+        float ac = max(0.02, m.coat.y * m.coat.y);
+        vec3 Hc = normalize(V + dir);
+        float NoHc = max(0.0, dot(n, Hc));
+        float VoHc = max(0.0, dot(V, Hc));
+        float Fc = fresnel_diel(VoHc, 1.0 / iorc);
+        coat_t = m.ctint.rgb * (m.coat.x * D_ggx(NoHc, ac) * G1_smith(NoVc, ac) *
+                                G1_smith(cos_s, ac) * Fc / (4.0 * NoVc * max(1e-4, cos_s)) * cos_s);
+        aten = clamp(1.0 - m.coat.x * fresnel_diel(NoVc, 1.0 / iorc), 0.0, 1.0);
+      }
+      if (m.sheen.x > 1e-4) {
+        float shr = clamp(m.sheen.y, 0.02, 1.0);
+        sheen_t = m.sheen.x * sheen_eval(n, V, dir, shr);
+        saten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V, shr), 0.0, 1.0);
+      }
+    }
+    if (esp) {
+      float a = max(0.02, rough * rough);
+      float NoV = max(1e-4, dot(n, V));
+      float NoL = cos_s;
+      vec3 H = normalize(V + dir);
+      float NoH = max(0.0, dot(n, H));
+      float VoH = max(0.0, dot(V, H));
+      vec3 F = alb + (1.0 - alb) * pow(1.0 - VoH, 5.0);
+      float D = D_ggx(NoH, a);
+      float G1v2 = G1_smith(NoV, a);
+      float G1l = G1_smith(NoL, a);
+      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
+      bsdf = D * G1v2 * G1l * F * comp / (4.0 * NoV * NoL);
+      // Las luces analiticas NO son geometria en tris[]: ningun rayo de BSDF
+      // puede golpearlas. El unico muestreable por el BSDF es el entorno, y ese
+      // MIS ya se aplico arriba con pdf_bsdf().
+    } else {
+      // difuso con su MIS
+      float pdf_dif = cos_s / PI;
+      w_dif = 1.0;   // idem: la luz no es intersectable por el BSDF
+      float nivel_d = m.extra.z > 0.0 ? m.extra.z : 0.5;
+      float F0_d = 0.08 * nivel_d;
+      // mismo (1-F0) que usa el rebote difuso, si no la luz directa sale ~4% arriba
+      dif = alb / PI * cos_s * (1.0 - F0_d);
+      if (m.props.z > 0.0) {
+        float cs_t = dot(-n, dir);
+        if (cs_t > 0.0) dif += alb / PI * cs_t * m.props.z;
+      }
+      // especular dielectrico del Principled, con SU pdf (VNDF) para el MIS
+      float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
+      float F0 = 0.08 * nivel;
+      vec3 Hh = normalize(V + dir);
+      float NoH = max(0.0, dot(n, Hh));
+      float VoH = max(0.0, dot(V, Hh));
+      float a2 = max(0.02, rough * rough);
+      float NoV = max(1e-4, dot(n, V));
+      float D = D_ggx(NoH, a2);
+      float G1v = G1_smith(NoV, a2);
+      float G1l2 = G1_smith(cos_s, a2);
+      vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
+      esp_t = D * G1v * G1l2 * F / (4.0 * NoV * max(1e-4, cos_s)) * cos_s;
+      float pdf_esp = D * G1_smith(NoV, a2) / (4.0 * NoV);
+      w_esp = 1.0;
+      dif = dif * (aten * saten) + m.stint.rgb * (sheen_t * aten);
+      esp_t = esp_t * (aten * saten) + coat_t;
+      bsdf = dif * w_dif + esp_t * w_esp;
+    }
+    float kk = es_ent ? 1.0 : float(K);      // el entorno es su propia tecnica
+    float inv = peso_mis / (p_sel * kk);
+    if (esp) {
+      esp_out += le * (bsdf * (aten * saten) * cos_s + coat_t) * inv;
+      acum += le * (m.stint.rgb * (sheen_t * aten)) * inv;
+    } else {
+      acum += le * (dif * w_dif) * inv;
+      esp_out += le * (esp_t * w_esp) * inv;
+    }
+  }
+  return acum;
+}
+
+
+// ---------------------------------------------------------------- medio
+float densidad_medio(vec3 x) {
+  if (params.medio.x <= 0.0) return 0.0;
+  if (params.medio.w <= 0.0) return params.medio.x;
+  float h = max(0.0, x.z) / params.medio.w;
+  return params.medio.x * exp(-h);
+}
+
+// Delta tracking: avanza por el rayo hasta chocar con una particula o con la geometria.
+// Devuelve true si hubo colision en el medio (t_med valido).
+bool delta_track(vec3 o, vec3 d, float tmax, inout uint rng, out float t_med) {
+  float smax = params.medio.x;
+  if (smax <= 0.0) return false;
+  float t = 0.0;
+  for (int i = 0; i < 64; i++) {
+    t -= log(1.0 - rnd(rng)) / smax;
+    if (t >= tmax) return false;
+    vec3 x = o + d * t;
+    if (rnd(rng) < densidad_medio(x) / smax) {
+      t_med = t;
+      return true;
+    }
+  }
+  return false;
+}
+
+// NEE desde un punto del medio: fase isotropica, sin coseno
+vec3 luz_medio(vec3 p, inout uint rng, ivec2 px, int reb) {
+  vec3 acum = vec3(0);
+  int nluces = int(params.counts.z);
+  if (nluces <= 0) return acum;
+  int K = min(8, nluces);
+  for (int k = 0; k < K; k++) {
+    float u_sel = (float(k) + rnd(rng)) / float(K);
+    float p_sel = 0.0;
+    // el medio es isotropico: sin normal no hay correccion por coseno
+    int i = elegir_luz_bvh(p, vec3(0.0), u_sel, p_sel);
+    if (p_sel <= 0.0) p_sel = max(1e-6, cdf_val(i) - (i > 0 ? cdf_val(i - 1) : 0.0));
+    Light L = lights[i];
+    vec3 dir; float dist = 0.0; vec3 le; float area_luz = 0.0, cos_l = 1.0;
+    if (L.props.w < 0.5) {
+      float radio = max(0.001, L.props.y * 0.5);
+      vec3 nL = normalize(L.dir.xyz);
+      vec3 t1 = abs(nL.z) < 0.9 ? normalize(cross(nL, vec3(0, 0, 1))) : normalize(cross(nL, vec3(1, 0, 0)));
+      vec3 t2 = normalize(cross(nL, t1));
+      vec2 u = bn(px, 1 + (i & 1), reb);
+      float r = radio * sqrt(u.x);
+      float a = 2.0 * PI * u.y;
+      vec3 q = L.pos.xyz + t1 * (r * cos(a)) + t2 * (r * sin(a));
+      vec3 dq = q - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      cos_l = dot(nL, -dir);
+      if (cos_l <= 0.0) continue;
+      area_luz = PI * radio * radio;
+      le = L.color.rgb * (L.props.x / (area_luz * PI)) * (area_luz * cos_l / (dist * dist));
+    } else if (L.props.w < 1.5) {
+      vec3 dq = L.pos.xyz - p;
+      dist = length(dq);
+      if (dist < 1e-6) continue;
+      dir = dq / dist;
+      le = L.color.rgb * (L.props.x / (4.0 * PI * dist * dist));
+    } else {
+      dir = normalize(-L.dir.xyz);
+      le = L.color.rgb * L.props.x;
+      dist = 1e30;
+    }
+    if (dist < 1e29 && ocluido(p, dir, dist)) continue;
+    // fase isotropica: 1/(4 pi), sin coseno
+    acum += le * (1.0 / (4.0 * PI)) / (p_sel * float(K));
+  }
+  return acum;
+}
+
+vec3 esfera_uniforme(float u1, float u2) {
+  float z = 1.0 - 2.0 * u1;
+  float r = sqrt(max(0.0, 1.0 - z * z));
+  float phi = 2.0 * PI * u2;
+  return vec3(r * cos(phi), r * sin(phi), z);
+}
+
+
+// Aplica una normal map con TBN derivado de las UV del triangulo (sin tangentes).
+vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc,
+                    vec2 gu, vec2 gv) {
+  if (idx < 0) return n;
+  vec3 t = muestrear_textura(idx, uv, gu, gv) * 2.0 - 1.0;
+  vec3 dp1 = b - a;
+  vec3 dp2 = c - a;
+  vec2 du1 = ub - ua;
+  vec2 du2 = uc - ua;
+  float det = du1.x * du2.y - du2.x * du1.y;
+  if (abs(det) < 1e-12) return n;
+  vec3 T = normalize((dp1 * du2.y - dp2 * du1.y) / det);
+  vec3 Tn = normalize(T - n * dot(n, T));
+  // UVs espejadas (det < 0): la bitangente va al reves. Sin esto el normal map
+  // sale con el relieve invertido en las caras con UV negativa.
+  vec3 Bn = cross(n, Tn) * (det < 0.0 ? -1.0 : 1.0);
+  return normalize(Tn * t.x + Bn * t.y + n * t.z);
+}
+
+vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cobertura) {
+  cobertura = params.film.y != 0u ? 0.0 : 1.0;
+  vec3 aporte = vec3(0);
+  vec3 peso = vec3(1);
+  uint rng = hash_u(uint(px.x) * 1973u + uint(px.y) * 9277u + uint(semilla) * 26699u) | 1u;
+
+  // NEE de mallas emisivas: la emision que trae un rayo de BSDF difuso ya la
+  // cubre el muestreo de luces, asi que solo se suma en el rayo de camara o
+  // cuando el rebote anterior fue especular (espejo: NEE no puede hacerlo).
+  g_pb_nee = -1.0;
+  bool delta_prev = true;
+  g_pdf_nee_ant = 0.0;
+  vec3 p_ant = o;                     // punto del rebote anterior (MIS de emisivos)
+  vec3 n_ant = vec3(0.0, 0.0, 1.0);   // superficie del rebote anterior: MIS con el entorno
+  vec3 V_ant = vec3(0.0, 0.0, 1.0);
+  Mat m_ant = mats[0];
+  vec3 alb_ant = vec3(0.5);
+  float rough_ant = 0.5;
+  for (int reb = 0; reb < int(params.dims.w); reb++) {
+    float t; int ti; float u, v;
+    bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
+    float tmax = hay_geo ? t : 1e30;
+    bool es_delta = false;   // el proximo rebote, especular puro?
+
+    // medio: si la particula aparece antes que la geometria, dispersamos
+    if (params.medio.x > 0.0) {
+      float t_med = 0.0;
+      if (delta_track(o, d, tmax, rng, t_med)) {
+        cobertura = 1.0;
+        vec3 x = o + d * t_med;
+        // El medio dispersa luz difusa. Tiene que entrar en un pase: el beauty
+        // se reconstruye como suma de los cinco y `aporte` se descarta.
+        vec3 cm = peso * luz_medio(x, rng, px, reb);
+        aporte += cm;
+        ps.dif_ind += cm;
+        d = esfera_uniforme(rnd(rng), rnd(rng));
+        o = x + d * 1e-4;
+        peso *= params.medio.y;
+        delta_prev = true;   // el entorno no se muestrea desde el medio
+        continue;
+      }
+    }
+
+    if (!hay_geo) {
+      // Ocultar solo el World visto por camara; conserva su iluminacion y reflejos.
+      if (params.film.y != 0u && cobertura == 0.0) break;
+      // El cielo es emision: si solo va a `aporte`, main lo descarta al
+      // reconstruir el beauty como suma de los cinco pases (salia negro).
+      vec3 cielo;
+      if (hay_entorno()) {
+        // MIS: la NEE del entorno tambien muestrea esas direcciones. Si el
+        // rebote anterior fue delta (espejo, vidrio) la luz no puede generar
+        // esa direccion: el peso es 1.
+        float w = 1.0;
+        if (!delta_prev) {
+          float pb = pdf_bsdf(n_ant, V_ant, d, m_ant, rough_ant, alb_ant);
+          float pe = pdf_entorno(d);
+          w = pb / max(1e-9, pb + pe);
+        }
+        cielo = peso * entorno(d) * w;
+      } else {
+        cielo = peso * params.mundo.rgb * params.mundo.w;
+      }
+      aporte += cielo;
+      ps.emi += cielo;
+      break;
+    }
+    Tri tr = tris[ti];
+    vec3 d_entrada = d;   // direccion con la que llegamos (para el MIS del entorno)
+    vec3 p = o + d * t;
+    vec3 n_geo = normal_tri(tr, u, v);
+    vec3 n = n_geo;
+    if (dot(n, d) > 0.0) n = -n;
+
+    Mat m = mats[tr.md.x];
+    vec2 gu, gv;
+    gradientes_uv(tr, t, d, n, gu, gv);
+    if (m.norm.y > -0.5) {
+      // alpha cutout: el texel es transparente, el rayo sigue de largo sin
+      // sombrear ni sumar nada (las sombras lo resuelven en ocluido)
+      vec2 uva = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+      if (alfa_textura(int(m.norm.y), uva, gu, gv) < m.norm.z) {
+        o = p + d * 1e-3;
+        continue;
+      }
+    }
+    cobertura = 1.0;
+    if (m.norm.x > -0.5) {
+      vec2 uvn = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+      n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,
+                         tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
+    }
+    vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+    vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
+    vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p);
+    if (proc.x >= 0.0) alb = proc;
+    float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
+    float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t, gu, gv).r : m.props.x;
+    // Path simplification (Burley et al. 2018, 4.1.3): en rebotes secundarios
+    // se sube la rugosidad minima. Los caminos casi-causticos (glossy -> difuso)
+    // son los que dejan grano que ningun denoiser limpia sin comerse el detalle.
+    // Es un sesgo deliberado y por eso va apagado (BTR_ROUGH_MIN=0).
+    if (reb > 0 && params.ajustes.y > 0.0) rough = max(rough, params.ajustes.y);
+
+    // Vidrio: Fresnel dielectrico + reflexion o refraccion. Sin NEE (es especular).
+    if (m.extra.x > 0.5) {
+      bool dentro = dot(d, n_geo) > 0.0;
+      vec3 ng = dentro ? -n_geo : n_geo;
+      float eta = dentro ? m.extra.y : 1.0 / max(1e-3, m.extra.y);
+      float a = max(0.005, rough * rough);
+      vec3 V = -d;
+      vec3 H;
+      if (a < 0.02) {
+        H = ng;                       // vidrio liso
+      } else {
+        // vidrio rugoso: microfacetas con VNDF
+        vec3 bt, bb;
+        base_local(ng, bt, bb);
+        vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, ng));
+        vec2 ug = bn(px, 5 + (reb & 1), reb);
+        vec3 Hl = sample_vndf(Vl, a, ug);
+        H = normalize(bt * Hl.x + bb * Hl.y + ng * Hl.z);
+      }
+      float VoH = clamp(dot(V, H), 0.0, 1.0);
+      float F = fresnel_diel(VoH, eta);
+      if (rnd(rng) < F) {
+        d = normalize(reflect(d, H));
+        es_delta = true;
+        o = p + d * 1e-3;
+      } else {
+        vec3 rr = refract(d, H, eta);
+        if (dot(rr, rr) < 1e-6) {
+          d = normalize(reflect(d, H));
+          o = p + d * 1e-3;
+        } else {
+          d = normalize(rr);
+          o = p + d * 1e-3;
+          // Solo al entrar: aplicar alb tambien al salir elevaba el color al
+          // cuadrado. Al salir la atenuacion ya la llevo el paso de entrada.
+          if (dot(n_geo, d) < 0.0) peso *= alb;
+        }
+      }
+      delta_prev = true;   // vidrio: la refraccion/reflexion es especular
+      continue;
+    }
+
+    // Emision de malla: se suma en el rayo de camara/specular, o cuando el
+    // rebote anterior era glossy (lóbulo estrecho). En ese segundo caso la NEE
+    // del triangulo se salta (mismo umbral 0.35 en luz_directa), asi que una
+    // sola tecnica cubre cada camino y no hay doble conteo.
+    // MIS de mallas emisivas: PENDIENTE. La version con pdf_luz_bvh() metia
+    // +25% de energia (la emision de las tiras se sumaba por NEE y por BSDF a
+    // la vez): falta un pase de depuracion por camino. Se deja la regla de
+    // antes, que con BTR_EMI_GLOSSY=0 no doble cuenta.
+    if (params.calidad.w > 50.0 && m.emi.w > 1e-4 && !delta_prev && g_pdf_nee_ant > 0.0) {
+      // DEPURACION MIS: mismo camino, pdf de la NEE (rebote anterior) contra la
+      // que se calcula en el impacto. R = ratio, G = marca.
+      uint prof_e = tr.md.z > 0u ? tr.md.z - 1u : 0u;
+      vec3 cr = cross(tr.b.xyz - tr.a.xyz, tr.c.xyz - tr.a.xyz);
+      float area_t = 0.5 * length(cr);
+      float cosl = abs(dot(normalize(cr), -d_entrada));
+      float dd = length(p - p_ant);
+      if (area_t > 1e-12 && cosl > 1e-6 && dd > 1e-6 && prof_e > 0u) {
+        float psel = pdf_luz_bvh(p_ant, n_ant, tr.md.y, prof_e);
+        float kk_h = float(min(reb - 1 <= 0 ? (params.calidad.x > 0.0 ? int(params.calidad.x) : 2) : (params.calidad.y > 0.0 ? int(params.calidad.y) : 1), int(params.counts.z)));
+        float pd_h = psel * (dd * dd) / (area_t * cosl);
+        ps.dif_ind += vec3(pd_h / g_pdf_nee_ant, 100.0, 0.0);
+      }
+    }
+    if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01 && g_pb_nee > 0.0 &&
+        dot(d_entrada, g_dir_nee) > 0.999 && m.emi.w > 1e-4) {
+      // DEPURACION: R = pdf_bsdf en el impacto, G = la que uso la NEE para esa
+      // misma direccion. Si no coinciden, los pesos del MIS no suman 1.
+      float pb_h = pdf_bsdf(n_ant, V_ant, d_entrada, m_ant, rough_ant, alb_ant);
+      int ip = px.y * int(params.dims.x) + px.x;
+      posicion[ip] = vec4(pb_h, g_pb_nee, 1e9, 1.0);
+    }
+    if (m.emi.w > 1e-4 && (delta_prev || rough_ant < params.ajustes.x))
+      ps.emi += peso * m.emi.rgb * m.emi.w;
+    if (m.emi.w < 1.0) {
+      vec3 esp_ld;
+      vec3 dif_ld = luz_directa(p, n, m, -d, metal > 0.5, rng, px, reb, alb, rough, esp_ld);
+      bool prim = (reb == 0);
+      if (metal > 0.5) {
+        if (prim) ps.esp_dir += peso * (dif_ld + esp_ld);
+        else ps.esp_ind += peso * (dif_ld + esp_ld);
+      } else {
+        if (prim) { ps.dif_dir += peso * dif_ld; ps.esp_dir += peso * esp_ld; }
+        else { ps.dif_ind += peso * dif_ld; ps.esp_ind += peso * esp_ld; }
+      }
+    }
+
+    vec2 u2 = bn(px, 1 + (reb & 1), reb);
+    if (metal > 0.5) {
+      vec3 V = -d;
+      // El coat tambien existe sobre metal (pintura de auto): se muestrea con
+      // su probabilidad y la base metalica se atenua por lo que refleja.
+      float pco_m = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+      float NoVm = max(1e-4, dot(n, V));
+      float caten = 1.0, csaten = 1.0;
+      if (m.coat.x > 1e-4)
+        caten = clamp(1.0 - m.coat.x * fresnel_diel(NoVm, 1.0 / max(1.001, m.coat.z)), 0.0, 1.0);
+      if (m.sheen.x > 1e-4)
+        csaten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V, clamp(m.sheen.y, 0.02, 1.0)), 0.0, 1.0);
+      if (pco_m > 0.0 && rnd(rng) < pco_m) {
+        float ac = max(0.02, m.coat.y * m.coat.y);
+        vec3 bt0, bb0;
+        base_local(n, bt0, bb0);
+        vec3 Vl0 = vec3(dot(V, bt0), dot(V, bb0), dot(V, n));
+        vec3 Hl0 = sample_vndf(Vl0, ac, u2);
+        vec3 H0 = normalize(bt0 * Hl0.x + bb0 * Hl0.y + n * Hl0.z);
+        vec3 Ld0 = reflect(-V, H0);
+        float NoL0 = dot(n, Ld0);
+        if (NoL0 <= 0.0) break;
+        float Fc0 = fresnel_diel(max(0.0, dot(V, H0)), 1.0 / max(1.001, m.coat.z));
+        peso *= m.ctint.rgb * (m.coat.x * Fc0 * G1_smith(NoL0, ac)) / pco_m;
+        d = normalize(Ld0);
+      } else {
+      float pbase_m = max(0.1, 1.0 - pco_m);
+      vec3 bt, bb;
+      base_local(n, bt, bb);
+      vec3 Vl = vec3(dot(V, bt), dot(V, bb), dot(V, n));
+      float a = max(0.02, rough * rough);
+      vec3 Hl = sample_vndf(Vl, a, u2);
+      vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
+      vec3 Ld = reflect(-V, H);
+      float NoL = dot(n, Ld);
+      if (NoL <= 0.0) break;
+      float NoV = max(1e-4, dot(n, V));
+      float VoH = max(0.0, dot(V, H));
+      vec3 F = alb + (1.0 - alb) * pow(1.0 - VoH, 5.0);
+      // Smith separable: G2/G1(V) = G1(L) <= 1. Con la version height-correlated
+      // el cociente explotaba en angulos rasantes (fireflies por todos lados).
+      float G1v = G1_smith(NoV, a);
+      float G1l = G1_smith(NoL, a);
+      vec3 comp = (params.medio.z < -700.0) ? vec3(1.0) : compensacion_energia(alb, NoV, a);
+      peso *= F * G1l * comp / pbase_m * caten * csaten;
+      es_delta = (rough < 0.03);
+      d = normalize(Ld);
+      }
+    } else {
+      float pt = clamp(m.props.z, 0.0, 1.0) * 0.5;
+      bool trans = (pt > 0.0) && (rnd(rng) < pt);
+      if (trans) {
+        d = hemisferio(-n, u2.x, u2.y);   // hacia adentro, sin invertir
+        peso *= alb / max(pt, 1e-3);
+        es_delta = true;                  // transmision: NEE no la cubre
+      } else {
+        // Dielectrico: difuso + especular GGX. F0 = 0.08 * "Specular IOR Level"
+        // (nivel 0.5 -> 0.04, el valor tipico del Principled).
+        float nivel = m.extra.z > 0.0 ? m.extra.z : 0.5;
+        float F0 = 0.08 * nivel;
+        vec3 V0 = -d;
+        float NoV0 = max(1e-4, dot(n, V0));
+        float aten = 1.0;
+        if (m.coat.x > 1e-4)
+          aten = clamp(1.0 - m.coat.x * fresnel_diel(NoV0, 1.0 / max(1.001, m.coat.z)), 0.0, 1.0);
+        float saten = 1.0;
+        if (m.sheen.x > 1e-4)
+          saten = clamp(1.0 - m.sheen.x * sheen_albedo(n, V0, clamp(m.sheen.y, 0.02, 1.0)), 0.0, 1.0);
+        // Reparto de probabilidad entre los cuatro lobes del Principled.
+        float psh = clamp(m.sheen.x, 0.0, 1.0) * 0.5;
+        float pco = clamp(m.coat.x, 0.0, 1.0) * 0.5;
+        // normalizadas: con peso 1 en ambos, psh+pco=1 tapaba la base entera
+        float pbase = max(0.10, 1.0 - psh - pco);
+        float suma_p = psh + pco + pbase;
+        psh /= suma_p; pco /= suma_p;
+        float pr = pbase / suma_p;
+        float p_spec = p_spec_dielectrico(m, alb, NoV0);
+        float rr = rnd(rng);
+        if (rr < psh) {
+          // sheen: muestreo exacto por LTC (f*cos/pdf = albedo)
+          float fac;
+          vec3 ldir = sheen_sample(n, V0, clamp(m.sheen.y, 0.02, 1.0), u2, fac);
+          peso *= m.stint.rgb * (m.sheen.x * fac * aten) / psh;
+          d = ldir;
+        } else if (rr < psh + pco) {
+          // coat: GGX dielectrico con su propio IOR y rugosidad
+          float ac = max(0.02, m.coat.y * m.coat.y);
+          vec3 bt, bb;
+          base_local(n, bt, bb);
+          vec3 Vl = vec3(dot(V0, bt), dot(V0, bb), dot(V0, n));
+          vec3 Hl = sample_vndf(Vl, ac, u2);
+          vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
+          vec3 Ld = reflect(-V0, H);
+          float NoL = dot(n, Ld);
+          if (NoL <= 0.0) break;
+          float Fc = fresnel_diel(max(0.0, dot(V0, H)), 1.0 / max(1.001, m.coat.z));
+          peso *= m.ctint.rgb * (m.coat.x * Fc * G1_smith(NoL, ac)) / pco;
+          d = normalize(Ld);
+        } else if (rnd(rng) < p_spec) {
+          vec3 bt, bb;
+          base_local(n, bt, bb);
+          vec3 Vl = vec3(dot(V0, bt), dot(V0, bb), dot(V0, n));
+          float a2 = max(0.02, rough * rough);
+          vec3 Hl = sample_vndf(Vl, a2, u2);
+          vec3 H = normalize(bt * Hl.x + bb * Hl.y + n * Hl.z);
+          vec3 Ld = reflect(-V0, H);
+          float NoL = dot(n, Ld);
+          if (NoL <= 0.0) break;
+          float NoV = max(1e-4, dot(n, V0));
+          float VoH = max(0.0, dot(V0, H));
+          vec3 F = vec3(F0) + (1.0 - F0) * pow(1.0 - VoH, 5.0);
+          float G1l = G1_smith(NoL, a2);
+          peso *= ((1.0 / p_spec) / pr) * F * G1l * aten * saten;
+          es_delta = (rough < 0.03);
+          d = normalize(Ld);
+        } else {
+          d = hemisferio(n, u2.x, u2.y);
+          peso *= ((1.0 / (1.0 - p_spec)) / pr) * alb * (1.0 - F0) * aten * saten;
+        }
+      }
+    }
+    // El offset va SIEMPRE en la direccion del rayo. Con p + n*1e-3 el rayo de
+    // SSS (d = hemisferio(-n), hacia adentro) nacia fuera de la superficie y
+    // volvia a golpear la misma cara.
+    delta_prev = es_delta;
+    // lo que necesita el MIS del entorno si este rayo se escapa al cielo
+    n_ant = n;
+    V_ant = -d_entrada;
+    p_ant = p;
+    m_ant = m;
+    alb_ant = alb;
+    rough_ant = rough;
+    o = p + d * 1e-3;
+
+    float pv = max(peso.x, max(peso.y, peso.z));
+    if (reb > 2) {
+      // piso 0.05: sin el, un material oscuro da 1/pv enorme y aparecen fireflies
+      float pr = clamp(pv, 0.05, 0.95);
+      if (rnd(rng) > pr) break;
+      peso /= pr;
+    }
+    if (pv < 1e-4) break;
+  }
+  return aporte;
+}
+
+// Filter Importance Sampling: en vez de jitter uniforme dentro del pixel (que
+// deja escalones en los bordes), se muestrea una gaussiana truncada de sigma
+// 0.45 px. El filtro va integrado en el muestreo, asi que no hay peso que
+// aplicar; el costo es un log y un sqrt por pixel (BTR_JITTER_GAUSS=1).
+vec2 jitter_pixel(vec2 u) {
+  if (params.ajustes.z < 0.5) return u;          // box: comportamiento de antes
+  float r = sqrt(-2.0 * log(max(1e-5, u.x))) * 0.45;
+  float phi = 6.28318530718 * u.y;
+  return vec2(0.5) + clamp(vec2(cos(phi), sin(phi)) * r, vec2(-1.1), vec2(1.1));
+}
+
+void main() {
+  ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+  if (px.x >= int(params.dims.x) || px.y >= int(params.dims.y)) return;
+
+  vec3 fw = normalize(params.camTarget.xyz - params.camPos.xyz);
+  vec3 rt = normalize(cross(fw, params.camUp.xyz));
+  vec3 up = normalize(cross(rt, fw));
+  float mitad = tan(params.camUp.w * 0.5);
+  float aspecto = float(params.dims.x) / float(params.dims.y);
+  // Tamaño angular de un pixel: lo usan los gradientes de textura (mipmaps).
+  // cam2.w es un sesgo en octavas (BTR_TEX_LOD) sobre ese footprint.
+  g_fp_pixel = 2.0 * mitad / float(params.dims.y) * exp2(params.cam2.w);
+  g_cam_rt = rt;
+  g_cam_up = up;
+
+  vec3 color = vec3(0);
+  // Adaptive sampling (BTR_ADAPT = error relativo objetivo, 0 = apagado).
+  // Si el pixel ya convergio no se traza: se vuelve a sumar su propia media,
+  // que deja el promedio intacto y no obliga a tocar el divisor del host.
+  // Se exige un minimo de pasadas porque la varianza de las primeras es ruido.
+  if (params.film.y == 0u && params.calidad.w > 0.0 && params.calidad.w < 1.0) {
+    float n_prev = float(params.film.z);
+    if (n_prev >= 32.0) {
+      int ii = px.y * int(params.dims.x) + px.x;
+      vec4 acc = salida[ii];
+      float med = dot(acc.xyz, vec3(0.2126, 0.7152, 0.0722)) / n_prev;
+      float var = max(0.0, acc.w / n_prev - med * med);
+      if (sqrt(var) / max(1e-4, med) < params.calidad.w) {
+        // Un pase son params.dims.z muestras: al no trazarlas hay que sumar la
+        // media tantas veces como muestras se saltan, o el host (que divide por
+        // pasa * por_pasada) deja el pixel cada vez mas oscuro.
+        float pp = float(params.dims.z);
+        // La varianza se conserva: el cuarto canal guarda sum(L^2), no sum(L)^2.
+        // Con pp*med*med la varianza estimada del pixel se iba a 0 y el denoiser
+        // lo trataba distinto que a sus vecinos activos (parches).
+        float l2 = acc.w / n_prev;
+        salida[ii] = acc + vec4(acc.xyz * (pp / n_prev), pp * l2);
+        // Los pases tambien: pases_salida guarda la suma de la pasada y su w
+        // sube 1 por PASADA (no por muestra), asi que se replica una pasada.
+        for (int k = 0; k < 5; k++) {
+          vec4 pk = pases_salida[ii * 5 + k];
+          float wv = 1.0;
+          if (k == 4) wv = pp;
+          else if (k == 0 || k == 2) wv = pp * (n_prev > 0.0 ? pk.w / n_prev : 0.0);
+          pases_salida[ii * 5 + k] = pk + vec4(pk.rgb * pp / n_prev, wv);
+        }
+        return;
+      }
+    }
+  }
+  float apertura = params.cam2.x;
+  float foco = max(0.05, params.cam2.y);
+
+  Pases pases_px = Pases(vec3(0), vec3(0), vec3(0), vec3(0), vec3(0));
+  // Suma de L^2 POR MUESTRA (no del lote): elevar al cuadrado la suma de las
+  // por_pasada muestras metia un factor por_pasada^2 y la varianza que veia el
+  // denoiser era 3*media^2 + sigma^2, o sea ~1.7 constante en toda la imagen.
+  float sum_lum2 = 0.0;
+  // Varianza SEPARADA difusa / especular: el host la usa para filtrar cada pase
+  // con su propio ruido. Con una sola varianza, un reflejo ruidoso inflaba la de
+  // la difusa y el denoiser borraba la textura de la pared (backroom2).
+  float sum_lum2_dif = 0.0;
+  float sum_lum2_esp = 0.0;
+  float sum_cobertura = 0.0;
+  for (int s = 0; s < int(params.dims.z); s++) {
+    g_muestra = int(params.film.z) + s;
+    vec2 j = jitter_pixel(bn(px, 0, 0));
+    vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
+    float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
+    float sy = (1.0 - 2.0 * uv.y) * mitad;
+    vec3 dir = normalize(fw + rt * sx + up * sy);
+    // Camara de lente delgada: el rayo sale del diafragma y apunta al plano
+    // de foco. Con apertura 0 queda la pinhole de siempre.
+    vec3 origen = params.camPos.xyz;
+    if (apertura > 1e-6) {
+      vec2 disco = sample_disk(bn(px, 6, 0)) * apertura;
+      origen += rt * disco.x + up * disco.y;
+      vec3 objetivo = params.camPos.xyz + dir * (foco / max(0.05, dot(dir, fw)));
+      dir = normalize(objetivo - origen);
+    }
+    Pases antes = pases_px;
+    float cobertura;
+    color += traza(origen, dir, px, hash_u(params.film.x ^ uint(g_muestra)), pases_px, cobertura);
+    sum_cobertura += cobertura;
+    // Clamp de fireflies POR MUESTRA: si se aplica a la suma de las 4 muestras
+    // del dispatch, el brillo depende de BTR_POR_PASADA (medido: 4x con pp=4).
+    Pases d;
+    d.dif_dir = pases_px.dif_dir - antes.dif_dir;
+    d.dif_ind = pases_px.dif_ind - antes.dif_ind;
+    d.esp_dir = pases_px.esp_dir - antes.esp_dir;
+    d.esp_ind = pases_px.esp_ind - antes.esp_ind;
+    d.emi = pases_px.emi - antes.emi;
+    // Clamp SEPARADO de directa e indirecta. Un solo limite de 64 sobre el
+    // pixel entero dejaba pasar los fireflies de los rebotes secundarios (los
+    // que quedan como motas amarillas): la directa legitima puede valer miles y
+    // la indirecta casi nunca pasa de 1-2, asi que se acotan por separado.
+    // La emision y la directa usan el limite normal; la indirecta, uno mucho
+    // mas bajo (BTR_CLAMP_IND, 8 por defecto).
+    vec3 tot_dir = d.dif_dir + d.esp_dir + d.emi;
+    vec3 tot_ind = d.dif_ind + d.esp_ind;
+    float lum_dir = dot(tot_dir, vec3(0.2126, 0.7152, 0.0722));
+    float lum_ind = dot(tot_ind, vec3(0.2126, 0.7152, 0.0722));
+    float lim = params.cam2.z > 0.0 ? params.cam2.z : 64.0;
+    float lim_ind = params.ajustes.w > 0.0 ? params.ajustes.w : lim;
+    if (lim_ind > lim) lim_ind = lim;
+    float e_dir = 1.0, e_ind = 1.0;
+    if (!(lum_dir >= 0.0) || isinf(lum_dir)) e_dir = 0.0;
+    else if (lum_dir > lim) e_dir = lim / lum_dir;
+    if (!(lum_ind >= 0.0) || isinf(lum_ind)) e_ind = 0.0;
+    else if (lum_ind > lim_ind) e_ind = lim_ind / lum_ind;
+    {
+      float lm = lum_dir * e_dir + lum_ind * e_ind;
+      sum_lum2 += lm * lm;
+      // Por lobulo, con los MISMOS factores de clamp: la suma de las dos
+      // luminancias al cuadrado no es igual a (lm_dif + lm_esp)^2 y por eso se
+      // acumulan por separado en el .w de dif_dir y esp_dir.
+      float lm_d = dot(d.dif_dir * e_dir + d.dif_ind * e_ind, vec3(0.2126, 0.7152, 0.0722));
+      float lm_s = dot(d.esp_dir * e_dir + d.esp_ind * e_ind, vec3(0.2126, 0.7152, 0.0722));
+      sum_lum2_dif += lm_d * lm_d;
+      sum_lum2_esp += lm_s * lm_s;
+    }
+    if (e_dir < 1.0 || e_ind < 1.0) {
+      pases_px.dif_dir = antes.dif_dir + d.dif_dir * e_dir;
+      pases_px.dif_ind = antes.dif_ind + d.dif_ind * e_ind;
+      pases_px.esp_dir = antes.esp_dir + d.esp_dir * e_dir;
+      pases_px.esp_ind = antes.esp_ind + d.esp_ind * e_ind;
+      pases_px.emi = antes.emi + d.emi * e_dir;
+    }
+  }
+
+  // El beauty se reconstruye sumando los cinco pases.
+  color = pases_px.dif_dir + pases_px.dif_ind + pases_px.esp_dir +
+          pases_px.esp_ind + pases_px.emi;
+
+  int i = px.y * int(params.dims.x) + px.x;
+  // El clamp ya se hizo por muestra arriba; aca solo queda cubrir el NaN raro.
+  float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+  float esc = 1.0;
+  if (!(lum >= 0.0) || isinf(lum)) {
+    color = vec3(0.0);
+    esc = 0.0;
+  }
+  // El componente w acumula la luminancia al cuadrado: con eso el host estima la
+  // varianza real por pixel (mean(L^2) - mean(L)^2) y el denoiser filtra mas
+  // donde hay mas ruido y menos donde la imagen ya esta limpia.
+  // La cobertura se acumula por muestra en el cuarto canal del pase de emision.
+  salida[i] += vec4(color, sum_lum2);
+  // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
+  pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, sum_lum2_dif);
+  pases_salida[i * 5 + 1] += vec4(pases_px.dif_ind * esc, 1.0);
+  pases_salida[i * 5 + 2] += vec4(pases_px.esp_dir * esc, sum_lum2_esp);
+  pases_salida[i * 5 + 3] += vec4(pases_px.esp_ind * esc, 1.0);
+  pases_salida[i * 5 + 4] += vec4(pases_px.emi * esc, sum_cobertura);
+
+  // AOV y AO por pasadas: antes el AO eran 12 rayos fijos en la pasada 1 y se
+  // quedaba ahi aunque renderizaras 512 spp. Ahora entra un rayo de AO cada
+  // `intervalo` pasadas (direccion distinta cada vez), el albedo y la normal se
+  // acumulan y el host los normaliza. Cada pasada cuesta un rayo primario y uno
+  // de AO, por eso el intervalo: 1 = todas las pasadas (lo mejor para el EXR),
+  // 4 = por defecto (+3% de tiempo y 8 muestras a 128 spp).
+  int intervalo = params.calidad.z > 0.0 ? int(params.calidad.z) : 4;
+  if ((int(params.counts.w) - 1) % intervalo == 0) {
+  vec2 j0 = bn(px, 0, 0);
+  vec2 uv0 = (vec2(px) + j0) / vec2(params.dims.xy);
+  float sx0 = (2.0 * uv0.x - 1.0) * mitad * aspecto;
+  float sy0 = (1.0 - 2.0 * uv0.y) * mitad;
+  vec3 dir0 = normalize(fw + rt * sx0 + up * sy0);
+  vec3 alb, nor, pos0; float dist0, ao0, rough0;
+  aov(params.camPos.xyz, dir0, px, params.counts.w, alb, nor, dist0, pos0, ao0, rough0);
+  albedo[i] += vec4(alb, ao0);      // a = oclusion ambiental (media en el host)
+  normal[i] += vec4(nor, dist0);    // w = profundidad del primer impacto
+  posicion[i] = vec4(pos0, rough0); // w = rugosidad del primer impacto (guia del denoiser)
+  }
+}

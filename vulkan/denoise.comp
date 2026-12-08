@@ -11,10 +11,14 @@ layout(std430, binding = 2) readonly buffer Alb { vec4 alb[]; };
 layout(std430, binding = 3) readonly buffer Nor { vec4 nor[]; };
 // varianza relativa por pixel (desviacion/media) que deja el render: 0 = limpio.
 layout(std430, binding = 4) readonly buffer Var { float var[]; };
+// Rugosidad del primer impacto en .w (la escribe el path tracer en el G-buffer
+// de posiciones). Solo se usa cuando pc.extra.x = 1 (pase especular).
+layout(std430, binding = 5) readonly buffer Pos { vec4 pos[]; };
 
 layout(push_constant) uniform P {
   ivec4 dims;      // x=ancho, y=alto, z=paso, w=umbral de profundidad x1000
   vec4 umbrales;   // x=umbral albedo, y=umbral dot(normal)
+  vec4 extra;      // x=1 guia de rugosidad, y=rough minimo (espejo), z=caida
 } pc;
 
 // Dos superficies paralelas (una pared delante de otra) tienen la misma normal
@@ -39,6 +43,18 @@ void main() {
   int p = px.y * w + px.x;
   vec4 cp = src[p];
   float lum_p = dot(cp.rgb, LUMA);
+
+  // ---- guia de rugosidad (pase especular) ------------------------------
+  // Un vidrio pulido (rough < 0.05) es un espejo: filtrarlo borra el reflejo,
+  // que es el defecto medido en la esfera izquierda de vidrio. Se copia tal
+  // cual. Para el resto el peso del vecino cae con la diferencia de rugosidad,
+  // asi el esmerilado (0.35) se limpia sin arrastrar el pulido de al lado.
+  bool guia_rough = pc.extra.x > 0.5;
+  float rp = 0.0;
+  if (guia_rough) {
+    rp = pos[p].w;
+    if (rp < pc.extra.y) { dst[p] = cp; return; }
+  }
 
   // ---- prepaso anti-firefly (paso == 0) --------------------------------
   // El a-trous no puede quitar un firefly: su peso se normaliza por la
@@ -128,8 +144,9 @@ void main() {
       // Tolerancia segun la varianza real del pixel: donde el render ya converge
       // el vecino tiene que parecerse mucho; donde hay grano se acepta mas.
       float cv = clamp(var[p] * pc.umbrales.w, 0.0, 4.0);
-      float dc = abs(lum_p - lq) / (0.12 * lum_p * (1.0 + cv) + 0.02);
+      float dc = abs(lum_p - lq) / (0.12 * lum_p * (1.0 + cv) + max(pc.extra.w, 1e-6));
       float wgt = k1[dy + 2] * k1[dx + 2] * exp(-dc);
+      if (guia_rough) wgt *= exp(-abs(rp - pos[q].w) / max(1e-3, pc.extra.z));
       s += wgt * vq;
       ws += wgt;
     }

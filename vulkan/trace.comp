@@ -576,7 +576,7 @@ float ao_muestra(vec3 p, vec3 n_geo, vec3 n_sombra, vec2 u, uint rng) {
 }
 
 void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
-         out float dist, out vec3 pos, out float ao) {
+         out float dist, out vec3 pos, out float ao, out float rough) {
   float tt; int ti; float u, v;
   if (!trazar(o, d, 1e30, tt, ti, u, v)) {
     alb = vec3(0.0);
@@ -584,6 +584,7 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
     dist = 0.0;
     pos = vec3(0.0);
     ao = 1.0;
+    rough = 1.0;
     return;
   }
   Tri tr = tris[ti];
@@ -608,6 +609,9 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   nor = n_map;
   dist = tt;
   pos = o + d * tt;
+  // Rugosidad efectiva del primer impacto: la usa el denoiser para no borrar un
+  // reflejo nitido (vidrio pulido) y limpiar mas donde el especular es rugoso.
+  rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
   ao = ao_muestra(pos, n_geo, n_map, bn(px, 2, int(semilla & 7u)), hash_u(uint(px.x) * 733u + uint(px.y) * 929u + semilla * 7919u) | 1u);
 }
 
@@ -1714,12 +1718,19 @@ void main() {
         // media tantas veces como muestras se saltan, o el host (que divide por
         // pasa * por_pasada) deja el pixel cada vez mas oscuro.
         float pp = float(params.dims.z);
-        salida[ii] = acc + vec4(acc.xyz * (pp / n_prev), pp * med * med);
+        // La varianza se conserva: el cuarto canal guarda sum(L^2), no sum(L)^2.
+        // Con pp*med*med la varianza estimada del pixel se iba a 0 y el denoiser
+        // lo trataba distinto que a sus vecinos activos (parches).
+        float l2 = acc.w / n_prev;
+        salida[ii] = acc + vec4(acc.xyz * (pp / n_prev), pp * l2);
         // Los pases tambien: pases_salida guarda la suma de la pasada y su w
         // sube 1 por PASADA (no por muestra), asi que se replica una pasada.
         for (int k = 0; k < 5; k++) {
           vec4 pk = pases_salida[ii * 5 + k];
-          pases_salida[ii * 5 + k] = pk + vec4(pk.rgb * pp / n_prev, k == 4 ? pp : 1.0);
+          float wv = 1.0;
+          if (k == 4) wv = pp;
+          else if (k == 0 || k == 2) wv = pp * (n_prev > 0.0 ? pk.w / n_prev : 0.0);
+          pases_salida[ii * 5 + k] = pk + vec4(pk.rgb * pp / n_prev, wv);
         }
         return;
       }
@@ -1733,6 +1744,11 @@ void main() {
   // por_pasada muestras metia un factor por_pasada^2 y la varianza que veia el
   // denoiser era 3*media^2 + sigma^2, o sea ~1.7 constante en toda la imagen.
   float sum_lum2 = 0.0;
+  // Varianza SEPARADA difusa / especular: el host la usa para filtrar cada pase
+  // con su propio ruido. Con una sola varianza, un reflejo ruidoso inflaba la de
+  // la difusa y el denoiser borraba la textura de la pared (backroom2).
+  float sum_lum2_dif = 0.0;
+  float sum_lum2_esp = 0.0;
   float sum_cobertura = 0.0;
   for (int s = 0; s < int(params.dims.z); s++) {
     g_muestra = int(params.film.z) + s;
@@ -1783,6 +1799,13 @@ void main() {
     {
       float lm = lum_dir * e_dir + lum_ind * e_ind;
       sum_lum2 += lm * lm;
+      // Por lobulo, con los MISMOS factores de clamp: la suma de las dos
+      // luminancias al cuadrado no es igual a (lm_dif + lm_esp)^2 y por eso se
+      // acumulan por separado en el .w de dif_dir y esp_dir.
+      float lm_d = dot(d.dif_dir * e_dir + d.dif_ind * e_ind, vec3(0.2126, 0.7152, 0.0722));
+      float lm_s = dot(d.esp_dir * e_dir + d.esp_ind * e_ind, vec3(0.2126, 0.7152, 0.0722));
+      sum_lum2_dif += lm_d * lm_d;
+      sum_lum2_esp += lm_s * lm_s;
     }
     if (e_dir < 1.0 || e_ind < 1.0) {
       pases_px.dif_dir = antes.dif_dir + d.dif_dir * e_dir;
@@ -1811,9 +1834,9 @@ void main() {
   // La cobertura se acumula por muestra en el cuarto canal del pase de emision.
   salida[i] += vec4(color, sum_lum2);
   // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
-  pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, 1.0);
+  pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, sum_lum2_dif);
   pases_salida[i * 5 + 1] += vec4(pases_px.dif_ind * esc, 1.0);
-  pases_salida[i * 5 + 2] += vec4(pases_px.esp_dir * esc, 1.0);
+  pases_salida[i * 5 + 2] += vec4(pases_px.esp_dir * esc, sum_lum2_esp);
   pases_salida[i * 5 + 3] += vec4(pases_px.esp_ind * esc, 1.0);
   pases_salida[i * 5 + 4] += vec4(pases_px.emi * esc, sum_cobertura);
 
@@ -1830,10 +1853,10 @@ void main() {
   float sx0 = (2.0 * uv0.x - 1.0) * mitad * aspecto;
   float sy0 = (1.0 - 2.0 * uv0.y) * mitad;
   vec3 dir0 = normalize(fw + rt * sx0 + up * sy0);
-  vec3 alb, nor, pos0; float dist0, ao0;
-  aov(params.camPos.xyz, dir0, px, params.counts.w, alb, nor, dist0, pos0, ao0);
+  vec3 alb, nor, pos0; float dist0, ao0, rough0;
+  aov(params.camPos.xyz, dir0, px, params.counts.w, alb, nor, dist0, pos0, ao0, rough0);
   albedo[i] += vec4(alb, ao0);      // a = oclusion ambiental (media en el host)
   normal[i] += vec4(nor, dist0);    // w = profundidad del primer impacto
-  posicion[i] = vec4(pos0, 1.0);    // posicion world del primer impacto
+  posicion[i] = vec4(pos0, rough0); // w = rugosidad del primer impacto (guia del denoiser)
   }
 }

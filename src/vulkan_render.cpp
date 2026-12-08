@@ -1503,7 +1503,9 @@ static bool iniciar_vulkan(VkCtx &c) {
 static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
                         std::vector<float> &ilum, int w, int h, int iters,
                         const std::vector<float> *varianza = nullptr,
-                        float peso_var = 1.0f) {
+                        float peso_var = 1.0f,
+                        Buffer *pos_buf = nullptr,
+                        float rough_min = 0.0f, float rough_caida = 0.08f) {
   Buffer a, b;
   if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, a)) return false;
   if (!crear_buffer(c, ilum.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b)) return false;
@@ -1516,20 +1518,20 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   if (!crear_buffer(c, vv.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, varb)) return false;
   std::memcpy(varb.map, vv.data(), vv.size() * sizeof(float));
 
-  VkDescriptorSetLayoutBinding binds[5]{};
-  for (int i = 0; i < 5; i++) {
+  VkDescriptorSetLayoutBinding binds[6]{};
+  for (int i = 0; i < 6; i++) {
     binds[i].binding = (uint32_t)i;
     binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     binds[i].descriptorCount = 1;
     binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
   }
   VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-  li.bindingCount = 5;
+  li.bindingCount = 6;
   li.pBindings = binds;
   VkDescriptorSetLayout dlayout = VK_NULL_HANDLE;
   if (vkCreateDescriptorSetLayout(c.dev, &li, nullptr, &dlayout) != VK_SUCCESS) return false;
 
-  VkDescriptorPoolSize tam{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10};
+  VkDescriptorPoolSize tam{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12};
   VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pi.maxSets = 2;
   pi.poolSizeCount = 1;
@@ -1547,14 +1549,15 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
 
   // set 0: a -> b / set 1: b -> a (asi no hay que reescribir descriptores)
   for (int s = 0; s < 2; s++) {
-    VkDescriptorBufferInfo infos[5] = {
+    VkDescriptorBufferInfo infos[6] = {
         {s == 0 ? a.buf : b.buf, 0, VK_WHOLE_SIZE},
         {s == 0 ? b.buf : a.buf, 0, VK_WHOLE_SIZE},
         {alb_buf.buf, 0, VK_WHOLE_SIZE},
         {nor_buf.buf, 0, VK_WHOLE_SIZE},
-        {varb.buf, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet esc[5]{};
-    for (int i = 0; i < 5; i++) {
+        {varb.buf, 0, VK_WHOLE_SIZE},
+        {pos_buf ? pos_buf->buf : nor_buf.buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet esc[6]{};
+    for (int i = 0; i < 6; i++) {
       esc[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       esc[i].dstSet = sets[s];
       esc[i].dstBinding = (uint32_t)i;
@@ -1562,10 +1565,10 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
       esc[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       esc[i].pBufferInfo = &infos[i];
     }
-    vkUpdateDescriptorSets(c.dev, 5, esc, 0, nullptr);
+    vkUpdateDescriptorSets(c.dev, 6, esc, 0, nullptr);
   }
 
-  VkPushConstantRange rango{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
+  VkPushConstantRange rango{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
   VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
   pli.setLayoutCount = 1;
   pli.pSetLayouts = &dlayout;
@@ -1604,12 +1607,22 @@ static bool denoise_gpu(VkCtx &c, Buffer &alb_buf, Buffer &nor_buf,
   float umbral_alb = ea ? (float)std::atof(ea) : 0.20f;
   const char *kff = std::getenv("BTR_FIREFLY_K");
   float k_firefly = kff ? (float)std::atof(kff) : 3.0f;
-  struct { int32_t dims[4]; float umbrales[4]; } pc{};
+  struct { int32_t dims[4]; float umbrales[4]; float extra[4]; } pc{};
   pc.dims[0] = w; pc.dims[1] = h;
   pc.umbrales[0] = umbral_alb;
   pc.umbrales[1] = 0.9f;              // dot(normal) minimo
   pc.umbrales[2] = k_firefly;         // cuanto tiene que superar la mediana
   pc.umbrales[3] = peso_var;          // cuanto pesa la varianza (1 = todo)
+  // Guia de rugosidad: solo el pase especular la enciende (rough_min > 0).
+  pc.extra[0] = rough_min > 0.0f ? 1.0f : 0.0f;
+  pc.extra[1] = rough_min;
+  pc.extra[2] = rough_caida;
+  // Piso absoluto del peso de luminancia. 0,02 aplanaba el detalle fino de las
+  // paredes (los valores lineales de un interior son 0,005-0,02); 1e-4 deja
+  // demasiado grano. 0,005 medido como el punto medio. Perilla por si acaso.
+  const char *piso_e = std::getenv("BTR_DENOISE_PISO");
+  float piso_lum = piso_e ? (float)std::atof(piso_e) : 0.005f;
+  pc.extra[3] = piso_lum;
   // guia de profundidad: no mezclar superficies paralelas a distinta distancia
   const char *ep = std::getenv("BTR_DENOISE_PROF");
   float umbral_prof = ep ? (float)std::atof(ep) : 0.05f;   // 5% relativo
@@ -1666,6 +1679,9 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
                            float peso_var = 1.0f) {
   static const float kern[5][5] = {{1, 4, 6, 4, 1}, {4, 16, 24, 16, 4}, {6, 24, 36, 24, 6},
                                    {4, 16, 24, 16, 4}, {1, 4, 6, 4, 1}};
+  // Mismo piso que la version GPU (ver BTR_DENOISE_PISO).
+  const char *piso_e = std::getenv("BTR_DENOISE_PISO");
+  const float piso_lum = piso_e ? (float)std::atof(piso_e) : 0.005f;
   // Umbral de albedo: si dos pixeles tienen albedo distinto son material/textura
   // distinta y NO se promedian (con 0.35 se borraban las manchas del wallpaper).
   static const float umbral_alb = []() {
@@ -1750,7 +1766,7 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
             float cv = 0.0f;
             if (varianza && p / 4 < varianza->size())
               cv = std::min(4.0f, std::max(0.0f, (*varianza)[p / 4] * peso_var));
-            float dc = fabsf(lum_p - lq) / (0.12f * lum_p * (1.0f + cv) + 0.02f);
+            float dc = fabsf(lum_p - lq) / (0.12f * lum_p * (1.0f + cv) + std::max(1e-6f, piso_lum));
             float wgt = kern[dy + 2][dx + 2] * expf(-dc);
             s0 += wgt * c[q]; s1 += wgt * c[q + 1]; s2 += wgt * c[q + 2];
             ws += wgt;
@@ -2715,8 +2731,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   // La varianza por pixel tambien es ruidosa (sale de restar dos promedios): un
   // pixel donde salio subestimada deja una mota sin filtrar. Un blur 3x3 la
   // estabiliza sin cambiar donde filtra (Disney Hyperion 5.1.6).
-  if (usar_var) {
-    std::vector<float> vtmp = varianza;
+  auto suavizar_var = [&](std::vector<float> &vv) {
+    std::vector<float> vtmp = vv;
     for (int y = 0; y < h; y++)
       for (int x = 0; x < w; x++) {
         float ac = 0.0f, wc = 0.0f;
@@ -2728,9 +2744,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
             ac += vtmp[(size_t)yy * w + xx] * ww;
             wc += ww;
           }
-        varianza[(size_t)y * w + x] = ac / wc;
+        vv[(size_t)y * w + x] = ac / wc;
       }
-  }
+  };
+  if (usar_var) suavizar_var(varianza);
   // AOVs del primer impacto (se usan para el denoiser y para el EXR)
   std::vector<float> aov_alb((size_t)w * h * 4), aov_nor((size_t)w * h * 4);
   std::memcpy(aov_alb.data(), b_alb.map, aov_alb.size() * sizeof(float));
@@ -2785,6 +2802,28 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<float> aov_pases((size_t)w * h * 5 * 4);
   std::memcpy(aov_pases.data(), b_pases.map, aov_pases.size() * sizeof(float));
   for (auto &v : aov_pases) v *= inv;   // mismo promedio que el beauty
+  // Varianza POR LOBULO: el shader acumula sum(L^2) de la difusa en el .w del
+  // pase dif_dir y la del especular en el .w de esp_dir. Filtrar los dos con la
+  // misma varianza hacia que un reflejo ruidoso inflara la de la difusa y el
+  // denoiser borrara la textura de la pared.
+  std::vector<float> var_dif((size_t)w * h, 0.0f), var_esp((size_t)w * h, 0.0f);
+  if (usar_var) {
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      const float *pd = &aov_pases[i * 20 + 0];
+      const float *ps = &aov_pases[i * 20 + 8];
+      float Ld = 0.2126f * pd[0] + 0.7152f * pd[1] + 0.0722f * pd[2];
+      float Ls = 0.2126f * ps[0] + 0.7152f * ps[1] + 0.0722f * ps[2];
+      float vd = pd[3] - Ld * Ld;
+      float ve = ps[3] - Ls * Ls;
+      var_dif[i] = (Ld > 1e-5f && vd > 0.0f) ? std::min(4.0f, std::sqrt(vd) / Ld) : 0.0f;
+      var_esp[i] = (Ls > 1e-5f && ve > 0.0f) ? std::min(4.0f, std::sqrt(ve) / Ls) : 0.0f;
+    }
+    suavizar_var(var_dif);
+    suavizar_var(var_esp);
+  } else {
+    var_dif = varianza;
+    var_esp = varianza;
+  }
   // El cuarto canal de salida era L^2. Ya se calculo la varianza: reemplazar
   // por cobertura real, independiente del intervalo de los AOV y del denoiser.
   for (size_t i = 0; i < (size_t)w * h; i++)
@@ -2835,13 +2874,24 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         // La varianza pesa igual en los dos pases: se probo 0.35 en el
         // especular para "cuidar el reflejo" y solo dejaba motas sueltas.
         const float peso_var_esp = 1.0f;
+        // Un espejo pulido no se filtra: se guarda el especular crudo antes de
+        // tocar el buffer y luego se repone donde la rugosidad del primer
+        // impacto es menor que BTR_DENOISE_ROUGH (0,05). En GPU el shader ya lo
+        // hace; esto cubre el camino de CPU y deja el mismo resultado.
+        const char *rg = std::getenv("BTR_DENOISE_ROUGH");
+        float rough_espejo = rg ? (float)std::atof(rg) : 0.05f;
+        std::vector<float> esp_orig = esp;
         okd = (!cpu && hay_blanco)
-                  ? denoise_gpu(c, b_alb, b_nor, dif, w, h, iters_dn, &varianza, 1.0f) : false;
-        if (!okd) denoise_atrous(dif, aov_alb, aov_nor, w, h, iters_dn, &varianza, 1.0f);
+                  ? denoise_gpu(c, b_alb, b_nor, dif, w, h, iters_dn, &var_dif, 1.0f) : false;
+        if (!okd) denoise_atrous(dif, aov_alb, aov_nor, w, h, iters_dn, &var_dif, 1.0f);
         bool okd2 = (!cpu && hay_blanco)
-                        ? denoise_gpu(c, b_alb_uno, b_nor, esp, w, h, it_esp, &varianza,
-                                      peso_var_esp) : false;
-        if (!okd2) denoise_atrous(esp, aov_alb, aov_nor, w, h, it_esp, &varianza, peso_var_esp);
+                        ? denoise_gpu(c, b_alb_uno, b_nor, esp, w, h, it_esp, &var_esp,
+                                      peso_var_esp, &b_pos, rough_espejo, 0.08f) : false;
+        if (!okd2) denoise_atrous(esp, aov_alb, aov_nor, w, h, it_esp, &var_esp, peso_var_esp);
+        if (rough_espejo > 0.0f)
+          for (size_t i = 0; i < (size_t)w * h; i++)
+            if (aov_pos[i * 4 + 3] < rough_espejo)
+              for (int k = 0; k < 3; k++) esp[i * 4 + k] = esp_orig[i * 4 + k];
         if (hay_blanco) {
           vkDestroyBuffer(c.dev, b_alb_uno.buf, nullptr);
           vkFreeMemory(c.dev, b_alb_uno.mem, nullptr);
@@ -2975,7 +3025,14 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     // Bloom sutil por defecto: un halo apenas visible alrededor de las luces
     // quita el aspecto "digital" de un render limpio (es lo que hace Corona).
     // BTR_BLOOM=0 lo apaga.
-    float bloom = std::getenv("BTR_BLOOM") ? (float)std::atof(std::getenv("BTR_BLOOM")) : 0.05f;
+    const char *be = std::getenv("BTR_BLOOM");
+    float bloom = be ? (float)std::atof(be) : 0.05f;
+    // Con EXR el bloom se hace en post (pase emission): si no se pidio
+    // explicitamente, se apaga para que el beauty del EXR salga limpio.
+    if (!be && !g_ruta_exr.empty()) {
+      bloom = 0.0f;
+      std::printf("Bloom: 0 (EXR para post; BTR_BLOOM=1 lo fuerza)\n");
+    }
     float umb = std::getenv("BTR_BLOOM_UMBRAL") ? (float)std::atof(std::getenv("BTR_BLOOM_UMBRAL")) : 1.2f;
     float rad = std::getenv("BTR_BLOOM_RADIO") ? (float)std::atof(std::getenv("BTR_BLOOM_RADIO")) : 3.0f;
     if (bloom > 0.0f) {
@@ -3038,7 +3095,20 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     }
     std::vector<uint8_t> pix_crudo;
     tonemap_a_bytes(crudo, w, h, 4, expo_png, pix_crudo);
-    bool okc = escribir_png(ruta_crudo.c_str(), w, h, pix_crudo, 3);
+    // Con film transparent el PNG principal va en RGBA; el crudo tiene que
+    // salir igual o el alfa se pierde (y el buffer quedaba en 4 canales con
+    // escribir_png(...,3), que rechaza el tamaño).
+    int canales_crudo = 3;
+    if (s.transparent) {
+      std::vector<uint8_t> rgba((size_t)w * h * 4);
+      for (size_t i = 0; i < (size_t)w * h; i++) {
+        for (int k = 0; k < 3; k++) rgba[i * 4 + k] = pix_crudo[i * 3 + k];
+        rgba[i * 4 + 3] = (uint8_t)std::lround(hdr_crudo[i * 4 + 3] * 255.0f);
+      }
+      pix_crudo.swap(rgba);
+      canales_crudo = 4;
+    }
+    bool okc = escribir_png(ruta_crudo.c_str(), w, h, pix_crudo, canales_crudo);
     std::printf(okc ? "Sin denoise: %s\n" : "ERROR al escribir %s\n", ruta_crudo.c_str());
   }
 

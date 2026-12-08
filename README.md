@@ -211,6 +211,15 @@ junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
 dos píxeles no se mezclan. Evita que el filtro pase iluminación entre dos
 superficies paralelas (una pared delante de otra). 0 lo apaga.
 
+**Denoiser (por lóbulo y rugosidad)**
+La difusa y el especular se filtran con su **propia varianza** (el shader
+acumula L² de cada lóbulo) y el especular va guiado por la rugosidad del primer
+impacto: con `BTR_DENOISE_ROUGH` (0,05) o menos no se filtra (un vidrio pulido
+es un espejo y el a-trous borraba el reflejo), y por encima el peso del vecino
+cae con la diferencia de rugosidad (caída 0,08). `BTR_DENOISE_PISO` (0,005) es
+el piso absoluto de la tolerancia de luminancia; con 0,02 las paredes de un
+interior (0,005-0,02 en lineal) se aplanaban.
+
 **Salidas de imagen**
 `BTR_PNG_CRUDO=<ruta>` escribe además el beauty **sin denoise**; con `1` el nombre
 sale de la salida (`<salida>_crudo.png`). Se revela con la MISMA exposición que el
@@ -245,6 +254,8 @@ exportar).
 **Imagen**
 `BTR_TONEMAP=aces|agx|lineal`, `BTR_EXPO_MODO=media|log`, `BTR_SAT` (1),
 `BTR_HC` (0), `BTR_BLOOM` (0.05), `BTR_BLOOM_UMBRAL` (1.2), `BTR_BLOOM_RADIO` (3).
+Al pedir EXR el bloom se apaga solo (el halo se hace en post con el pase
+`emission`); `BTR_BLOOM=1` lo fuerza.
 
 **Texturas**
 `BTR_TEX_MAX` (8192), `BTR_TEX_MIP`, `BTR_TEX_ANISO_OFF`, `BTR_TEX_DUMP`.
