@@ -663,7 +663,7 @@ VM_OPS = {"SETC": 1, "COORD": 2, "MAPPING": 3, "CHECKER": 4, "RAMP": 5,
           "NOISE": 6, "BW": 7, "MATH": 8, "VECT": 9, "MAPR": 10, "CLAMP": 11,
           "SEPA": 12, "COMB": 13, "GEOM": 19, "MIXC": 20, "HSV": 21,
           "INVERT": 22, "GRAD": 23, "WAVE": 24, "VORONOI": 25,
-          "BRIGHT": 27, "GAMMA": 28, "BRICK": 29}
+          "BRIGHT": 27, "GAMMA": 28, "BRICK": 29, "MUSGRAVE": 26}
 
 # Operaciones de ShaderNodeMath -> indice del interprete (trace.comp, op 8)
 MATH_OPS = {"ADD": 0, "SUBTRACT": 1, "MULTIPLY": 2, "DIVIDE": 3, "POWER": 4,
@@ -832,6 +832,18 @@ def _compilar_scalar(vm, sock):
         vec = _compilar_vector(vm, nodo.inputs["Vector"])
         if vec is None:
             return None
+        # Blender 4.1+ metio los tipos de Musgrave dentro del nodo Noise.
+        # Multifractal y multifractal con crestas se aproximan con el fractal
+        # elevado a "Dimension" (op 26); FBM sigue por el camino exacto.
+        tipo = getattr(nodo, "noise_type", "FBM")
+        if tipo in ("MULTIFRACTAL", "RIDGED_MULTIFRACTAL", "HYBRID_MULTIFRACTAL"):
+            dim = _sock_valor(nodo.inputs.get("Dimension"), 2.0)
+            d = vm.reg()
+            vm.emit("MUSGRAVE", d, vec, coff=vm.const([
+                _sock_valor(nodo.inputs["Scale"], 5.0),
+                _sock_valor(nodo.inputs["Detail"], 2.0),
+                dim]))
+            return d
         d = vm.reg()
         vm.emit("NOISE", d, vec, coff=vm.const([
             _sock_valor(nodo.inputs["Scale"], 5.0),
