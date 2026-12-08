@@ -2101,7 +2101,18 @@ static bool escribir_exr(const char *ruta, int w, int h,
       const char *dest[] = {"Combined", "Noisy Image", "Denoised Image", "DiffDir", "DiffInd",
         "GlossDir", "GlossInd", "Emit", "DiffCol", "Normal", "Depth", "AO"};
       const char *channels[] = {"RGBA", "RGBA", "RGBA", "RGB", "RGB", "RGB", "RGB", "RGB", "RGB", "XYZ", "Z", "R"};
+      // BTR_PASSES=<lista separada por comas>: el addon manda solo los pases
+      // que el usuario marco en View Layer > Passes. Sin la variable (uso CLI)
+      // se escriben los 12 de siempre.
+      const char *pe = std::getenv("BTR_PASSES");
+      std::string pases_pedidos = pe ? std::string(",") + pe + "," : std::string();
+      auto pedido = [&](const char *n) {
+        if (pases_pedidos.empty()) return true;
+        if (std::string(n) == "Combined") return true;
+        return pases_pedidos.find(std::string(",") + n + ",") != std::string::npos;
+      };
       for (int p = 0; p < 12; p++) {
+        if (!pedido(dest[p])) continue;
         for (const char *c = channels[p]; *c; c++) {
           std::string from = std::string(source[p]) + "." + *c;
           std::string to = std::string(layer) + "." + dest[p] + "." + *c;

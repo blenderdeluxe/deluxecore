@@ -350,23 +350,40 @@ class BlendTraceEngine(bpy.types.RenderEngine):
             self.report({"ERROR"}, "BlendTrace: %s" % exc)
 
     def update_render_passes(self, scene, renderlayer):
-        for name, channels, ids, kind in PASSES:
-            self.register_pass(scene, renderlayer, name, channels, ids, kind)
+        """Registra solo los pases marcados en View Layer > Passes.
+
+        Antes se registraban los 12 siempre, aunque el usuario no los quisiera:
+        el EXR salia con canales de mas y el compositor tenia que ignorarlos.
+        Ahora manda la casilla nativa de Blender y BTR_PASSES se lo dice al
+        binario para que ni siquiera los escriba.
+        """
+        self.register_pass(scene, renderlayer, "Combined", 4, "RGBA", "COLOR")
+        activos = ["Combined"]
+        # Noisy/Denoised Image acompanan al denoiser: sin el no existen.
+        if getattr(scene, "blendtrace_denoise", True):
+            self.register_pass(scene, renderlayer, "Noisy Image", 4, "RGBA", "COLOR")
+            self.register_pass(scene, renderlayer, "Denoised Image", 4, "RGBA", "COLOR")
+            activos += ["Noisy Image", "Denoised Image"]
+        for bandera, nombre, ch, ids, kind in PASSES_OPCIONALES:
+            if getattr(renderlayer, bandera, False):
+                self.register_pass(scene, renderlayer, nombre, ch, ids, kind)
+                activos.append(nombre)
+        # El binario escribe solo estos canales (sin la variable, todos).
+        os.environ["BTR_PASSES"] = ",".join(activos)
 
 
-PASSES = (
-    ("Combined", 4, "RGBA", "COLOR"),
-    ("Noisy Image", 4, "RGBA", "COLOR"),
-    ("Denoised Image", 4, "RGBA", "COLOR"),
-    ("DiffDir", 3, "RGB", "COLOR"),
-    ("DiffInd", 3, "RGB", "COLOR"),
-    ("GlossDir", 3, "RGB", "COLOR"),
-    ("GlossInd", 3, "RGB", "COLOR"),
-    ("Emit", 3, "RGB", "COLOR"),
-    ("DiffCol", 3, "RGB", "COLOR"),
-    ("Normal", 3, "XYZ", "VECTOR"),
-    ("Depth", 1, "Z", "VALUE"),
-    ("AO", 1, "R", "VALUE"),
+# Pases opcionales: bandera nativa del View Layer -> nombre del pase.
+# Combined y Noisy/Denoised se registran aparte (siempre / con el denoiser).
+PASSES_OPCIONALES = (
+    ("use_pass_diffuse_direct", "DiffDir", 3, "RGB", "COLOR"),
+    ("use_pass_diffuse_indirect", "DiffInd", 3, "RGB", "COLOR"),
+    ("use_pass_diffuse_color", "DiffCol", 3, "RGB", "COLOR"),
+    ("use_pass_glossy_direct", "GlossDir", 3, "RGB", "COLOR"),
+    ("use_pass_glossy_indirect", "GlossInd", 3, "RGB", "COLOR"),
+    ("use_pass_emit", "Emit", 3, "RGB", "COLOR"),
+    ("use_pass_normal", "Normal", 3, "XYZ", "VECTOR"),
+    ("use_pass_z", "Depth", 1, "Z", "VALUE"),
+    ("use_pass_ambient_occlusion", "AO", 1, "R", "VALUE"),
 )
 
 
