@@ -2401,7 +2401,17 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_alb)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nor)) return false;
   if (!crear_buffer(c, (size_t)w * h * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pos)) return false;
-  if (!crear_buffer(c, (size_t)w * h * 5 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
+  // Cryptomatte: dos bloques (objeto y material) de `ranks` vec4 por pixel,
+  // colgados despues de los 5 pases. Apagado por defecto: 0 bytes extra.
+  // CryptoObject y CryptoMaterial son opciones separadas en Blender, con su
+  // propio numero de capas: cada una se pide por su variable.
+  auto ranks_env = [](const char *n) {
+    return std::getenv(n) ? std::max(0, std::min(8, std::atoi(std::getenv(n)))) : 0;
+  };
+  const int crypto_obj = ranks_env("BTR_CRYPTO_OBJ");
+  const int crypto_mat = ranks_env("BTR_CRYPTO_MAT");
+  const size_t pases_vec4 = (size_t)w * h * 5 + (size_t)w * h * (crypto_obj + crypto_mat);
+  if (!crear_buffer(c, pases_vec4 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
   if (!crear_buffer(c, std::max<size_t>(16 * 4, 16 * 4 * (s.lights.size() * 2 + 1)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luznodos)) return false;
   // Texturas a VkImage (una imagen array por tamaño/formato, con mips).
@@ -2631,6 +2641,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     p[2353] = (uint32_t)base_vm_c;      // vm.y: base del pool de constantes
     p[2354] = (uint32_t)((base_vm_i >= 0 && !std::getenv("BTR_VM_OFF")) ? 1 : 0);
     p[2355] = std::getenv("BTR_VM_DEBUG") ? (uint32_t)std::atoi(std::getenv("BTR_VM_DEBUG")) : 0u;
+    p[2356] = (uint32_t)((size_t)w * h * 5);                                  // base CryptoObject
+    p[2357] = (uint32_t)crypto_obj;                                           // ranks objeto
+    p[2358] = (uint32_t)((size_t)w * h * 5 + (size_t)w * h * crypto_obj);     // base CryptoMaterial
+    p[2359] = (uint32_t)crypto_mat;                                           // ranks material
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
@@ -3037,6 +3051,25 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   }
   std::vector<float> aov_pases((size_t)w * h * 5 * 4);
   std::memcpy(aov_pases.data(), b_pases.map, aov_pases.size() * sizeof(float));
+  if (std::getenv("BTR_CRYPTO_DEBUG") && (crypto_obj > 0 || crypto_mat > 0)) {
+    const float *cr = (const float *)b_pases.map + (size_t)w * h * 5 * 4;
+    const float *cm = cr + (size_t)w * h * crypto_obj * 4;
+    const float total = (float)muestras;
+    for (int k = 0; k < 3; k++) {
+      size_t ip = (size_t)(h / 2) * w + (size_t)w / 2 + (size_t)k * 17;
+      std::printf("CRYPTO px %zu obj:", ip);
+      for (int v = 0; v < crypto_obj; v++) {
+        const float *q = cr + ip * (size_t)crypto_obj * 4 + v * 4;
+        std::printf(" (%d %.2f)(%d %.2f)", (int)q[0], q[1] / total, (int)q[2], q[3] / total);
+      }
+      std::printf(" | mat:");
+      for (int v = 0; v < crypto_mat; v++) {
+        const float *q = cm + ip * (size_t)crypto_mat * 4 + v * 4;
+        std::printf(" (%d %.2f)(%d %.2f)", (int)q[0], q[1] / total, (int)q[2], q[3] / total);
+      }
+      std::printf("\n");
+    }
+  }
   for (auto &v : aov_pases) v *= inv;   // mismo promedio que el beauty
   // Varianza POR LOBULO: el shader acumula sum(L^2) de la difusa en el .w del
   // pase dif_dir y la del especular en el .w de esp_dir. Filtrar los dos con la
