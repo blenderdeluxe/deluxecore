@@ -655,6 +655,175 @@ def detectar_procedural(mat, socket="Base Color"):
             "hue_rampa": {"NEAR": 0, "FAR": 1, "CW": 2, "CCW": 3}.get(hue_rampa, 0)}
 
 
+# ---------------------------------------------------------------- VM de nodos
+# Primer tramo de la maquina virtual: SetC, Coord, Mapping, Checker, Ramp, Noise
+# y BW. Cada instruccion son 8 floats: op, dst, s1, s2, s3, const_off, p1, p2.
+VM_MAX_REGS = 8
+VM_OPS = {"SETC": 1, "COORD": 2, "MAPPING": 3, "CHECKER": 4, "RAMP": 5,
+          "NOISE": 6, "BW": 7}
+VM = {}          # nombre de material -> (instr_off, n_instr, out_reg)
+VM_INSTR = []    # floats
+VM_CONST = []    # floats
+
+
+class _VM:
+    def __init__(self):
+        self.instr = []
+        self.consts = []
+        self.n = 0
+
+    def reg(self):
+        r = self.n
+        self.n += 1
+        if self.n > VM_MAX_REGS:
+            raise ValueError("grafo demasiado grande para la VM")
+        return r
+
+    def const(self, vals):
+        off = len(self.consts)
+        self.consts.extend(float(v) for v in vals)
+        return off
+
+    def emit(self, op, dst, s1=-1, s2=-1, s3=-1, coff=-1, p1=0.0, p2=0.0):
+        self.instr.extend([float(VM_OPS[op]), float(dst), float(s1), float(s2),
+                           float(s3), float(coff), float(p1), float(p2)])
+
+
+def _color_socket(sock):
+    if sock is None or sock.is_linked:
+        return None
+    return tuple(sock.default_value[:3])
+
+
+def _compilar_vec(vm, sock):
+    """TexCoord o Mapping -> registro con el vector."""
+    if sock is None or not sock.is_linked:
+        return None
+    nodo = sock.links[0].from_node
+    if nodo.type == "MAPPING":
+        loc = tuple(nodo.inputs["Location"].default_value)
+        rot = tuple(nodo.inputs["Rotation"].default_value)
+        sc = tuple(nodo.inputs["Scale"].default_value)
+        base = _compilar_vec(vm, nodo.inputs["Vector"])
+        if base is None:
+            return None
+        d = vm.reg()
+        vm.emit("MAPPING", d, base, coff=vm.const(loc + rot + sc))
+        return d
+    if nodo.type == "TEX_COORD":
+        if nodo.outputs["Object"].is_linked:
+            modo = 2
+        elif nodo.outputs["UV"].is_linked:
+            modo = 0
+        elif nodo.outputs["Generated"].is_linked:
+            modo = 1
+        else:
+            return None
+        d = vm.reg()
+        vm.emit("COORD", d, p1=modo)
+        return d
+    return None
+
+
+def _compilar_scalar(vm, sock):
+    """Color o Fac de un nodo -> registro cuyo .x es el escalar."""
+    if sock is None:
+        return None
+    if not sock.is_linked:
+        d = vm.reg()
+        v = sock.default_value
+        val = v[0] if hasattr(v, "__len__") else float(v)
+        vm.emit("SETC", d, coff=vm.const([val, val, val]))
+        return d
+    nodo = sock.links[0].from_node
+    if nodo.type == "TEX_CHECKER":
+        col = _compilar_color(vm, nodo)
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("BW", d, col)
+        return d
+    if nodo.type == "TEX_NOISE":
+        vec = _compilar_vec(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        det = nodo.inputs["Detail"].default_value
+        iff = nodo.inputs["Roughness"].default_value
+        dis = nodo.inputs["Distortion"].default_value
+        sc = nodo.inputs["Scale"].default_value
+        d = vm.reg()
+        vm.emit("NOISE", d, vec, coff=vm.const([sc, det, iff, dis]))
+        return d
+    if nodo.type == "VALTORGB":
+        fac = _compilar_scalar(vm, nodo.inputs["Fac"])
+        if fac is None:
+            return None
+        return _rampa(vm, nodo, fac)
+    if sock.type == "VALUE":
+        return None
+    return None
+
+
+def _rampa(vm, nodo, fac):
+    paradas = nodo.color_ramp.elements
+    n = min(8, len(paradas))
+    modo = {"LINEAR": 0, "CONSTANT": 1}.get(getattr(nodo.color_ramp, "interpolation", "LINEAR"), 0)
+    vals = [float(n), float(modo), 0.0, 0.0]
+    for el in list(paradas)[:n]:
+        vals.extend([float(el.position)] + [float(c) for c in el.color[:3]])
+    d = vm.reg()
+    vm.emit("RAMP", d, fac, coff=vm.const(vals))
+    return d
+
+
+def _compilar_color(vm, nodo):
+    if nodo is None:
+        return None
+    if nodo.type == "TEX_CHECKER":
+        vec = _compilar_vec(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        c1 = _color_socket(nodo.inputs["Color1"]) or (0.0, 0.0, 0.0)
+        c2 = _color_socket(nodo.inputs["Color2"]) or (1.0, 1.0, 1.0)
+        sc = nodo.inputs["Scale"].default_value
+        d = vm.reg()
+        vm.emit("CHECKER", d, vec, coff=vm.const([sc] + list(c1) + list(c2)))
+        return d
+    if nodo.type == "VALTORGB":
+        fac = _compilar_scalar(vm, nodo.inputs["Fac"])
+        if fac is None:
+            return None
+        return _rampa(vm, nodo, fac)
+    if nodo.type == "TEX_NOISE":
+        s = _compilar_scalar(vm, nodo.outputs["Fac"])
+        return s
+    return None
+
+
+def compilar_vm(mat):
+    """Bytecode para Base Color, o None si el grafo no entra en este tramo."""
+    global VM_INSTR, VM_CONST
+    b = _principled(mat)
+    if not b:
+        return None
+    ent = b.inputs.get("Base Color")
+    if not ent or not ent.is_linked:
+        return None
+    vm = _VM()
+    try:
+        out = _compilar_color(vm, ent.links[0].from_node)
+    except (ValueError, KeyError, AttributeError):
+        return None
+    if out is None or not vm.instr:
+        return None
+    off = len(VM_INSTR) // 8
+    VM_INSTR.extend(vm.instr)
+    VM_CONST.extend(vm.consts)
+    VM[mat.name] = (off, len(vm.instr) // 8, out)
+    print("BTR: vm", mat.name, "instrucciones", len(vm.instr) // 8, "regs", vm.n)
+    return VM[mat.name]
+
+
 def escribir_procedural(f, mat):
     d = PROCEDURALES.get(mat.name) if mat else None
     datos = [0.0] * 72
@@ -816,8 +985,11 @@ def main():
         bbmax = [1.0, 1.0, 1.0]
 
     forzar = bool(os.environ.get("BTR_FORZAR_BAKE"))
+    if not forzar:
+        for mat in mats:
+            compilar_vm(mat)
     for mat in mats:
-        d = None if forzar else detectar_procedural(mat)
+        d = None if (forzar or mat.name in VM) else detectar_procedural(mat)
         if d:
             b0 = [1e30, 1e30, 1e30]
             b1 = [-1e30, -1e30, -1e30]
@@ -1026,7 +1198,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRE")
+        f.write(b"BTRF")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -1132,10 +1304,13 @@ def main():
             f.write(struct.pack("<3f", *coat_tint))
             f.write(struct.pack("<2f", sheen_w, sheen_rough))
             f.write(struct.pack("<3f", *sheen_tint))
-            # BTRE: UV (4), alpha cutout (indice + corte), fuerza del normal map
+            # BTRF: UV (4), alpha cutout (indice + corte), fuerza del normal map,
+            # y la VM de nodos: offset de instrucciones, cantidad y registro de
+            # salida (0 = el material no usa la VM).
             f.write(struct.pack("<4f", *uvs))
-            f.write(struct.pack("<3f", float(ai), 0.5, float(nfuerza)))
-            f.write(struct.pack("<f", 0.0))
+            f.write(struct.pack("<4f", float(ai), 0.5, float(nfuerza), 0.0))
+            vmo, vmn, vmr = VM.get(mat.name, (0, 0, 0))
+            f.write(struct.pack("<4f", float(vmo), float(vmn), float(vmr), 0.0))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))
@@ -1230,6 +1405,14 @@ def main():
             f.write(struct.pack("<10f", pot, sx, sy, spread, eu[0], eu[1], eu[2],
                                 spot_size, spot_blend, soft))
             f.write(struct.pack("<f", float(forma)))
+
+        # Bloque de la VM de nodos: n_instr (en instrucciones), n_const (floats)
+        # y despues las instrucciones (8 floats cada una) y el pool de constantes.
+        f.write(struct.pack("<2I", len(VM_INSTR) // 8, len(VM_CONST)))
+        for v in VM_INSTR:
+            f.write(struct.pack("<f", v))
+        for v in VM_CONST:
+            f.write(struct.pack("<f", v))
 
     os.replace(temporal, salida)
 
