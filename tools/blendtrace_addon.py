@@ -40,6 +40,13 @@ def _primero_existente(candidatos):
     return candidatos[0]
 
 
+def _carpetas_extra():
+    """Clones de trabajo donde suele estar el motor compilado."""
+    casa = os.path.expanduser("~")
+    return [os.path.join(casa, "Proyectos", n) for n in ("deluxecore", "blendtrace")] + \
+           [os.path.join(casa, n) for n in ("deluxecore", "blendtrace")]
+
+
 def _binario_defecto():
     raiz = _raiz_addon()
     padre = os.path.dirname(raiz)
@@ -57,6 +64,7 @@ def _binario_defecto():
             os.path.join(raiz, "blendtrace"),
             os.path.join(padre, "blendtrace"),
         ]
+        candidatos += [os.path.join(c, "blendtrace_vk") for c in _carpetas_extra()]
     return _primero_existente(candidatos)
 
 
@@ -66,7 +74,7 @@ def _exportador_defecto():
         os.path.join(raiz, "exportar_btr.py"),
         os.path.join(raiz, "tools", "exportar_btr.py"),
         os.path.join(os.path.dirname(raiz), "tools", "exportar_btr.py"),
-    ])
+    ] + [os.path.join(c, "tools", "exportar_btr.py") for c in _carpetas_extra()])
 
 
 def _prefs(contexto):
