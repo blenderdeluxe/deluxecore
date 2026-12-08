@@ -670,7 +670,7 @@ float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv);       // idem
 // normal_mapeada() esta definida mas abajo (la usa traza): prototipo para
 // poder llamarla desde aov()
 vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc,
-                    vec2 gu, vec2 gv);
+                    vec2 gu, vec2 gv, float fuerza);
 
 // Una muestra de AO. El origen se desplaza por la normal GEOMETRICA (con un
 // normal map muy inclinado, p + n_mapeada * eps nace dentro de la superficie) y
@@ -736,7 +736,7 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   vec3 n_map = n_geo;
   if (m.norm.x > -0.5)
     n_map = normal_mapeada(n_geo, int(m.norm.x), uv_t, tr.a.xyz, tr.b.xyz, tr.c.xyz,
-                           tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
+                           tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv, m.norm.w);
   alb = base;
   nor = n_map;
   dist = tt;
@@ -1452,9 +1452,15 @@ vec3 esfera_uniforme(float u1, float u2) {
 
 // Aplica una normal map con TBN derivado de las UV del triangulo (sin tangentes).
 vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, vec2 ub, vec2 uc,
-                    vec2 gu, vec2 gv) {
+                    vec2 gu, vec2 gv, float fuerza) {
   if (idx < 0) return n;
   vec3 t = muestrear_textura(idx, uv, gu, gv) * 2.0 - 1.0;
+  // Strength del nodo Normal Map: se escala XY en espacio tangente y se
+  // renormaliza (con 0 queda la normal geometrica, como Blender).
+  vec3 ts = vec3(t.x * fuerza, t.y * fuerza, t.z);
+  float lt = length(ts);
+  if (lt < 1e-6) return n;
+  ts /= lt;
   vec3 dp1 = b - a;
   vec3 dp2 = c - a;
   vec2 du1 = ub - ua;
@@ -1466,7 +1472,7 @@ vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, v
   // UVs espejadas (det < 0): la bitangente va al reves. Sin esto el normal map
   // sale con el relieve invertido en las caras con UV negativa.
   vec3 Bn = cross(n, Tn) * (det < 0.0 ? -1.0 : 1.0);
-  return normalize(Tn * t.x + Bn * t.y + n * t.z);
+  return normalize(Tn * ts.x + Bn * ts.y + n * ts.z);
 }
 
 // Luces de area vistas por la camara. Las luces no son geometria, asi que el
@@ -1617,7 +1623,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
     if (m.norm.x > -0.5) {
       vec2 uvn = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
       n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,
-                         tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
+                         tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv, m.norm.w);
     }
     vec2 uv_t = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);

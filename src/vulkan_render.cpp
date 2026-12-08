@@ -64,6 +64,8 @@ struct Material {
   // BTRD: transformacion de UV por material (escala u, escala v, offset u,
   // offset v). Sale de un nodo Mapping entre la coordenada y la textura.
   float uv_escala_u = 1.0f, uv_escala_v = 1.0f, uv_offset_u = 0.0f, uv_offset_v = 0.0f;
+  // BTRE: fuerza del nodo Normal Map (1 = tal cual, 0 = sin relieve)
+  float normal_strength = 1.0f;
   float proc[72] = {0};
 };
 
@@ -116,9 +118,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'D') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'E') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTRC=12): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRE=14): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -174,8 +176,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     if (magic[3] >= '7' && std::fread(cy, 4, 11, f) != 11) { error = "bloque de materiales truncado"; return false; }
     int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
     // BTRD: transformacion de UV del material + alpha cutout
-    float uvt[6] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f};
-    if (magic[3] >= 'D' && std::fread(uvt, 4, 6, f) != 6) { error = "bloque uv truncado"; return false; }
+    float uvt[8] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f};
+    if (magic[3] >= 'E') {
+      if (std::fread(uvt, 4, 8, f) != 8) { error = "bloque uv truncado"; return false; }
+    } else if (magic[3] >= 'D') {
+      if (std::fread(uvt, 4, 6, f) != 6) { error = "bloque uv truncado"; return false; }
+    }
     if (std::fread(&tex_idx, 4, 1, f) != 1) break;
     if (std::fread(&nrm_idx, 4, 1, f) != 1) break;
     if (std::fread(&r_idx, 4, 1, f) != 1) break;
@@ -204,6 +210,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].uv_offset_v = uvt[3];
     s.mats[i].alpha_tex = (int)uvt[4];
     s.mats[i].alpha_corte = uvt[5];
+    s.mats[i].normal_strength = (magic[3] >= 'E') ? uvt[6] : 1.0f;
   }
 
   // datos procedurales (64 floats por material, BTR5)
@@ -2312,7 +2319,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
                      m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, 0, 0, 0,
-                     (float)m.normal_tex, (float)m.alpha_tex, m.alpha_corte, 0,
+                     (float)m.normal_tex, (float)m.alpha_tex, m.alpha_corte, m.normal_strength,
                      (float)m.rough_tex, 0, 0, 0,
                      (float)m.metal_tex, 0, 0, 0,
                      // BTR7: coat y sheen (4 vec4 mas)

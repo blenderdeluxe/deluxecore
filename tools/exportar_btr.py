@@ -687,8 +687,13 @@ def escribir_procedural(f, mat):
 
 def normal_de(mat):
     """Imagen de normal map conectada al Principled, si la hay."""
+    return normal_info(mat)[0]
+
+
+def normal_info(mat):
+    """(imagen de normal, fuerza del nodo Normal Map)."""
     if not mat or not mat.use_nodes:
-        return None
+        return None, 1.0
     for n in [_principled(mat)]:
         if n is None:
             continue
@@ -697,13 +702,15 @@ def normal_de(mat):
             if ent and ent.is_linked:
                 nodo = ent.links[0].from_node
                 if nodo.type == "NORMAL_MAP":
+                    fuerza = nodo.inputs["Strength"].default_value if "Strength" in nodo.inputs else 1.0
                     c = nodo.inputs.get("Color")
                     if c and c.is_linked and c.links[0].from_node.type == "TEX_IMAGE":
-                        return c.links[0].from_node.image
+                        return c.links[0].from_node.image, float(fuerza)
+                    return None, float(fuerza)
                 if nodo.type == "TEX_IMAGE" and nodo.image:
-                    return nodo.image
+                    return nodo.image, 1.0
             break
-    return None
+    return None, 1.0
 
 
 def textura_de(mat):
@@ -1019,7 +1026,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRD")
+        f.write(b"BTRE")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -1092,7 +1099,7 @@ def main():
             ti = tex_indice.get(img.name, -1) if img else -1
             if ti >= 0:
                 base = (1.0, 1.0, 1.0)   # el color lo pone la textura, no el promedio
-            nm = normal_de(mat)
+            nm, nfuerza = normal_info(mat)
             ni = tex_indice.get(nm.name, -1) if nm else -1
             rimg = canal_de(mat, "Roughness")
             mimg = canal_de(mat, "Metallic")
@@ -1125,9 +1132,10 @@ def main():
             f.write(struct.pack("<3f", *coat_tint))
             f.write(struct.pack("<2f", sheen_w, sheen_rough))
             f.write(struct.pack("<3f", *sheen_tint))
-            # BTRD: transformacion de UV (4) y alpha cutout (indice + corte)
+            # BTRE: UV (4), alpha cutout (indice + corte), fuerza del normal map
             f.write(struct.pack("<4f", *uvs))
-            f.write(struct.pack("<2f", float(ai), 0.5))
+            f.write(struct.pack("<3f", float(ai), 0.5, float(nfuerza)))
+            f.write(struct.pack("<f", 0.0))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))
