@@ -370,7 +370,7 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       }
       r[dst] = vec4(p, 1.0);
     } else if (op == 3) {                // MAPPING
-      vec3 p = r[s1].xyz - vec3(extra[c], extra[c + 1], extra[c + 2]);
+      vec3 p = r[clamp(s1, 0, 15)].xyz - vec3(extra[c], extra[c + 1], extra[c + 2]);
       p = bru_rotar(p, vec3(extra[c + 3], extra[c + 4], extra[c + 5]));
       p *= vec3(extra[c + 6], extra[c + 7], extra[c + 8]);
       r[dst] = vec4(p, 1.0);
@@ -384,7 +384,7 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       // cambiaba por pixel (paridad aleatoria). Con el sesgo, z=0 cae siempre
       // del lado de floor(0) = 0, igual que en Blender.
       float sc = extra[c];
-      vec3 v = (r[s1].xyz * sc + 1e-4) * 0.5;
+      vec3 v = (r[clamp(s1, 0, 15)].xyz * sc + 1e-4) * 0.5;
       bool ex = fract(v.x) < 0.5, ey = fract(v.y) < 0.5, ez = fract(v.z) < 0.5;
       float par = ((ex != ey) != ez) ? 1.0 : 0.0;
       r[dst] = vec4(mix(vec3(extra[c + 1], extra[c + 2], extra[c + 3]),
@@ -392,7 +392,7 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
     } else if (op == 5) {                // RAMP (LINEAR / CONSTANT)
       int n = int(extra[c] + 0.5);
       int modo = int(extra[c + 1] + 0.5);
-      float f = clamp(r[s1].x, 0.0, 1.0);
+      float f = clamp(r[clamp(s1, 0, 15)].x, 0.0, 1.0);
       int idx = 0;
       for (int j = 0; j < 8; j++) {
         if (j >= n) break;
@@ -408,12 +408,12 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       }
       r[dst] = vec4(col, 1.0);
     } else if (op == 6) {                // NOISE (mismo Perlin/fBm)
-      vec3 p = r[s1].xyz * extra[c];
+      vec3 p = r[clamp(s1, 0, 15)].xyz * extra[c];
       float f = bru_fbm(p, extra[c + 1], extra[c + 2], 2.0, true);
       r[dst] = vec4(f, f, f, 1.0);
     } else if (op == 8) {                // MATH  (p1 = operacion, p2 = clamp)
-      float a = r[s1].x;
-      float b = (s2 >= 0) ? r[s2].x : extra[c];
+      float a = r[clamp(s1, 0, 15)].x;
+      float b = (s2 >= 0) ? r[clamp(s2, 0, 15)].x : extra[c];
       int mo = int(extra[k + 6] + 0.5);
       float o = a;
       if (mo == 0) o = a + b;
@@ -439,15 +439,15 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       else if (mo == 20) o = cos(a);
       else if (mo == 21) o = tan(a);
       else if (mo == 22) o = atan(a, b);
-      else if (mo == 23) o = a * b + ((s3 >= 0) ? r[s3].x : extra[c + 1]);  // MULTIPLY_ADD
+      else if (mo == 23) o = a * b + ((s3 >= 0) ? r[clamp(s3, 0, 15)].x : extra[c + 1]);  // MULTIPLY_ADD
       int cm = int(extra[k + 7] + 0.5);
       if (cm == 1) o = max(o, extra[c + 2]);
       else if (cm == 2) o = min(o, extra[c + 2]);
       else if (cm == 3) o = clamp(o, extra[c + 2], extra[c + 3]);
       r[dst] = vec4(o, o, o, 1.0);
     } else if (op == 9) {                // VECT_MATH (p1 = operacion)
-      vec3 a = r[s1].xyz;
-      vec3 b = (s2 >= 0) ? r[s2].xyz : vec3(extra[c]);
+      vec3 a = r[clamp(s1, 0, 15)].xyz;
+      vec3 b = (s2 >= 0) ? r[clamp(s2, 0, 15)].xyz : vec3(extra[c]);
       int mo = int(extra[k + 6] + 0.5);
       vec3 res = a;
       float esc = 0.0;
@@ -472,7 +472,7 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       else if (mo == 18) res = a * extra[c] + b;
       r[dst] = vec4(res, 1.0);
     } else if (op == 10) {               // MAP_RANGE
-      float v0 = r[s1].x;
+      float v0 = r[clamp(s1, 0, 15)].x;
       float fmin = extra[c], fmax = extra[c + 1];
       float tmin = extra[c + 2], tmax = extra[c + 3];
       float t = (abs(fmax - fmin) < 1e-12) ? 0.0 : (v0 - fmin) / (fmax - fmin);
@@ -480,24 +480,24 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       float o = tmin + t * (tmax - tmin);
       r[dst] = vec4(o, o, o, 1.0);
     } else if (op == 11) {               // CLAMP
-      float v0 = r[s1].x;
+      float v0 = r[clamp(s1, 0, 15)].x;
       r[dst] = vec4(clamp(v0, extra[c], extra[c + 1]), 0.0, 0.0, 1.0);
     } else if (op == 12) {               // SEPARATE (p1: -1 vector, 0/1/2 canal)
-      vec4 v = r[s1];
+      vec4 v = r[clamp(s1, 0, 15)];
       int ch = int(extra[k + 6] + 0.5);
       if (ch < 0) r[dst] = vec4(v.x, v.y, v.z, 1.0);
       else r[dst] = vec4(ch == 0 ? v.x : (ch == 1 ? v.y : v.z), 0.0, 0.0, 1.0);
     } else if (op == 13) {               // COMBINE XYZ
-      r[dst] = vec4(r[s1].x, (s2 >= 0) ? r[s2].x : 0.0, (s3 >= 0) ? r[s3].x : 0.0, 1.0);
+      r[dst] = vec4(r[clamp(s1, 0, 15)].x, (s2 >= 0) ? r[clamp(s2, 0, 15)].x : 0.0, (s3 >= 0) ? r[clamp(s3, 0, 15)].x : 0.0, 1.0);
     } else if (op == 19) {               // NEW_GEOMETRY (p1: 0 pos, 1 nrm, 2 dir, 3 back)
       int mo = int(extra[k + 6] + 0.5);
       vec3 v = (mo == 0) ? pw : (mo == 1 ? nrm : (mo == 2 ? dir : vec3(0.0)));
       float back = (mo == 3) ? ((dot(nrm, dir) > 0.0) ? 1.0 : 0.0) : 0.0;
       r[dst] = (mo == 3) ? vec4(back, back, back, 1.0) : vec4(v, 1.0);
     } else if (op == 20) {               // MIX de color (p1 = modo)
-      float f = clamp(r[s1].x, 0.0, 1.0);
-      vec3 A = r[s2].rgb;
-      vec3 B = (s3 >= 0) ? r[s3].rgb : vec3(extra[c]);
+      float f = clamp(r[clamp(s1, 0, 15)].x, 0.0, 1.0);
+      vec3 A = r[clamp(s2, 0, 15)].rgb;
+      vec3 B = (s3 >= 0) ? r[clamp(s3, 0, 15)].rgb : vec3(extra[c]);
       int mo = int(extra[k + 6] + 0.5);
       vec3 res = mix(A, B, f);
       if (mo == 1) res = mix(A, A + B, f);                              // ADD
@@ -511,7 +511,7 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       else if (mo == 8) res = mix(A, A + B - 2.0 * A * B, f);           // LINEAR_BURN?
       r[dst] = vec4(res, 1.0);
     } else if (op == 21) {               // HUE_SAT
-      vec3 A = r[s1].rgb;
+      vec3 A = r[clamp(s1, 0, 15)].rgb;
       vec3 hsv = rgb_a_hsv(A);
       float hue = extra[c], sat = extra[c + 1], val = extra[c + 2], fac = extra[c + 3];
       hsv.x = fract(hsv.x + hue + 1.0);
@@ -519,10 +519,10 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       hsv.z = max(0.0, hsv.z + val);
       r[dst] = vec4(mix(A, hsv_a_rgb(hsv), clamp(fac, 0.0, 1.0)), 1.0);
     } else if (op == 22) {               // INVERT
-      vec3 A = r[s1].rgb;
+      vec3 A = r[clamp(s1, 0, 15)].rgb;
       r[dst] = vec4(mix(A, 1.0 - A, clamp(extra[c], 0.0, 1.0)), 1.0);
     } else if (op == 23) {               // GRADIENT (p1 = tipo)
-      vec3 p = r[s1].xyz;
+      vec3 p = r[clamp(s1, 0, 15)].xyz;
       int mo = int(extra[k + 6] + 0.5);
       float g;
       if (mo == 1) g = p.x * p.x;
@@ -535,14 +535,14 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       g = clamp(g, 0.0, 1.0);
       r[dst] = vec4(g, g, g, 1.0);
     } else if (op == 24) {               // WAVE (p1: 0 bands, 1 rings)
-      vec3 p = r[s1].xyz * extra[c];
+      vec3 p = r[clamp(s1, 0, 15)].xyz * extra[c];
       float ph = extra[c + 5];
       float n = (int(extra[k + 6] + 0.5) == 1) ? length(p.xy) : (p.x + p.y + p.z);
       n = n * 6.2831853 + ph;
       float w = 0.5 + 0.5 * sin(n);
       r[dst] = vec4(w, w, w, 1.0);
     } else if (op == 25) {               // VORONOI F1 (distancia)
-      vec3 p = r[s1].xyz * extra[c];
+      vec3 p = r[clamp(s1, 0, 15)].xyz * extra[c];
       vec3 ip = floor(p);
       vec3 fp = fract(p);
       float mejor = 8.0;
@@ -558,16 +558,16 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
           }
       r[dst] = vec4(mejor, mejor, mejor, 1.0);
     } else if (op == 27) {               // BRIGHT/CONTRAST
-      vec3 A = r[s1].rgb;
+      vec3 A = r[clamp(s1, 0, 15)].rgb;
       float br = extra[c], ct = extra[c + 1];
       vec3 o2 = clamp((A - 0.5) * (1.0 + ct) + 0.5 + br, 0.0, 1.0);
       r[dst] = vec4(o2, 1.0);
     } else if (op == 28) {               // GAMMA
-      vec3 A = max(r[s1].rgb, vec3(0.0));
+      vec3 A = max(r[clamp(s1, 0, 15)].rgb, vec3(0.0));
       float g = max(1e-4, extra[c]);
       r[dst] = vec4(pow(A, vec3(1.0 / g)), 1.0);
     } else if (op == 29) {               // BRICK
-      vec3 p = r[s1].xyz * extra[c];
+      vec3 p = r[clamp(s1, 0, 15)].xyz * extra[c];
       p += vec3(1e-4);                   // mismo motivo que el Checker
       float fila = floor(p.y);
       float desp = mod(fila, 2.0) * extra[c + 4];
@@ -584,13 +584,13 @@ vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec
       vec3 mortero = vec3(extra[c + 11], extra[c + 12], extra[c + 13]);
       r[dst] = vec4(mix(mortero, ladrillo, w), 1.0);
     } else if (op == 26) {               // MUSGRAVE (multifractal)
-      vec3 p = r[s1].xyz * extra[c];
+      vec3 p = r[clamp(s1, 0, 15)].xyz * extra[c];
       float det = extra[c + 1], dim = max(0.0, extra[c + 2]);
       float f = bru_fbm(p, det, 0.5, 2.0, false);
       f = pow(max(f, 0.0), dim);
       r[dst] = vec4(f, f, f, 1.0);
     } else if (op == 7) {                // BW
-      float g = dot(r[s1].rgb, vec3(0.2126, 0.7152, 0.0722));
+      float g = dot(r[clamp(s1, 0, 15)].rgb, vec3(0.2126, 0.7152, 0.0722));
       r[dst] = vec4(g, g, g, 1.0);
     }
   }
@@ -613,6 +613,42 @@ vec4 vm_eval2(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
   return vm_run(int(mats[mat].rtex.y + 0.5), int(mats[mat].rtex.z + 0.5),
                 int(mats[mat].rtex.w + 0.5), uv, pw, obj, nrm, dir);
 }
+// Nodo Bump: perturba la normal con el gradiente del grafo de altura. El marco
+// tangente sale de las UV de la cara; sin UV validas se usa una base ortonormal
+// cualquiera (antes se saltaba en silencio y el Bump no hacia nada).
+float vm_eval3(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir);  // prototipo
+
+vec3 bump_normal(Mat m, Tri tr, vec3 p, vec3 n, vec2 uv, vec3 d) {
+  if (m.bump.y < 0.5 || m.bump.w <= 1e-4) return n;
+  vec3 dp1 = tr.b.xyz - tr.a.xyz;
+  vec3 dp2 = tr.c.xyz - tr.a.xyz;
+  vec2 ua = tr.uv0.xy, ub = tr.uv0.zw, uc = tr.uv1.xy;
+  float det = (ub.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (ub.y - ua.y);
+  vec3 Tn, Bn;
+  if (abs(det) > 1e-12) {
+    vec3 T = normalize((dp1 * (uc.y - ua.y) - dp2 * (ub.y - ua.y)) / det);
+    Tn = normalize(T - n * dot(n, T));
+    Bn = cross(n, Tn) * (det < 0.0 ? -1.0 : 1.0);
+  } else {
+    vec3 aux = abs(n.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    Tn = normalize(cross(aux, n));
+    Bn = cross(n, Tn);
+  }
+  vec3 bmin_b, bmax_b;
+  float esc = caja_objeto(int(tr.uv1.z), bmin_b, bmax_b) ? length(bmax_b - bmin_b) : 1.0;
+  float eps = max(1e-4, 1e-3 * esc);
+  int obj = int(tr.uv1.z);
+  float h0 = vm_eval3(int(tr.md.x), uv, p, obj, n, d);
+  float h1 = vm_eval3(int(tr.md.x), uv, p + Tn * eps, obj, n, d);
+  float h2 = vm_eval3(int(tr.md.x), uv, p + Bn * eps, obj, n, d);
+  vec3 nn = normalize(n - m.bump.w * ((h1 - h0) / eps) * Tn - m.bump.w * ((h2 - h0) / eps) * Bn);
+  // Siluetas: si el relieve deja la normal por detras de la vista el sombreado
+  // puede dar valores negativos y fireflies en el borde. Se empuja al horizonte.
+  float ndv = dot(nn, -d);
+  if (ndv < 0.01) nn = normalize(nn + (-d) * (0.01 - ndv));
+  return nn;
+}
+
 // Programa 3 (BTRH): altura del nodo Bump. Se evalua en tres puntos del plano
 // tangente para sacar el gradiente; devuelve un escalar.
 float vm_eval3(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
@@ -701,6 +737,7 @@ float import_nodo(int n, vec3 p, vec3 nrm) {
 // de las probabilidades de cada decision (importancia compuesta).
 vec3 g_dir_nee = vec3(0.0);   // direccion del ultimo muestreo de NEE
 float g_pb_nee = -1.0;        // su pdf_bsdf, para comparar en el impacto
+float g_metal_ant = 0.0;      // metal evaluado del rebote anterior (el fijo no sirve con textura/VM)
 
 int elegir_luz_bvh(vec3 p, vec3 nrm, float u, out float pdf) {
   int n = 0;
@@ -1059,6 +1096,11 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   if (m.norm.x > -0.5)
     n_map = normal_mapeada(n_geo, int(m.norm.x), uv_t, tr.a.xyz, tr.b.xyz, tr.c.xyz,
                            tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv, m.norm.w);
+  // El denoiser tambien necesita ver el relieve y la rugosidad reales: sin esto
+  // el pase normal salia liso en materiales con Bump y la guia de rugosidad
+  // usaba el valor fijo en vez del grafo.
+  n_map = bump_normal(m, tr, o + d * tt, n_map, uv_t, d);
+  vec4 rvm = vm_eval2(int(tr.md.x), uv_t, o + d * tt, int(tr.uv1.z), n_map, d);
   alb = base;
   nor = n_map;
   dist = tt;
@@ -1066,6 +1108,8 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   // Rugosidad efectiva del primer impacto: la usa el denoiser para no borrar un
   // reflejo nitido (vidrio pulido) y limpiar mas donde el especular es rugoso.
   rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
+  // BTRG: el segundo programa manda sobre el valor fijo y sobre la textura.
+  if (rvm.x >= 0.0) rough = rvm.x;
   ao = ao_muestra(pos, n_geo, n_map, bn(px, 2, int(semilla & 7u)), hash_u(uint(px.x) * 733u + uint(px.y) * 929u + semilla * 7919u) | 1u);
 }
 
@@ -1263,7 +1307,7 @@ float p_spec_dielectrico(Mat m, vec3 alb, float NoV) {
 // Densidad del muestreo de BSDF del rebote para una direccion concreta: es la
 // mezcla de lobulos que usa traza() al elegir la direccion. Se usa en el MIS
 // contra el entorno (en la NEE y en el rayo que se escapa al cielo).
-float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough, vec3 alb) {
+float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough, vec3 alb, float metal) {
   float NoL = dot(n, L);
   if (NoL <= 0.0) return 0.0;
   float NoV = max(1e-4, dot(n, V));
@@ -1273,7 +1317,7 @@ float pdf_bsdf(vec3 n, vec3 V, vec3 L, Mat m, float rough, vec3 alb) {
   float D = D_ggx(NoH, a2);
   float pdf_spec = D * G1_smith(NoV, a2) / max(1e-5, 4.0 * NoV);
   float pdf_dif = NoL / PI;
-  if (m.props.x > 0.5) {                    // metal
+  if (metal > 0.5) {                        // metal (evaluado, no el fijo)
     float pco_m = clamp(m.coat.x, 0.0, 1.0) * 0.5;
     float ac = max(0.02, m.coat.y * m.coat.y);
     float Dc = D_ggx(NoH, ac);
@@ -1529,7 +1573,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       le = L.props.rgb * (area_t * cos_l / (dist * dist));
       if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
         g_dir_nee = dir;
-        g_pb_nee = pdf_bsdf(n, V, dir, m, rough, alb);
+        g_pb_nee = pdf_bsdf(n, V, dir, m, rough, alb, esp ? 1.0 : 0.0);
       }
       if (params.ajustes.x > 0.0005 && params.ajustes.x < 0.01) {
         // DEPURACION (BTR_EMI_GLOSSY en 0.0005..0.01 y BTR_AOV_INTERVALO
@@ -1555,7 +1599,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
       // si el desbalance del MIS viene de este lado o del impacto.
       if (extra[2347] > 0.5) {
         float pdf_nee_d = p_sel * float(K) * (dist * dist) / max(1e-9, area_t * cos_l);
-        float pb_d = pdf_bsdf(n, V, dir, m, rough, alb);
+        float pb_d = pdf_bsdf(n, V, dir, m, rough, alb, esp ? 1.0 : 0.0);
         acum += vec3(0.5 + log2(max(1e-9, pdf_nee_d)) / 12.0,
                      0.5 + log2(max(1e-9, pb_d)) / 12.0, 0.0);
         continue;
@@ -1597,7 +1641,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     // densidad de probabilidad del muestreo de la luz (angulo solido). El
     // entorno ya trae su 1/pdf dentro de `le`, pero el MIS necesita la pdf.
     if (es_ent) {
-      float pb = pdf_bsdf(n, V, dir, m, rough, alb);
+      float pb = pdf_bsdf(n, V, dir, m, rough, alb, esp ? 1.0 : 0.0);
       peso_mis = pdf_ent / max(1e-9, pdf_ent + pb);
       // en el ultimo rebote no hay rayo de BSDF que pueda muestrear el cielo:
       // la tecnica complementaria no existe y el peso tiene que ser 1
@@ -1909,7 +1953,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
         // esa direccion: el peso es 1.
         float w = 1.0;
         if (!delta_prev) {
-          float pb = pdf_bsdf(n_ant, V_ant, d, m_ant, rough_ant, alb_ant);
+          float pb = pdf_bsdf(n_ant, V_ant, d, m_ant, rough_ant, alb_ant, g_metal_ant);
           float pe = pdf_entorno(d);
           w = pb / max(1e-9, pb + pe);
         }
@@ -1948,27 +1992,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
                          tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv, m.norm.w);
     }
     vec2 uv_t = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
-    // BTRH: nodo Bump. La altura sale del tercer programa de la VM; el relieve
-    // se obtiene con diferencias finitas sobre el marco tangente de la cara
-    // (euclideo, con el signo de la bitangente corregido por det < 0).
-    if (m.bump.y >= 0.5 && m.bump.w > 1e-4) {
-      vec3 dp1 = tr.b.xyz - tr.a.xyz;
-      vec3 dp2 = tr.c.xyz - tr.a.xyz;
-      vec2 ua = tr.uv0.xy, ub = tr.uv0.zw, uc = tr.uv1.xy;
-      float det = (ub.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (ub.y - ua.y);
-      if (abs(det) > 1e-12) {
-        vec3 T = normalize((dp1 * (uc.y - ua.y) - dp2 * (ub.y - ua.y)) / det);
-        vec3 Tn = normalize(T - n * dot(n, T));
-        vec3 Bn = cross(n, Tn) * (det < 0.0 ? -1.0 : 1.0);
-        vec3 bmin_b, bmax_b;
-        float esc = caja_objeto(int(tr.uv1.z), bmin_b, bmax_b) ? length(bmax_b - bmin_b) : 1.0;
-        float eps = max(1e-4, 1e-3 * esc);
-        float h0 = vm_eval3(int(tr.md.x), uv_t, p, int(tr.uv1.z), n, d);
-        float h1 = vm_eval3(int(tr.md.x), uv_t, p + Tn * eps, int(tr.uv1.z), n, d);
-        float h2 = vm_eval3(int(tr.md.x), uv_t, p + Bn * eps, int(tr.uv1.z), n, d);
-        n = normalize(n - m.bump.w * ((h1 - h0) / eps) * Tn - m.bump.w * ((h2 - h0) / eps) * Bn);
-      }
-    }
+    // BTRH: nodo Bump (helper compartido con el AOV).
+    n = bump_normal(m, tr, p, n, uv_t, d);
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
     vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p, int(tr.uv1.z));
     vec3 vmc = vm_eval(int(tr.md.x), uv_t, p, int(tr.uv1.z), n, d).rgb;
@@ -1984,6 +2009,9 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
         else rough = clamp(v2.x, 0.0, 1.0);
       }
     }
+    // Para el MIS del proximo rebote: la pdf del impacto emisivo necesita el
+    // metal EVALUADO de este punto, no el fijo del material.
+    g_metal_ant = metal;
     // Path simplification (Burley et al. 2018, 4.1.3): en rebotes secundarios
     // se sube la rugosidad minima. Los caminos casi-causticos (glossy -> difuso)
     // son los que dejan grano que ningun denoiser limpia sin comerse el detalle.
@@ -2059,7 +2087,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
         dot(d_entrada, g_dir_nee) > 0.999 && m.emi.w > 1e-4) {
       // DEPURACION: R = pdf_bsdf en el impacto, G = la que uso la NEE para esa
       // misma direccion. Si no coinciden, los pesos del MIS no suman 1.
-      float pb_h = pdf_bsdf(n_ant, V_ant, d_entrada, m_ant, rough_ant, alb_ant);
+      float pb_h = pdf_bsdf(n_ant, V_ant, d_entrada, m_ant, rough_ant, alb_ant, g_metal_ant);
       int ip = px.y * int(params.dims.x) + px.x;
       posicion[ip] = vec4(pb_h, g_pb_nee, 1e9, 1.0);
     }

@@ -244,7 +244,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       s.mats[i].vm_cnt = (int)uvt[9];
       s.mats[i].vm_out = (int)uvt[10];
     }
-    if (magic[3] >= 'G') {
+    if (magic[3] >= 'H') {
       s.mats[i].vm3_off = (int)uvt[16];
       s.mats[i].vm3_cnt = (int)uvt[17];
       s.mats[i].vm3_out = (int)uvt[18];
@@ -2992,10 +2992,18 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<float> var_dif((size_t)w * h, 0.0f), var_esp((size_t)w * h, 0.0f);
   if (usar_var) {
     for (size_t i = 0; i < (size_t)w * h; i++) {
+      // El .w de cada pase guarda sum((dir+ind)^2), no sum(dir^2): la media con
+      // la que se normaliza tiene que ser la MISMA que se elevo al cuadrado, o
+      // la resta no es una varianza de nada. Medido a 64 spp: cornell 93,45 ->
+      // 93,39 de media y 3,85 -> 3,61 de detalle de alta frecuencia; vidrio
+      // identico. El efecto visual es neutro (ligeramente mas suave), se deja
+      // por coherencia dimensional, no porque se note.
       const float *pd = &aov_pases[i * 20 + 0];
+      const float *pdi = &aov_pases[i * 20 + 4];
       const float *ps = &aov_pases[i * 20 + 8];
-      float Ld = 0.2126f * pd[0] + 0.7152f * pd[1] + 0.0722f * pd[2];
-      float Ls = 0.2126f * ps[0] + 0.7152f * ps[1] + 0.0722f * ps[2];
+      const float *psi = &aov_pases[i * 20 + 12];
+      float Ld = 0.2126f * (pd[0] + pdi[0]) + 0.7152f * (pd[1] + pdi[1]) + 0.0722f * (pd[2] + pdi[2]);
+      float Ls = 0.2126f * (ps[0] + psi[0]) + 0.7152f * (ps[1] + psi[1]) + 0.0722f * (ps[2] + psi[2]);
       float vd = pd[3] - Ld * Ld;
       float ve = ps[3] - Ls * Ls;
       var_dif[i] = (Ld > 1e-5f && vd > 0.0f) ? std::min(4.0f, std::sqrt(vd) / Ld) : 0.0f;
