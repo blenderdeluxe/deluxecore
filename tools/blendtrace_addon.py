@@ -21,7 +21,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 4, 0),
+    "version": (1, 5, 0),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
