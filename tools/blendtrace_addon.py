@@ -21,7 +21,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 6, 0),
+    "version": (1, 6, 1),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -427,7 +427,33 @@ class BlendTracePanel(bpy.types.Panel):
         self.layout.label(text="Procedural base color runs on the GPU", icon="NODETREE")
 
 
+# Paneles NATIVOS de pases del View Layer. Blender los registra solo para
+# EEVEE/Workbench, asi que con BlendTrace seleccionado no aparecen y las
+# casillas de pases quedan invisibles. Se les agrega el motor al COMPAT_ENGINES
+# al registrar el addon y se quita al desregistrarlo.
+_PANELES_PASES = (
+    "VIEWLAYER_PT_layer_passes",
+    "VIEWLAYER_PT_layer_passes_data",
+    "VIEWLAYER_PT_layer_passes_light",
+    "VIEWLAYER_PT_layer_passes_cryptomatte",
+)
+
+
+def _paneles_pases(agregar):
+    for nombre in _PANELES_PASES:
+        t = getattr(bpy.types, nombre, None)   # no existe en todas las versiones
+        if t is None:
+            continue
+        ce = set(getattr(t, "COMPAT_ENGINES", ()) or ())
+        if agregar:
+            ce.add("BLENDTRACE")
+        else:
+            ce.discard("BLENDTRACE")
+        t.COMPAT_ENGINES = ce
+
+
 def register():
+    _paneles_pases(True)
     bpy.utils.register_class(BlendTracePreferences)
     bpy.utils.register_class(BlendTraceEngine)
     bpy.utils.register_class(BlendTracePanel)
@@ -440,6 +466,7 @@ def register():
 
 
 def unregister():
+    _paneles_pases(False)
     del bpy.types.Scene.blendtrace_denoise
     bpy.utils.unregister_class(BLENDTRACE_OT_convertir_materiales)
     bpy.utils.unregister_class(BlendTracePanel)
