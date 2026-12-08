@@ -7,7 +7,9 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
 struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex;
-             vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; };
+             vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; vec4 uvx; };
+// BTRD: escala y offset de UV por material (nodo Mapping).
+vec2 uv_material(Mat m, vec2 uv) { return uv * m.uvx.xy + m.uvx.zw; }
 struct Light {
   vec4 pos;    // xyz pos; w = forma (area) o area (triangulo)
   vec4 dir;    // xyz direccion; w = size_y (area) o cos_out (spot)
@@ -495,7 +497,7 @@ bool ocluido(vec3 o, vec3 d, float dist) {
     Tri tr = tris[ti];
     Mat m = mats[tr.md.x];
     if (m.norm.y < -0.5) return true;
-    vec2 uvc = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+    vec2 uvc = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
     if (alfa_textura(int(m.norm.y), uvc, vec2(0.0), vec2(0.0)) >= m.norm.z) return true;
     avance += t + 1e-4;
   }
@@ -593,12 +595,37 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   // El AOV debe llevar el albedo CON textura/procedural: si va plano, el
   // denoiser no distingue las manchas del material y las promedia todas.
   Mat m = mats[tr.md.x];
-  vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+  vec2 uv_t = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
   vec2 gu, gv;
   gradientes_uv(tr, tt, d, n_geo, gu, gv);
+  gu *= m.uvx.xy; gv *= m.uvx.xy;
   vec3 base = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
   vec3 proc = evaluar_proc(int(tr.md.x), uv_t, o + d * tt);
   if (proc.x >= 0.0) base = proc;
+  // Vidrio liso: el G-buffer guarda el albedo del objeto que se ve a traves
+  // (un rebote refractado). Sin esto el denoiser ve una esfera plana y borra
+  // los bordes de la refraccion al filtrar la difusa de atras.
+  if (m.extra.x > 0.5 && m.props.y < 0.05) {
+    bool dentro = dot(d, n_geo) > 0.0;
+    vec3 ng = dentro ? -n_geo : n_geo;
+    float eta = dentro ? m.extra.y : 1.0 / max(1e-3, m.extra.y);
+    vec3 rr = refract(d, ng, eta);
+    if (dot(rr, rr) > 1e-8) {
+      rr = normalize(rr);
+      float t2; int ti2; float u2, v2;
+      if (trazar(o + d * tt + rr * 2e-3, rr, 1e30, t2, ti2, u2, v2)) {
+        Tri tr2 = tris[ti2];
+        Mat m2 = mats[tr2.md.x];
+        vec2 uv2 = uv_material(m2, tr2.uv0.xy * (1.0 - u2 - v2) + tr2.uv0.zw * u2 + tr2.uv1.xy * v2);
+        vec2 g2u, g2v;
+        gradientes_uv(tr2, t2, rr, normal_tri(tr2, u2, v2), g2u, g2v);
+        g2u *= m2.uvx.xy; g2v *= m2.uvx.xy;
+        vec3 b2 = m2.base.rgb * muestrear_textura(int(m2.tex.x), uv2, g2u, g2v);
+        vec3 p2 = evaluar_proc(int(tr2.md.x), uv2, o + d * tt + rr * t2);
+        base = (p2.x >= 0.0) ? p2 : b2;
+      }
+    }
+  }
   // El normal map faltaba aca: el pase normal salia liso, el AO se orientaba
   // con la normal geometrica y el denoiser borraba todo el relieve del mapeado.
   vec3 n_map = n_geo;
@@ -1337,6 +1364,55 @@ vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, v
   return normalize(Tn * t.x + Bn * t.y + n * t.z);
 }
 
+// Luces de area vistas por la camara. Las luces no son geometria, asi que el
+// rayo primario las atraviesa: se intersecta el rayo con el rectangulo/disco
+// y se devuelve la radiancia del emisor (potencia/(area*PI)). Se suma solo en
+// el rebote 0 y al pase emission, que es lo que usa el bloom de post.
+vec3 luces_visibles(vec3 o, vec3 d, float tmax) {
+  vec3 suma = vec3(0.0);
+  int nl = int(params.counts.z);
+  for (int i = 0; i < nl; i++) {
+    Light L = lights[i];
+    if (L.props.w >= 0.5) continue;              // solo area / disco
+    vec3 nL = normalize(L.dir.xyz);
+    float den = dot(d, nL);
+    if (abs(den) < 1e-7) continue;
+    float tl = dot(L.pos.xyz - o, nL) / den;
+    if (tl <= 1e-4 || tl >= tmax) continue;
+    vec3 q = o + d * tl;
+    vec3 t1 = L.eje_u.xyz;
+    if (dot(t1, t1) < 1e-6) t1 = abs(nL.z) < 0.9 ? cross(nL, vec3(0, 0, 1)) : cross(nL, vec3(1, 0, 0));
+    t1 = normalize(t1 - nL * dot(nL, t1));
+    vec3 t2 = normalize(cross(nL, t1));
+    float sx = max(0.001, L.props.y);
+    float sy = max(0.001, L.dir.w);
+    int forma = int(L.pos.w + 0.5);                // 0/1 rect, 2/3 disco
+    vec3 rel = q - L.pos.xyz;
+    float area_luz;
+    bool dentro;
+    if (forma == 0 || forma == 1) {
+      area_luz = sx * sy;
+      dentro = abs(dot(rel, t1)) <= 0.5 * sx && abs(dot(rel, t2)) <= 0.5 * sy;
+    } else {
+      area_luz = 0.25 * PI * sx * sy;
+      float a = dot(rel, t1) / max(0.0005, 0.5 * sx);
+      float b = dot(rel, t2) / max(0.0005, 0.5 * sy);
+      dentro = a * a + b * b <= 1.0;
+    }
+    if (!dentro) continue;
+    float cos_l = clamp(dot(nL, -d), 0.0, 1.0);
+    float fs = 1.0;
+    float spread = L.color.w;
+    if (spread > 1e-3 && spread < PI - 1e-3) {
+      float cos_sp = cos(0.5 * spread);
+      if (cos_l <= cos_sp) continue;
+      fs = cos_l / max(1e-4, 1.0 - cos_sp * cos_sp);
+    }
+    suma += L.color.rgb * (L.props.x / max(1e-6, area_luz * PI)) * fs;
+  }
+  return suma;
+}
+
 vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cobertura) {
   cobertura = params.film.y != 0u ? 0.0 : 1.0;
   vec3 aporte = vec3(0);
@@ -1359,6 +1435,14 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
     float t; int ti; float u, v;
     bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
     float tmax = hay_geo ? t : 1e30;
+    // La camara ve el emisor de una luz de area (no es geometria).
+    if (reb == 0) {
+      vec3 lv = luces_visibles(o, d, tmax);
+      if (lv.x + lv.y + lv.z > 0.0) {
+        aporte += lv;
+        ps.emi += lv;
+      }
+    }
     bool es_delta = false;   // el proximo rebote, especular puro?
 
     // medio: si la particula aparece antes que la geometria, dispersamos
@@ -1414,10 +1498,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
     Mat m = mats[tr.md.x];
     vec2 gu, gv;
     gradientes_uv(tr, t, d, n, gu, gv);
+    gu *= m.uvx.xy; gv *= m.uvx.xy;
     if (m.norm.y > -0.5) {
       // alpha cutout: el texel es transparente, el rayo sigue de largo sin
       // sombrear ni sumar nada (las sombras lo resuelven en ocluido)
-      vec2 uva = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+      vec2 uva = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
       if (alfa_textura(int(m.norm.y), uva, gu, gv) < m.norm.z) {
         o = p + d * 1e-3;
         continue;
@@ -1425,11 +1510,11 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
     }
     cobertura = 1.0;
     if (m.norm.x > -0.5) {
-      vec2 uvn = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+      vec2 uvn = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
       n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,
                          tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv);
     }
-    vec2 uv_t = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
+    vec2 uv_t = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
     vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p);
     if (proc.x >= 0.0) alb = proc;

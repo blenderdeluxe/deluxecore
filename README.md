@@ -22,10 +22,16 @@ HDR se conservan antes de bloom, exposición y tonemapping; con denoise apagado
 son idénticas. JPEG guarda RGB; usa PNG RGBA o EXR para transparencia.
 
 La exportación del complemento se ejecuta en otro proceso para evitar que el
-horneado cambie materiales, selección o motor de la escena abierta. Lee el
-Principled conectado al Material Output activo, incluso a través de reroutes.
-Los grupos y mezclas de **shaders de superficie** todavía no se traducen: se
-informa un error en lugar de elegir otro Principled desconectado.
+horneado cambie materiales, selección o motor de la escena abierta. Lee la
+superficie conectada al Material Output activo, incluso a través de reroutes,
+**Node Groups** (se aplanan por su salida Surface) y **Mix/Add Shader**. Acepta
+Principled, Glass, Emission, Diffuse, Glossy y Transparent: la Glass se traduce
+a transmisión con su IOR y rugosidad, la Emission a emisor, y un Mix Shader con
+Transparent a opacidad (rama opaca) o a **alpha cutout** si el Fac viene de una
+textura. Un nodo Mapping antes de la textura se guarda como escala/offset de UV
+por material y se aplica en la GPU (también a los gradientes del mipmap). Un
+árbol que no encaje en esos casos informa un error en vez de exportar cualquier
+cosa.
 
 El World usa su salida activa. Un HDRI equirectangular directo se exporta sin
 horneado; Nishita, Mapping y otros árboles de World se evalúan con Cycles en una
@@ -160,7 +166,10 @@ muestrean como triángulos (hasta 8192; más que eso y el Light BVH se hace caro
 El Light BVH agrupa luces por mediana de potencia y lleva un **cono de emisión**
 por nodo para no gastar rayos de sombra en paneles que apuntan al otro lado. El
 entorno HDRI equirect se muestrea por importancia con una CDF 2D de 256×128
-(luminancia × sin θ) y entra al MIS contra la BSDF.
+(luminancia × sin θ) y entra al MIS contra la BSDF. El emisor de área/disco que
+ve la cámara se intersecta analíticamente en el rayo primario y entra al pase
+`emission`: sin eso una lámpara no aparecía en el pase y el bloom de post no
+tenía de dónde salir.
 
 **Cámara.** Pinhole con jitter de píxel; `BTR_JITTER_GAUSS=1` (por defecto) usa
 Filter Importance Sampling con una gaussiana truncada en vez de jitter uniforme.
@@ -311,9 +320,11 @@ autoexposición entre las dos imágenes introduce errores del 60 % que no son bu
 
 ## Limitaciones conocidas
 
-- La compatibilidad de materiales sigue siendo parcial: no es un evaluador
-  general de todos los nodos de Blender. SSS es aproximado, hay límites de
-  texturas/procedurales y falta soporte completo de alpha de materiales y vidrio.
+- La compatibilidad de materiales cubre Principled, Glass, Emission, Diffuse,
+  Glossy, Transparent, Mix/Add Shader y Node Groups. No es un evaluador general
+  de todos los nodos: un Mix entre dos superficies opacas se promedia en sus
+  parámetros, un Fac constante intermedio con Transparent se exporta opaco y
+  hay una sola transformación de UV (Mapping) por material. SSS es aproximado.
 - El cielo horneado pierde detalle según su resolución; el muestreo del entorno
   sigue limitado por la CDF descrita más abajo. No se afirma superioridad frente
   a Nishita, Corona, RenderMan o Hyperion.

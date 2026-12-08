@@ -69,6 +69,13 @@ def color_nodo(entrada, por_defecto=(0.8, 0.8, 0.8)):
 
 
 def material_de(mat):
+    """Parametros del material en el formato del motor.
+
+    Acepta Principled, Glass, Emission, Transparent, Diffuse y Glossy, y los
+    combina si la superficie es un Mix/Add Shader (con Transparent = opacidad)
+    o un Node Group (se aplana). Devuelve tambien la imagen del Fac cuando el
+    Mix usa una textura (alpha cutout) y la transformacion de UV.
+    """
     base = (0.8, 0.8, 0.8)
     metallic = 0.0
     rough = 0.5
@@ -79,61 +86,183 @@ def material_de(mat):
     transmision = 0.0
     ior = 1.45
     spec_level = 0.5
-    # Coat y sheen del Principled: capa dielectrica encima y lobe de fibras.
     coat_w, coat_rough, coat_ior, coat_tint = 0.0, 0.03, 1.5, (1.0, 1.0, 1.0)
     sheen_w, sheen_rough, sheen_tint = 0.0, 0.5, (1.0, 1.0, 1.0)
+    alpha_img = None
     if mat and mat.use_nodes:
-        bsdf = _principled(mat)
-        if bsdf:
-            base = color_nodo(bsdf.inputs.get("Base Color"))
-            metallic = bsdf.inputs["Metallic"].default_value
-            rough = bsdf.inputs["Roughness"].default_value
-            em = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
-            if em:
-                emision = color_nodo(em, (0, 0, 0))
-            e = bsdf.inputs.get("Emission Strength")
-            fuerza = e.default_value if e else 0.0
-            ss = bsdf.inputs.get("Subsurface Weight")
-            if ss:
-                subsurface = ss.default_value
-            sr = bsdf.inputs.get("Subsurface Radius")
-            sc = bsdf.inputs.get("Subsurface Scale")
-            if sr:
-                r = sr.default_value
-                esc = sc.default_value if sc else 1.0
-                radio = (r[0] + r[1] + r[2]) / 3.0 * esc
-            tw = bsdf.inputs.get("Transmission Weight")
-            if tw:
-                transmision = tw.default_value
-            io = bsdf.inputs.get("IOR")
-            if io:
-                ior = io.default_value
-            sl = bsdf.inputs.get("Specular IOR Level")
-            if sl:
-                spec_level = sl.default_value
-            cw = bsdf.inputs.get("Coat Weight")
-            if cw:
-                coat_w = cw.default_value
-            cr = bsdf.inputs.get("Coat Roughness")
-            if cr:
-                coat_rough = cr.default_value
-            ci = bsdf.inputs.get("Coat IOR")
-            if ci:
-                coat_ior = ci.default_value
-            ct = bsdf.inputs.get("Coat Tint")
-            if ct:
-                coat_tint = color_nodo(ct, (1, 1, 1))
-            sw = bsdf.inputs.get("Sheen Weight")
-            if sw:
-                sheen_w = sw.default_value
-            sr2 = bsdf.inputs.get("Sheen Roughness")
-            if sr2:
-                sheen_rough = sr2.default_value
-            st = bsdf.inputs.get("Sheen Tint")
-            if st:
-                sheen_tint = color_nodo(st, (1, 1, 1))
-    return (base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior, spec_level,
-            coat_w, coat_rough, coat_ior, coat_tint, sheen_w, sheen_rough, sheen_tint)
+        sup = _superficie(mat)
+        if sup is None:
+            raise RuntimeError(
+                "Material '%s': superficie no soportada. Usa Principled, Glass, "
+                "Emission, Diffuse, Glossy o un Mix/Add Shader de esos nodos "
+                "(un Node Group se aplana solo)." % mat.name)
+        acc = {"transparente": 0.0, "_nombre": mat.name}
+        _sumar_closure(sup, 1.0, acc)
+        base = tuple(acc.get("base", base))
+        metallic = acc.get("metallic", metallic)
+        rough = acc.get("rough", rough)
+        emision = tuple(acc.get("emi", emision))
+        fuerza = acc.get("fuerza", fuerza)
+        subsurface = acc.get("subsurface", subsurface)
+        radio = acc.get("radio", radio)
+        transmision = acc.get("transmision", transmision)
+        ior = acc.get("ior", ior)
+        spec_level = acc.get("spec_level", spec_level)
+        coat_w = acc.get("coat_w", coat_w)
+        coat_rough = acc.get("coat_rough", coat_rough)
+        coat_ior = acc.get("coat_ior", coat_ior)
+        coat_tint = acc.get("coat_tint", coat_tint)
+        sheen_w = acc.get("sheen_w", sheen_w)
+        sheen_rough = acc.get("sheen_rough", sheen_rough)
+        sheen_tint = acc.get("sheen_tint", sheen_tint)
+        alpha_img = acc.get("alfa_img")
+    return (base, metallic, rough, emision, fuerza, subsurface, radio, transmision, ior,
+            spec_level, coat_w, coat_rough, coat_ior, coat_tint, sheen_w, sheen_rough,
+            sheen_tint, alpha_img, _uv_xform(mat))
+
+
+def _sumar_closure(sup, w, acc):
+    """Vuelca una closure (o una mezcla) en el acumulador con su peso."""
+    clase = sup[0]
+    if clase in ("mix", "add"):
+        if clase == "add":
+            _sumar_closure(sup[3], w, acc)
+            _sumar_closure(sup[4], w, acc)
+            return
+        fac, a, b = sup[2], sup[3], sup[4]
+        if not isinstance(fac, float):
+            # Fac conectado a una textura: alpha cutout. El motor descarta el
+            # texel cuando el alfa baja del corte; las dos ramas se suman con
+            # peso 1 porque el corte decide por pixel.
+            nodo_fac = fac
+            if nodo_fac.type == "TEX_IMAGE" and nodo_fac.image:
+                acc["alfa_img"] = nodo_fac.image
+            _sumar_closure(a, w, acc)
+            _sumar_closure(b, w, acc)
+            return
+        if a[0] == "transparent" or b[0] == "transparent":
+            # Mix con Transparent a fac constante: el motor no tiene alfa
+            # estocastico, asi que se exporta la rama opaca completa.
+            otro = b if a[0] == "transparent" else a
+            if 0.02 < fac < 0.98:
+                print("BTR: material '%s' mezcla Transparent con fac=%.2f; "
+                      "se exporta opaco (usa una textura en Fac para cutout)"
+                      % (acc.get("_nombre", "?"), fac), flush=True)
+            _sumar_closure(otro, w, acc)
+            return
+        _sumar_closure(a, w * (1.0 - fac), acc)
+        _sumar_closure(b, w * fac, acc)
+        return
+    nodo = sup[1]
+    if clase == "transparent":
+        return                      # el Mix ya reparte el peso
+    if clase == "emission":
+        c = color_nodo(nodo.inputs.get("Color"), (1.0, 1.0, 1.0))
+        f = nodo.inputs.get("Strength")
+        e = (f.default_value if f else 1.0) * w
+        acc["emi"] = tuple(acc.get("emi", (0, 0, 0))[k] + c[k] * w for k in range(3))
+        acc["fuerza"] = acc.get("fuerza", 0.0) + e
+        return
+    if clase == "glass":
+        acc["transmision"] = acc.get("transmision", 0.0) + w
+        acc["ior"] = _leer(nodo, "IOR", acc.get("ior", 1.45))
+        acc["rough"] = _leer(nodo, "Roughness", acc.get("rough", 0.05))
+        acc["base"] = _mezcla(acc.get("base", (0.8, 0.8, 0.8)),
+                              color_nodo(nodo.inputs.get("Color"), (1, 1, 1)), w)
+        return
+    if clase == "diffuse":
+        acc["base"] = _mezcla(acc.get("base", (0.8, 0.8, 0.8)),
+                              color_nodo(nodo.inputs.get("Color"), (0.8, 0.8, 0.8)), w)
+        acc["metallic"] = acc.get("metallic", 0.0)
+        return
+    if clase == "glossy":
+        acc["base"] = _mezcla(acc.get("base", (0.8, 0.8, 0.8)),
+                              color_nodo(nodo.inputs.get("Color"), (1, 1, 1)), w)
+        acc["metallic"] = 1.0
+        acc["rough"] = _leer(nodo, "Roughness", acc.get("rough", 0.2))
+        return
+    # Principled: los campos del nodo, ponderados por el peso de la rama.
+    base_n = color_nodo(nodo.inputs.get("Base Color"), (0.8, 0.8, 0.8))
+    acc["base"] = _mezcla(acc.get("base", (0.8, 0.8, 0.8)), base_n, w)
+    em = nodo.inputs.get("Emission Color") or nodo.inputs.get("Emission")
+    if em:
+        c = color_nodo(em, (0, 0, 0))
+        acc["emi"] = tuple(acc.get("emi", (0, 0, 0))[k] + c[k] * w for k in range(3))
+    e = nodo.inputs.get("Emission Strength")
+    acc["fuerza"] = acc.get("fuerza", 0.0) + (e.default_value if e else 0.0) * w
+    acc["metallic"] = acc.get("metallic", 0.0) + _leer(nodo, "Metallic", 0.0) * w
+    acc["rough"] = acc.get("rough", 0.0) + _leer(nodo, "Roughness", 0.5) * w
+    ss = nodo.inputs.get("Subsurface Weight")
+    if ss:
+        acc["subsurface"] = acc.get("subsurface", 0.0) + ss.default_value * w
+    sr = nodo.inputs.get("Subsurface Radius")
+    sc = nodo.inputs.get("Subsurface Scale")
+    if sr:
+        r = sr.default_value
+        esc = sc.default_value if sc else 1.0
+        acc["radio"] = (r[0] + r[1] + r[2]) / 3.0 * esc
+    tw = nodo.inputs.get("Transmission Weight")
+    if tw:
+        acc["transmision"] = acc.get("transmision", 0.0) + tw.default_value * w
+    acc["ior"] = _leer(nodo, "IOR", acc.get("ior", 1.45))
+    sl = nodo.inputs.get("Specular IOR Level")
+    if sl:
+        acc["spec_level"] = acc.get("spec_level", 0.0) + sl.default_value * w
+    cw = nodo.inputs.get("Coat Weight")
+    if cw:
+        acc["coat_w"] = acc.get("coat_w", 0.0) + cw.default_value * w
+    cr = nodo.inputs.get("Coat Roughness")
+    if cr:
+        acc["coat_rough"] = cr.default_value
+    ci = nodo.inputs.get("Coat IOR")
+    if ci:
+        acc["coat_ior"] = ci.default_value
+    ct = nodo.inputs.get("Coat Tint")
+    if ct:
+        acc["coat_tint"] = color_nodo(ct, (1, 1, 1))
+    sw = nodo.inputs.get("Sheen Weight")
+    if sw:
+        acc["sheen_w"] = acc.get("sheen_w", 0.0) + sw.default_value * w
+    sr2 = nodo.inputs.get("Sheen Roughness")
+    if sr2:
+        acc["sheen_rough"] = sr2.default_value
+    st = nodo.inputs.get("Sheen Tint")
+    if st:
+        acc["sheen_tint"] = color_nodo(st, (1, 1, 1))
+
+
+def _leer(nodo, socket, defecto):
+    entrada = nodo.inputs.get(socket)
+    if entrada is None:
+        return defecto
+    return entrada.default_value
+
+
+def _mezcla(a, b, w):
+    return tuple(a[k] * (1.0 - w) + b[k] * w for k in range(3))
+
+
+def _principled(mat):
+    """Nodo BSDF de la superficie, para leer texturas y procedurales.
+
+    Con Mix Shader se prefiere la rama que no sea Transparent. Devuelve None
+    si el material no tiene ninguno (emision/vidrio puros): sus texturas no se
+    exportan, pero el material se escribe igual.
+    """
+    return _bsdf_de(_superficie(mat))
+
+
+def _bsdf_de(sup):
+    if sup is None:
+        return None
+    if sup[0] in ("mix", "add"):
+        a, b = sup[3], sup[4]
+        if a[0] == "transparent":
+            return _bsdf_de(b)
+        if b[0] == "transparent":
+            return _bsdf_de(a)
+        return _bsdf_de(a) or _bsdf_de(b)
+    return sup[1]
 
 
 
@@ -147,15 +276,83 @@ def _sock(nodo, ident):
     return None
 
 
-def _principled(mat):
+_CLOSURES = {
+    "BSDF_PRINCIPLED": "principled",
+    "BSDF_GLASS": "glass",
+    "EMISSION": "emission",
+    "BSDF_EMISSION": "emission",
+    "BSDF_TRANSPARENT": "transparent",
+    "BSDF_DIFFUSE": "diffuse",
+    "BSDF_GLOSSY": "glossy",
+}
+
+
+def _salida_grupo(nodo):
+    """Nodo conectado a la salida Surface de un Node Group."""
+    arbol = getattr(nodo, "node_tree", None)
+    if not arbol:
+        return None
+    for n in arbol.nodes:
+        if n.type == "GROUP_OUTPUT":
+            return _origen(n.inputs.get("Surface"))
+    return None
+
+
+def _closure(nodo, prof=0):
+    """Aplana la superficie a una closure simple.
+
+    Devuelve ('principled'|'glass'|'emission'|'transparent'|'diffuse'|'glossy',
+    nodo) o ('mix'|'add', nodo, fac, a, b) con fac None si viene de una textura.
+    Un Node Group se sigue por su salida Surface.
+    """
+    if nodo is None or prof > 8:
+        return None
+    if nodo.type == "GROUP":
+        return _closure(_salida_grupo(nodo), prof + 1)
+    if nodo.type in _CLOSURES:
+        return (_CLOSURES[nodo.type], nodo)
+    if nodo.type in ("MIX_SHADER", "ADD_SHADER"):
+        if nodo.type == "MIX_SHADER":
+            # inputs: 0 = Fac, 1 y 2 = Shader
+            a = _closure(_origen(nodo.inputs[1]), prof + 1)
+            b = _closure(_origen(nodo.inputs[2]), prof + 1)
+            fac = 0.5
+            entrada = nodo.inputs[0]
+            if entrada.is_linked:
+                fac = _origen(entrada)   # textura: se resuelve como cutout
+            else:
+                fac = float(entrada.default_value)
+        else:
+            a = _closure(_origen(nodo.inputs[0]), prof + 1)
+            b = _closure(_origen(nodo.inputs[1]), prof + 1)
+            fac = 1.0
+        if a is None or b is None:
+            return None
+        return ("mix" if nodo.type == "MIX_SHADER" else "add", nodo, fac, a, b)
+    return None
+
+
+def _superficie(mat):
     if not mat or not mat.use_nodes:
         return None
     output = mat.node_tree.get_output_node('ALL')
-    node = _origen(output.inputs.get("Surface")) if output else None
-    if node and node.type == "BSDF_PRINCIPLED":
-        return node
-    raise RuntimeError("Material '%s': Surface debe conectar a un Principled BSDF; "
-                       "mezclas/grupos de shaders aun no soportados" % mat.name)
+    if not output:
+        return None
+    return _closure(_origen(output.inputs.get("Surface")))
+
+
+def _uv_xform(mat):
+    """(escala_u, escala_v, offset_u, offset_v) del nodo Mapping del material."""
+    if not mat or not mat.use_nodes:
+        return (1.0, 1.0, 0.0, 0.0)
+    for n in mat.node_tree.nodes:
+        if n.type == "MAPPING":
+            s = n.inputs.get("Scale")
+            l = n.inputs.get("Location")
+            if s and l:
+                return (float(s.default_value[0]), float(s.default_value[1]),
+                        float(l.default_value[0]), float(l.default_value[1]))
+    return (1.0, 1.0, 0.0, 0.0)
 
 
 def _origen(socket):
@@ -803,7 +1000,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRC")
+        f.write(b"BTRD")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -870,7 +1067,8 @@ def main():
         f.write(struct.pack("<I", len(mats)))
         for mat in mats:
             base, met, rough, emi, fuerza, sss, radio, transmision, ior, spec_level, \
-                coat_w, coat_rough, coat_ior, coat_tint, sheen_w, sheen_rough, sheen_tint = material_de(mat)
+                coat_w, coat_rough, coat_ior, coat_tint, sheen_w, sheen_rough, sheen_tint, \
+                alpha_img, uvs = material_de(mat)
             img = textura_de(mat)
             ti = tex_indice.get(img.name, -1) if img else -1
             if ti >= 0:
@@ -881,6 +1079,18 @@ def main():
             mimg = canal_de(mat, "Metallic")
             ri = tex_indice.get(rimg.name, -1) if rimg else -1
             mi = tex_indice.get(mimg.name, -1) if mimg else -1
+            # Alpha cutout (Mix Shader con Fac conectado a una textura)
+            ai = -1
+            if alpha_img is not None:
+                if alpha_img.name not in tex_indice:
+                    copia = alpha_img.copy()
+                    w0, h0 = copia.size
+                    if max(w0, h0) > TEX_MAX:
+                        esc = float(TEX_MAX) / max(w0, h0)
+                        copia.scale(max(1, int(w0 * esc)), max(1, int(h0 * esc)))
+                    texturas.append((copia, 1))   # alfa: dato lineal
+                    tex_indice[alpha_img.name] = len(texturas) - 1
+                ai = tex_indice[alpha_img.name]
             f.write(struct.pack("<3f", *base))
             f.write(struct.pack("<f", met))
             f.write(struct.pack("<f", rough))
@@ -896,6 +1106,9 @@ def main():
             f.write(struct.pack("<3f", *coat_tint))
             f.write(struct.pack("<2f", sheen_w, sheen_rough))
             f.write(struct.pack("<3f", *sheen_tint))
+            # BTRD: transformacion de UV (4) y alpha cutout (indice + corte)
+            f.write(struct.pack("<4f", *uvs))
+            f.write(struct.pack("<2f", float(ai), 0.5))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))

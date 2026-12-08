@@ -61,6 +61,9 @@ struct Material {
   float alpha_corte = 0.5f;
   int rough_tex = -1;
   int metal_tex = -1;
+  // BTRD: transformacion de UV por material (escala u, escala v, offset u,
+  // offset v). Sale de un nodo Mapping entre la coordenada y la textura.
+  float uv_escala_u = 1.0f, uv_escala_v = 1.0f, uv_offset_u = 0.0f, uv_offset_v = 0.0f;
   float proc[72] = {0};
 };
 
@@ -113,7 +116,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'C') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'D') {
     std::fclose(f);
     error = "formato .btr no soportado (BTR5 a BTRC=12): reexporta con tools/exportar_btr.py";
     return false;
@@ -170,6 +173,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     float cy[11] = {0};
     if (magic[3] >= '7' && std::fread(cy, 4, 11, f) != 11) { error = "bloque de materiales truncado"; return false; }
     int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
+    // BTRD: transformacion de UV del material + alpha cutout
+    float uvt[6] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f};
+    if (magic[3] >= 'D' && std::fread(uvt, 4, 6, f) != 6) { error = "bloque uv truncado"; return false; }
     if (std::fread(&tex_idx, 4, 1, f) != 1) break;
     if (std::fread(&nrm_idx, 4, 1, f) != 1) break;
     if (std::fread(&r_idx, 4, 1, f) != 1) break;
@@ -192,6 +198,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.mats[i].normal_tex = nrm_idx;
     s.mats[i].rough_tex = r_idx;
     s.mats[i].metal_tex = m_idx;
+    s.mats[i].uv_escala_u = uvt[0];
+    s.mats[i].uv_escala_v = uvt[1];
+    s.mats[i].uv_offset_u = uvt[2];
+    s.mats[i].uv_offset_v = uvt[3];
+    s.mats[i].alpha_tex = (int)uvt[4];
+    s.mats[i].alpha_corte = uvt[5];
   }
 
   // datos procedurales (64 floats por material, BTR5)
@@ -2211,7 +2223,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 48 * s.mats.size()),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 52 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 20 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
@@ -2296,7 +2308,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     float *p = (float *)b_mats.map;
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
-      float v[48] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+      float v[52] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
                      m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, 0, 0, 0,
@@ -2307,8 +2319,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                      m.coat_w, m.coat_rough, m.coat_ior, 0,
                      m.coat_tint.x, m.coat_tint.y, m.coat_tint.z, 0,
                      m.sheen_w, m.sheen_rough, 0, 0,
-                     m.sheen_tint.x, m.sheen_tint.y, m.sheen_tint.z, 0};
-      for (int k = 0; k < 48; k++) p[i * 48 + k] = v[k];
+                     m.sheen_tint.x, m.sheen_tint.y, m.sheen_tint.z, 0,
+                     // BTRD: transformacion de UV
+                     m.uv_escala_u, m.uv_escala_v, m.uv_offset_u, m.uv_offset_v};
+      for (int k = 0; k < 52; k++) p[i * 52 + k] = v[k];
     }
   }
   // 5 vec4 por luz: pos.w = forma (o area del triangulo), dir.w = size_y (o
