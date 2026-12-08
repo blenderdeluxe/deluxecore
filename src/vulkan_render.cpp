@@ -1958,6 +1958,41 @@ static void voltear_filas(std::vector<T> &v, int w, int h, int canales) {
 // EXR multilayer para composicion: beauty (crudo, sin denoise), beauty_denoised
 // (antes de efectos artisticos), los 5 pases, albedo, normal, position, ao, depth,
 // alpha y motion. Va en HDR lineal, antes de la exposicion y del tonemap.
+
+// ------------------------------------------------------------- Cryptomatte
+// MurmurHash3_32 (semilla 0) y su conversion a float, tal como los usa
+// Cryptomatte 1.2.0. La conversion tiene que preservar los bits del hash: si
+// el exponente cae en 0 o 255 el float seria denormal/NaN y el nodo de Blender
+// no podria recuperar el id, asi que se fuerza un exponente valido.
+static uint32_t murmur3_32(const void *key, size_t len, uint32_t seed) {
+  const uint8_t *d = (const uint8_t *)key;
+  const size_t nb = len / 4;
+  uint32_t h = seed, k;
+  for (size_t i = 0; i < nb; i++) {
+    std::memcpy(&k, d + i * 4, 4);
+    k *= 0xcc9e2d51u; k = (k << 15) | (k >> 17); k *= 0x1b873593u;
+    h ^= k; h = (h << 13) | (h >> 19); h = h * 5u + 0xe6546b64u;
+  }
+  const uint8_t *t = d + nb * 4;
+  k = 0;
+  switch (len & 3) {
+    case 3: k ^= (uint32_t)t[2] << 16; [[fallthrough]];
+    case 2: k ^= (uint32_t)t[1] << 8;  [[fallthrough]];
+    case 1: k ^= (uint32_t)t[0];
+            k *= 0xcc9e2d51u; k = (k << 15) | (k >> 17); k *= 0x1b873593u; h ^= k;
+  }
+  h ^= (uint32_t)len;
+  h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+  return h;
+}
+static float hash_a_float(uint32_t m) {
+  uint32_t exp = (m >> 23) & 255u;
+  if (exp == 0u || exp == 255u) m ^= (1u << 23);
+  float f;
+  std::memcpy(&f, &m, 4);
+  return f;
+}
+
 static bool escribir_exr(const char *ruta, int w, int h,
                          const std::vector<float> &beauty,
                          const std::vector<float> &beauty_dn,
@@ -1965,7 +2000,10 @@ static bool escribir_exr(const char *ruta, int w, int h,
                          const std::vector<float> &nor,
                          const std::vector<float> &pos,
                          const std::vector<float> &pases,
-                         const std::vector<float> &motion) {
+                         const std::vector<float> &motion,
+                         const float *crypto, int crypto_obj, int crypto_mat,
+                         int muestras, const std::vector<std::string> &noms_obj,
+                         const std::vector<std::string> &noms_mat) {
   using namespace Imf;
   using namespace Imath;
   try {
@@ -2101,6 +2139,90 @@ static bool escribir_exr(const char *ruta, int w, int h,
     fb.insert("emission.R", Slice(FLOAT, (char *)(hem.data() + 0), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("emission.G", Slice(FLOAT, (char *)(hem.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("emission.B", Slice(FLOAT, (char *)(hem.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
+
+    // ---- Cryptomatte (CryptoObject y CryptoMaterial, opcionales) ----
+    std::vector<std::vector<float>> cb_obj, cb_mat;
+    auto construir_crypto = [&](const float *src, int ranks,
+                                const std::vector<std::string> &noms,
+                                std::vector<std::vector<float>> &out) {
+      if (!src || ranks <= 0) return;
+      out.assign(ranks, std::vector<float>(n * 4, 0.0f));
+      std::vector<std::pair<int, float>> pares;
+      pares.reserve((size_t)ranks * 2);
+      for (size_t i = 0; i < n; i++) {
+        pares.clear();
+        for (int v = 0; v < ranks; v++) {
+          const float *q = src + i * (size_t)ranks * 4 + v * 4;
+          if (q[1] > 0.0f) pares.push_back({(int)q[0], q[1]});
+          if (q[3] > 0.0f) pares.push_back({(int)q[2], q[3]});
+        }
+        std::stable_sort(pares.begin(), pares.end(),
+                         [](const std::pair<int, float> &a, const std::pair<int, float> &b) {
+                           return a.second > b.second;
+                         });
+        for (int v = 0; v < ranks; v++) {
+          float *o = out[v].data() + i * 4;
+          for (int k = 0; k < 2; k++) {
+            int idx = v * 2 + k;
+            if (idx >= (int)pares.size()) continue;
+            int id = pares[idx].first;
+            std::string nom = (id >= 0 && id < (int)noms.size()) ? noms[id] : std::to_string(id);
+            o[k * 2 + 0] = hash_a_float(murmur3_32(nom.data(), nom.size(), 0));
+            o[k * 2 + 1] = pares[idx].second / (float)std::max(1, muestras);
+          }
+        }
+      }
+    };
+    construir_crypto(crypto, crypto_obj, noms_obj, cb_obj);
+    construir_crypto(crypto + (crypto ? (size_t)n * crypto_obj * 4 : 0), crypto_mat, noms_mat, cb_mat);
+
+    auto insertar_crypto = [&](std::vector<std::vector<float>> &bufs, const char *pase) {
+      for (size_t v = 0; v < bufs.size(); v++) {
+        char nb[32];
+        std::snprintf(nb, sizeof nb, "%s%02d", pase, (int)v);
+        const char *can[4] = {"R", "G", "B", "A"};
+        for (int k = 0; k < 4; k++) {
+          std::string from = std::string(nb) + "." + can[k];
+          hd.channels().insert(from, Channel(FLOAT));
+          fb.insert(from, Slice(FLOAT, (char *)(bufs[v].data() + k), sizeof(float) * 4,
+                                sizeof(float) * 4 * w));
+        }
+        if (const char *layer = std::getenv("BTR_BLENDER_LAYER")) {
+          for (int k = 0; k < 4; k++) {
+            std::string from = std::string(nb) + "." + can[k];
+            std::string to = std::string(layer) + "." + nb + "." + can[k];
+            hd.channels().insert(to, *hd.channels().findChannel(from));
+            fb.insert(to, fb[from]);
+          }
+        }
+      }
+    };
+    insertar_crypto(cb_obj, "CryptoObject");
+    insertar_crypto(cb_mat, "CryptoMaterial");
+
+    // Metadatos: sin ellos el nodo Cryptomatte de Blender no reconoce la capa.
+    if (const char *layer = std::getenv("BTR_BLENDER_LAYER")) {
+      auto meta = [&](const std::string &prefijo, const std::vector<std::string> &noms) {
+        char hex[16];
+        std::snprintf(hex, sizeof hex, "%07x",
+                      murmur3_32(prefijo.data(), prefijo.size(), 0) & 0x0fffffffu);
+        std::string base = std::string("cryptomatte/") + hex + "/";
+        hd.insert(base + "name", StringAttribute(prefijo));
+        hd.insert(base + "hash", StringAttribute("MurmurHash3_32"));
+        hd.insert(base + "conversion", StringAttribute("uint32_to_float32"));
+        std::string js = "{";
+        for (size_t i = 0; i < noms.size(); i++) {
+          char h[16];
+          std::snprintf(h, sizeof h, "%08x", murmur3_32(noms[i].data(), noms[i].size(), 0));
+          if (i) js += ",";
+          js += "\"" + noms[i] + "\":\"" + h + "\"";
+        }
+        js += "}";
+        hd.insert(base + "manifest", StringAttribute(js));
+      };
+      if (!cb_obj.empty()) meta(std::string(layer) + ".CryptoObject", noms_obj);
+      if (!cb_mat.empty()) meta(std::string(layer) + ".CryptoMaterial", noms_mat);
+    }
 
     // RGBA principal para lectores comunes y alpha en las dos imagenes HDR.
     for (int k = 0; k < 3; k++) {
@@ -3261,8 +3383,11 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
 
   if (!g_ruta_exr.empty()) {
     // Las dos imagenes son scene-linear antes de cualquier efecto artistico.
+    const float *crypto_raw = (const float *)b_pases.map + (size_t)w * h * 5 * 4;
     bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, hdr_denoised,
-                            aov_alb, aov_nor, aov_pos, aov_pases, motion);
+                            aov_alb, aov_nor, aov_pos, aov_pases, motion,
+                            crypto_raw, crypto_obj, crypto_mat, muestras,
+                            s.nombres_obj, s.nombres_mat);
     std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
     if (!okx) return false;
   }

@@ -21,7 +21,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 5, 0),
+    "version": (1, 6, 0),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -368,6 +368,23 @@ class BlendTraceEngine(bpy.types.RenderEngine):
             if getattr(renderlayer, bandera, False):
                 self.register_pass(scene, renderlayer, nombre, ch, ids, kind)
                 activos.append(nombre)
+        # Cryptomatte: son DOS opciones independientes (objeto y material).
+        # Cada una pide sus capas (2 ids por capa RGBA) y su bloque en el
+        # binario; apagada se manda 0 para que no reserve ni un byte.
+        prof = int(getattr(renderlayer, "pass_cryptomatte_depth", 6) or 6)
+        ranks = max(1, (prof + 1) // 2)
+        for bandera, nombre in (("use_pass_cryptomatte_object", "CryptoObject"),
+                                ("use_pass_cryptomatte_material", "CryptoMaterial")):
+            activo = bool(getattr(renderlayer, bandera, False))
+            if activo:
+                for i in range(ranks):
+                    self.register_pass(scene, renderlayer, "%s%02d" % (nombre, i),
+                                       4, "RGBA", "COLOR")
+                activos.append(nombre)
+        os.environ["BTR_CRYPTO_OBJ"] = str(ranks) if getattr(
+            renderlayer, "use_pass_cryptomatte_object", False) else "0"
+        os.environ["BTR_CRYPTO_MAT"] = str(ranks) if getattr(
+            renderlayer, "use_pass_cryptomatte_material", False) else "0"
         # El binario escribe solo estos canales (sin la variable, todos).
         os.environ["BTR_PASSES"] = ",".join(activos)
 

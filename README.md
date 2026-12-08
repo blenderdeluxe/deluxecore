@@ -315,6 +315,22 @@ especular y NEE a la vez.
 - Escena de prueba: `tools/escena_vm_bump.py` (Noise -> Bump -> Normal,
   correlacion **0,992** contra el render de Cycles del mismo `.blend`).
 
+## Cryptomatte (BTRI)
+
+Dos pases **independientes**, como en Blender: `CryptoObject` y
+`CryptoMaterial`. Se piden con `BTR_CRYPTO_OBJ` / `BTR_CRYPTO_MAT` y el valor
+es el numero de capas (ranks); 0 o sin variable = apagado y no reserva ni un
+byte. El addon los mapea desde las casillas nativas del View Layer
+(`use_pass_cryptomatte_object` / `..._material`) con
+`pass_cryptomatte_depth` (6 por defecto -> 3 capas -> 6 ids por pixel).
+
+Cada capa es un RGBA float con dos pares (id, cobertura) ordenados de mayor a
+menor. El id es `hash_a_float(murmur3_32(nombre))`, y el EXR lleva los cuatro
+metadatos que Blender necesita: `cryptomatte/<hex7>/{name,hash,conversion,
+manifest}` (MurmurHash3_32, uint32_to_float32). Verificado: los hashes del
+manifiesto coinciden con la implementacion de referencia de MurmurHash3_x86_32
+y la cobertura de un pixel de silueta suma 1,00.
+
 ## Nombres en el .btr (BTRI)
 
 Los `.btr` desde la version BTRI terminan con dos tablas de nombres, escritas
