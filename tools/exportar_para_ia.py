@@ -23,7 +23,7 @@ DIRS = ["src", "vulkan", "tools"]
 RAIZ_ARCHIVOS = ["README.md", "build.sh", "render.sh"]
 
 EXCLUIR_DIRS = {".git", "dist", "escenas", "__pycache__", "build"}
-EXCLUIR_NOMBRES = {"shader_spv.h", "denoise_spv.h", "blendtrace_vk", "blendtrace",
+EXCLUIR_NOMBRES = {"pedido_ia.txt", "shader_spv.h", "denoise_spv.h", "blendtrace_vk", "blendtrace",
                    "blendtrace_tmp.btr"}
 EXCLUIR_EXT = {".zip", ".exe", ".spv", ".png", ".jpg", ".btr", ".blend", ".blend1",
                ".pyc", ".so", ".a", ".obj", ".ppm"}
@@ -292,7 +292,12 @@ def main():
     cab = cabecera(len(bloques), total_lineas, total_bytes)
     indice = "\n".join(f"  {i+1:2d}. {rel}" for i, (rel, _) in enumerate(bloques))
 
-    partes = [cab, indice, "\n"]
+    pedido = ""
+    ruta_pedido = os.path.join(RAIZ, "tools", "pedido_ia.txt")
+    if os.path.exists(ruta_pedido):
+        with open(ruta_pedido, encoding="utf-8") as fp:
+            pedido = fp.read()
+    partes = [pedido, cab, indice, "\n"]
     for i, (rel, texto) in enumerate(bloques):
         n = texto.count("\n") + 1
         partes.append(f"\n{'='*80}\nARCHIVO {i+1}/{len(bloques)}: {rel}   ({n} lineas)\n{'='*80}\n")
