@@ -1781,6 +1781,19 @@ static uint32_t semilla_render(uint32_t frame) {
   return seed;
 }
 
+// Invierte el orden de las filas de un buffer denso (w*h*canales elementos).
+// Se usa solo para el EXR que consume el addon de Blender.
+template <typename T>
+static void voltear_filas(std::vector<T> &v, int w, int h, int canales) {
+  const size_t fila = (size_t)w * canales;
+  if (v.size() < fila * (size_t)h) return;
+  for (int y = 0; y < h / 2; y++) {
+    T *a = &v[(size_t)y * fila];
+    T *b = &v[(size_t)(h - 1 - y) * fila];
+    for (size_t i = 0; i < fila; i++) std::swap(a[i], b[i]);
+  }
+}
+
 // EXR multilayer para composicion: beauty (crudo, sin denoise), beauty_denoised
 // (antes de efectos artisticos), los 5 pases, albedo, normal, position, ao, depth,
 // alpha y motion. Va en HDR lineal, antes de la exposicion y del tonemap.
@@ -1838,6 +1851,22 @@ static bool escribir_exr(const char *ruta, int w, int h,
       hem[i * 3 + 2] = pases[(i * 5 + 4) * 4 + 2];
     }
 
+    // Blender guarda el RenderResult de abajo hacia arriba y load_from_file()
+    // copia el archivo tal cual, sin convertir: con el EXR top-down (convencion
+    // OpenEXR, la que leen ffmpeg/Nuke/AE) la imagen salia espejada en vertical
+    // (la esfera del Cornell pegada al techo). Solo en modo addon se entrega
+    // con las filas invertidas; el EXR de post sigue siendo top-down.
+    if (std::getenv("BTR_BLENDER_LAYER")) {
+      voltear_filas(hb, w, h, 3);  voltear_filas(hbd, w, h, 3);
+      voltear_filas(ha, w, h, 3);  voltear_filas(hn, w, h, 3);
+      voltear_filas(hp, w, h, 3);
+      voltear_filas(hpd, w, h, 3); voltear_filas(hpi, w, h, 3);
+      voltear_filas(hsd, w, h, 3); voltear_filas(hsi, w, h, 3);
+      voltear_filas(hem, w, h, 3);
+      voltear_filas(hz, w, h, 1);  voltear_filas(hao, w, h, 1);
+      voltear_filas(hal, w, h, 1);
+    }
+
     Header hd(w, h);
     hd.compression() = ZIP_COMPRESSION;
     hd.insert("blendtrace:seed", StringAttribute(std::to_string(g_seed)));
@@ -1889,6 +1918,10 @@ static bool escribir_exr(const char *ruta, int w, int h,
     for (size_t i = 0; i < n; i++) {
       hmx[i] = half(motion[i * 2 + 0]);
       hmy[i] = half(motion[i * 2 + 1]);
+    }
+    if (std::getenv("BTR_BLENDER_LAYER")) {
+      voltear_filas(hmx, w, h, 1);
+      voltear_filas(hmy, w, h, 1);
     }
     fb.insert("motion.X", Slice(HALF, (char *)hmx.data(), px, sizeof(half) * w));
     fb.insert("motion.Y", Slice(HALF, (char *)hmy.data(), px, sizeof(half) * w));

@@ -94,6 +94,32 @@ class BlendTracePreferences(bpy.types.AddonPreferences):
         col.prop(self, "exportador")
 
 
+def _voltear_pases(resultado, ancho, alto):
+    """Invierte cada pase en vertical.
+
+    El EXR se escribe de arriba hacia abajo (convencion OpenEXR, la que leen
+    ffmpeg, Nuke y AE), pero el RenderResult de Blender guarda las lineas de
+    abajo hacia arriba y load_from_file() NO convierte: sin esto la imagen sale
+    espejada en vertical (la esfera del Cornell aparece pegada al techo).
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return
+    for capa in resultado.layers:
+        for pase in capa.passes:
+            canales = pase.channels
+            if canales <= 0:
+                continue
+            total = ancho * alto * canales
+            if len(pase.rect) != total:
+                continue
+            buf = np.empty(total, dtype=np.float32)
+            pase.rect.foreach_get(buf)
+            buf = np.ascontiguousarray(buf.reshape(alto, ancho, canales)[::-1])
+            pase.rect.foreach_set(buf.ravel())
+
+
 class BlendTraceEngine(bpy.types.RenderEngine):
     bl_idname = "BLENDTRACE"
     bl_label = "BlendTrace"
@@ -162,6 +188,7 @@ class BlendTraceEngine(bpy.types.RenderEngine):
                 resultado = self.begin_result(0, 0, ancho, alto, layer=depsgraph.view_layer.name)
                 try:
                     resultado.load_from_file(exr)
+                    _voltear_pases(resultado, ancho, alto)
                 finally:
                     self.end_result(resultado)
         except Exception as exc:
