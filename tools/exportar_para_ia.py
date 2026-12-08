@@ -94,10 +94,11 @@ QUE ES
   Principled, texturas horneadas si el material es procedural.
 
   Pipeline:  escena.blend -> tools/exportar_btr.py -> escena.btr -> render
-  El .btr es un binario little-endian con cabecera "BTRx"/"BTRB" (version 11
-  ahora mismo): camara, mundo/entorno, materiales, cadena procedural, texturas
-  (RGBA8 o medio float para HDR), mallas y luces (20 floats por luz desde BTRB:
-  forma, ejes, spread, spot y radio).
+  El .btr es un binario little-endian con cabecera "BTRx" (version actual BTRI=17):
+  camara, mundo/entorno, materiales (Tres programas de VM: color, rugosidad/metal
+  y altura del Bump), cadena procedural legacy, texturas (RGBA8 o medio float
+  para HDR), mallas, luces y, al final, las tablas de nombres de material y de
+  objeto que usa Cryptomatte.
 
 MODELO DE RENDER
   Path tracing unidireccional por muestreo de BSDF + NEE de luces y entorno,
@@ -112,8 +113,8 @@ MODELO DE RENDER
   volumetrico por delta tracking y causticas por photon mapping en CPU.
 
 HARDWARE Y MEDICIONES REALES (no estimaciones)
-  - iGPU Intel UHD 620 (11 storage buffers por stage, sin indexado dinamico
-    de samplers) y RTX 3090 en el equipo de escritorio.
+  - iGPU Intel UHD 620 (14 storage buffers y 8 samplers por stage, sin indexado
+    dinamico de descriptores) y RTX 3090 en el equipo de escritorio.
   - Cornell 128 spp 640x360: 2,0 s (3090). backroom2 256 spp 1280x720:
     11 s con los SSBO en VRAM (antes 49 s por leer por PCIe), 6,8 s con
     Light BVH.

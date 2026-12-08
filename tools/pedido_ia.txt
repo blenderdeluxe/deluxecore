@@ -1,138 +1,205 @@
 ================================================================================
-PARA DIEGO (léelo y borra este bloque si quieres)
+PARA DIEGO (borra este bloque si quieres)
 ================================================================================
-Este archivo trae TODO el código del motor BlendTrace (DeluxeCore) en el commit
-e47ab20, más un pedido estructurado al final del encabezado. Pégalo entero en
-Gemini/ChatGPT/Claude y pídele que conteste al bloque "REQUEST". Si el modelo dice
-que el archivo está truncado, corta el volcado en dos mitades por el índice.
+Este archivo trae TODO el codigo de BlendTrace / DeluxeCore en el commit actual:
+el resumen de lo implementado, lo que quedo sin hacer y por que, y despues el
+codigo completo archivo por archivo. Pegalo entero en una IA y pedile que
+responda al bloque REQUEST (al final de este encabezado).
 
-Las preguntas están agrupadas: A) mejoras de mayor impacto, B) bugs concretos,
-C) el MIS de emisivos que no cierra, D) TLAS/BLAS, E) qué NO vale la pena.
+Si el modelo dice que esta truncado, cortalo por el INDICE: los primeros
+archivos son el nucleo (src/vulkan_render.cpp y vulkan/trace.comp).
 ================================================================================
 
-PROJECT: BlendTrace (DeluxeCore)
-A self-contained CPU+GPU path tracer: C++17 host + Vulkan compute shaders, no
-external libraries (no Embree, no OptiX, no AI denoiser, no third-party math).
-It has its own exporter from Blender (`tools/exportar_btr.py`) to a binary scene
-format (`.btr`) and its own BVH, BSDFs, denoiser and node-graph virtual machine.
+PROYECTO: BlendTrace (DeluxeCore)
+Path tracer propio: C++17 en el host + compute shaders en Vulkan, sin
+dependencias externas (sin Embree, sin OptiX, sin denoiser por IA, sin
+matematica de terceros). Tiene su propio exportador desde Blender
+(tools/exportar_btr.py) a un formato binario .btr, su propio BVH, sus BSDF, su
+denoiser y una maquina virtual de nodos (bytecode) que corre en el shader.
 
-HARD CONSTRAINTS (do not propose solutions that break these):
-- The target GPU is an Intel UHD 620 iGPU. There are already 11 storage buffers
-  bound per compute stage and **no bindless**. Any proposal that adds a binding
-  is rejected; new data must fit inside the existing `extra` or `params` SSBOs.
-- No third-party dependencies, no OptiX/Embree, no neural denoiser, no CUDA.
-- The engine must keep rendering older `.btr` files: the format has a version
-  letter in the magic (BTRD=13, BTRE=14, BTRF=15, BTRG=16, BTRH=17) and the
-  loader branches on `magic[3]`.
-- Verification rule of this project: **every proposal must be checked against
-  the code before implementing it, and measured before becoming a default.**
-  Anything a measurement rejects stays behind an off-by-default knob with the
-  measured number in the comment.
+RESTRICCIONES DURAS (no propongas nada que las rompa):
+- GPU objetivo: Intel UHD 620. Hay 14 storage buffers y 8 samplers por stage,
+  sin bindless ni indexado dinamico de descriptores. Cualquier propuesta que
+  agregue un binding queda descartada: los datos nuevos van dentro de los SSBO
+  que ya existen (extra, b_pases, params) por offsets.
+- Sin dependencias externas, sin CUDA, sin denoiser neuronal.
+- Los .btr viejos se siguen leyendo: la letra de version va en el magic
+  (BTRD=13 ... BTRH=16, BTRI=17) y el loader ramifica con magic[3].
+- Regla del proyecto: CADA propuesta se verifica contra el codigo antes de
+  implementarla y se mide antes de dejarla por defecto. Lo que la medicion
+  rechaza no se borra: queda como perilla apagada con el numero en el comentario.
 
-CURRENT STATE (verified, with numbers):
-- Scene format BTRH: per-material block of 20 floats; three node-VM programs per
-  material (Base Color, Roughness/Metallic, Bump height) + the legacy procedural
-  chain (`proc[18*32]`).
-- Node VM: ~26 nodes compiled to 8-float instructions in the `extra` SSBO with
-  16 `vec4` registers. Supports TexCoord, Mapping (point/texture/vector/normal),
-  New Geometry, Noise (fBm and multifractal/ridged), Voronoi F1, Wave, Checker,
-  Gradient (6 types), Brick, ColorRamp (LINEAR/CONSTANT/EASE/B_SPLINE/CARDINAL
-  and HSV/HSL), Mix (7 modes), Math (24 ops), VectorMath, MapRange, Clamp,
-  Separate/Combine XYZ, HueSat, Invert, Bright/Contrast, Gamma.
-- Multiple closures: Principled, Emission, Glass, Diffuse, Glossy, Transparent,
-  Mix Shader / Add Shader, Node Groups flattened at export time.
-- Checker: parity computed with `fract(0.5(x)+1e-4)` and XOR instead of
-  `floor/mod`, because `floor/mod` was unstable at cell borders where a plane at
-  z=0 produces z = +/-1e-6. Correlation with the Cycles bake: 0.995/0.998/0.996.
-- Roughness/Metallic from the node graph (no bake): correlation 0.997 against
-  Cycles' bake (means 126.98 vs 128.15).
-- Bump: third VM program evaluated at p, p+T*eps, p+B*eps (eps = 1e-3 * object
-  bbox diagonal), tangent frame from the triangle UVs, sign fixed by det<0.
-  Scaling is `strength * distance` like Cycles plus a global factor 2.8
-  (`BTR_BUMP_ESCALA`) because the gradient is taken over millimeters instead of
-  Cycles' pixel footprint. Measured high-frequency detail on the test plane:
-  Cycles 10.5, engine 5.94 at factor 2 and 11.9 at factor 3; correlation 0.992.
-- Denoiser (a-trous, GPU + CPU path): separate diffuse/specular variance per
-  lobe, specular pass guided by roughness (smooth glass is not filtered,
-  rough glass is), luminance floor is a knob (`BTR_DENOISE_PISO`), AOVs are
-  traced through smooth glass so the guide sees what is behind it, adaptive
-  sampling preserves the measured variance (`acc.w / n_prev`, not `med^2`),
-  correct alpha in the raw PNG path.
-- Regression scenes (480x270, 64 spp): cornell mean 93.45 / std 54.23,
-  glass 106.51 / 47.43. These must not change.
+================================================================================
+RESUMEN DE LO IMPLEMENTADO (con el numero que lo verifica)
+================================================================================
 
-ALREADY FIXED IN THIS VERSION (do NOT report these as findings):
-- Checker instability, per-object Object/Generated coordinates, full ColorRamp,
-  Mix/Add Shader + Node Groups, Normal Map strength, variance per lobe,
-  roughness-guided specular filter, denoiser floor, alpha in BTR_PNG_CRUDO,
-  adaptive-sampling variance, AOVs through glass, area lights in the emission
-  pass (`luces_visibles()`), bloom off when exporting EXR, double vertical flip
-  (only the C++ side flips now).
+FORMATO .btr
+- BTRH: bloque de material de 20 floats; tres programas de VM por material
+  (Base Color, Roughness/Metallic, altura del Bump) + cadena procedural legacy.
+- BTRI: al final del archivo, tablas de nombres de material y de objeto
+  (u32 n + u16 len + UTF-8 por nombre). El orden de los objetos es el de
+  expansion de matrices, que es el que usa el motor para el id de objeto.
+  Verificado: inst200 -> 1 material y 200 objetos; cornell -> 4 y 6.
+  Los .btr anteriores se leen igual, con los vectores de nombres vacios.
 
-KNOBS (env vars, default in parentheses):
+MAQUINA VIRTUAL DE NODOS (SSBO, sin bindings nuevos)
+- Instruccion de 8 floats, 16 registros vec4. Ops: SETC, COORD, MAPPING,
+  CHECKER, RAMP, NOISE, MATH, MIX, VORONOI, WAVE, GRADIENT, BRICK,
+  BRIGHT/CONTRAST, GAMMA, BUMP...
+- Nodos: TexCoord, Mapping (4 modos), New Geometry, Noise (fBm y
+  multifractal/ridged con Dimension como exponente), Voronoi F1, Wave, Checker,
+  Gradient (6 tipos), Brick, ColorRamp (LINEAR/CONSTANT/EASE/B_SPLINE/CARDINAL
+  y HSV/HSL), Mix, Math (24 ops), VectorMath, MapRange, Clamp,
+  Separate/Combine XYZ y Color, HueSat, Invert, Bright/Contrast, Gamma.
+- Checker: paridad con fract(0.5x+1e-4) y XOR en vez de floor/mod, porque en un
+  plano en z=0 el signo de z cambiaba por pixel. Correlacion con el bake de
+  Cycles: 0,995 / 0,998 / 0,996.
+- Roughness/Metallic desde el grafo (sin hornear): correlacion 0,997 contra el
+  bake de Cycles (medias 126,98 vs 128,15).
+- Bump (BTRH): tercer programa evaluado en p, p+T*eps, p+B*eps
+  (eps = 1e-3 * diagonal del bbox), marco tangente de las UV, signo por det<0.
+  Escala strength*distance como Cycles mas un factor global 2,8
+  (BTR_BUMP_ESCALA) porque el gradiente se toma sobre milimetros y no sobre el
+  pie de pixel de Cycles. Medido: Cycles hf 10,5; motor 5,94 con 2; 11,9 con 3.
+  Correlacion 0,992.
+- Closures multiples: Principled, Emission, Glass, Diffuse, Glossy, Transparent,
+  Mix Shader / Add Shader, Node Groups aplanados en el export.
+
+DENOISER (a-trous, GPU y CPU)
+- Varianza SEPARADA difusa/especular por lobulo; el .w de cada pase guarda
+  sum(L^2) POR MUESTRA (elevar al cuadrado la suma del lote daba un coeficiente
+  de variacion 1,73 constante en toda la imagen).
+- Pase especular guiado por rugosidad (vidrio liso no se filtra, rugoso si),
+  piso de luminancia como perilla (BTR_DENOISE_PISO), AOV trazado a traves del
+  vidrio liso, muestreo adaptativo que conserva la varianza medida.
+- Correcciones de esta version: aov() ya evalua la VM y el Bump; proteccion de
+  silueta (dot(n,-d) < 0,01 -> reempuje sobre el horizonte); pdf_bsdf recibe el
+  metal EVALUADO y no el fijo del material.
+
+ILUMINACION
+- CDF del entorno en dos niveles (marginal + condicionales por fila): hdri
+  6,04 s -> 5,50 s, media dentro del 0,15%.
+- Light BVH con conos, NEE estratificada, clamp separado de directa e indirecta.
+
+SALIDA
+- Pases dinamicos desde el View Layer: el addon registra solo los pases marcados
+  y el EXR escribe solo esos canales (76 -> 48 canales con dos pases). Los
+  paneles nativos de Blender se exponen al motor via COMPAT_ENGINES (sin eso las
+  casillas quedaban invisibles con BlendTrace seleccionado).
+- Cryptomatte: CryptoObject y CryptoMaterial como opciones SEPARADAS
+  (BTR_CRYPTO_OBJ / BTR_CRYPTO_MAT = numero de capas). Acumulacion por muestra en
+  b_pases sin atomics (un hilo por pixel); cada capa es RGBA float con 2 pares
+  (id, cobertura) ordenados de mayor a menor; id = hash_a_float(murmur3_32(nombre))
+  y metadatos cryptomatte/<hex7>/{name,hash,conversion,manifest}.
+  Verificado: los hashes coinciden con una implementacion de referencia en
+  Python (Sphere -> e5e9b0db, prefijo 42cafaf) y la cobertura de un pixel de
+  silueta suma 1,00.
+  Con Cryptomatte pedido, el muestreo adaptativo se apaga (el pixel que corta
+  antes deja de acumular ids).
+
+ADDON DE BLENDER: v1.6.1. Detecta binario y exportador, registra el motor,
+expone los paneles de pases, mapea las dos casillas de Cryptomatte y convierte
+materiales (Glass/Emission/Mix/Node Groups) a un Principled.
+
+REGRESION ACTUAL (480x270, 64 spp): cornell media 93,39 desv 54,37;
+vidrio media 106,61 desv 47,30. Estas cifras no se mueven.
+
+================================================================================
+LO QUE NO ESTA IMPLEMENTADO Y POR QUE (aqui quiero ayuda)
+================================================================================
+
+1. TLAS/BLAS + id de instancia. ES LO UNICO GRANDE QUE FALTA.
+   Hoy las instancias se expanden en CPU: 200 copias de una malla de 1.280 tris
+   = 256.000 tris, 46,1 MB de geometria, RSS 170.928 KB y 1,95 s de carga+render.
+   Con BLAS/TLAS la geometria bajaria a 0,24 MB (193,5x); el RSS total solo
+   ~20%, porque el resto es driver, texturas y buffers de salida.
+   EL BLOQUEO REAL, medido en el codigo: el id de objeto (tr.uv1.z) es facil de
+   preservar, pero Tri lleva las POSICIONES DE VERTICE EN MUNDO (tr.a/b/c) y de
+   ahi cuelgan el marco tangente del normal map (normal_mapeada) y los gradientes
+   de UV (gradientes_uv). Con un BLAS en espacio local esos consumidores reciben
+   geometria local y devuelven basura sin avisar. O se les pasa la matriz de la
+   instancia, o el BLAS guarda copias en mundo y se pierde el ahorro.
+   Plan escrito: (1) retener mallas unicas sin dejar de expandir, (2) validar el
+   recorrido TLAS en CPU contra fuerza bruta, (3) portarlo al shader
+   transformando o y d a local SIN normalizar d (asi t sigue en unidades de
+   mundo), (4) resolver tr.a/b/c, (5) medir geometria y tiempo, no RSS.
+
+2. MIS de mallas emisivas. Hoy la emision de malla entra solo a ps.emi (para
+   bloom). Al activar MIS la media subio +25% (1,1437 -> 1,4262 en backroom, 128
+   spp) con fireflies. Ya descartados con numero: factor K (1,4347), k_ant
+   forzado (1,4160), distancia con t en vez de p_ant (1,4941), pdf_luz_bvh vs
+   muestreo vivo (1,000), abs(cos_l), asimetria del clamp (1,4280), emision a dos
+   caras, particion por indice de triangulo (1,9269). Medido en paredes glossy:
+   pdf_nee ~= 24 y pdf_bsdf ~= 9 -> el reparto correcto es 86/14.
+   Falta instrumentar POR CAMINO (SSBO con contador atomico -> CSV) para ver
+   donde se duplica. Casos borde NO implementados: ultimo rebote (w_nee = 1),
+   rebote anterior delta (w_bsdf = 1 y NEE no debe evaluarse si rough < 0,03) y
+   rebote anterior volumetrico (luz_medio no maneja tipo 3).
+
+3. Doble conteo en metales/dielectricos lisos (rough < 0,03) si se activa el
+   MIS: identificado, no implementado porque el MIS esta apagado.
+
+4. CDF del entorno a 256x128 implementada. Subir a 512x256 (para soles finos)
+   esta sin medir.
+
+5. Cryptomatte: falta la prueba del cuentagotas (Pick) en el compositor, que es
+   interactiva y no se pudo automatizar headless. Lo verificado es todo lo que
+   hace que ese clic funcione. Deuda conocida: el manifiesto JSON no escapa
+   comillas ni caracteres raros en los nombres de objeto.
+
+6. src/blendtrace.cpp es legacy (solo lee BTR1): el backend CPU no se actualizo
+   al formato BTRI ni a la VM.
+
+7. Sin motion vectors por objeto ni SVGF (dependen de TLAS).
+
+8. Rareza del driver: en esta Mesa (anv, UHD 620) maxPerStageDescriptor-
+   StorageBuffers y maxPerStageDescriptorSamplers llegan como 0x0C000000 y
+   0x18000000. Una sonda independiente da lo mismo, asi que no es el motor. La
+   validacion de arranque avisa pero no puede fiarse de esos campos.
+
+PERILLAS (variable de entorno, default entre parentesis):
 BTR_TONEMAP, BTR_EXPOSURE, BTR_BLOOM (on), BTR_DENOISE (on), BTR_DENOISE_ITER (5),
 BTR_DENOISE_PISO (0.005), BTR_FIREFLY_K (3.0), BTR_CLAMP_IND (8), BTR_K1 (8),
-BTR_K2 (2), BTR_AOV_INTERVALO (4), BTR_ADAPT (off), BTR_VM_OFF, BTR_VM_DEBUG (1..4),
-BTR_BUMP_ESCALA (2.8), BTR_PNG_CRUDO, BTR_PNG_EMISION, BTR_EXR,
-BTR_BLENDER_LAYER, BTR_FORZAR_BAKE, BTR_EMI_GLOSSY (0 = off), BTR_SIN_OBJETOS.
+BTR_K2 (2), BTR_AOV_INTERVALO (4), BTR_ADAPT (off), BTR_VM_OFF, BTR_VM_DEBUG,
+BTR_BUMP_ESCALA (2.8), BTR_CRYPTO_OBJ (0), BTR_CRYPTO_MAT (0), BTR_PASSES,
+BTR_PNG_CRUDO, BTR_PNG_EMISION, BTR_EXR, BTR_BLENDER_LAYER, BTR_FORZAR_BAKE,
+BTR_EMI_GLOSSY, BTR_SIN_OBJETOS.
 
 ================================================================================
-REQUEST — answer in English, point by point
+REQUEST - responde punto por punto (en espanol o ingles, da igual)
 ================================================================================
 
-A. HIGHEST-IMPACT IMPROVEMENTS. Rank the 5 changes that would most reduce noise
-   and/or improve material fidelity per unit of work. For each one: what problem
-   it solves, which file/function it touches (`archivo:linea` from this dump),
-   the exact algorithm or formula, and how to verify it does not break energy
-   (mean must stay within ~1%) or speed.
+A. TLAS. Revisa el plan de 5 pasos y di exactamente donde se rompe el paso 4
+   (tr.a/b/c). Si hay una forma de mantener el BLAS en espacio local sin tocar
+   normal_mapeada() ni gradientes_uv(), cual es. Si no la hay, di cual es el
+   minimo cambio en esos dos consumidores. No agregues bindings: usa extra y los
+   buffers que ya existen. Los .btr viejos tienen que seguir funcionando.
 
-B. CONCRETE BUGS OR CORRECTNESS RISKS. Cite `archivo:linea`. Do not list style
-   issues. Pay special attention to: the BTRH material block packing vs the GLSL
-   `Mat` layout (they must match byte for byte), the VM register allocator and
-   its 16-register limit, and the bump finite differences near silhouettes.
+B. MIS. Con la contabilidad del informe anterior (K muestras de NEE por rebote,
+   pesos de potencia beta=2, hueristica de balance), dime si el caso delta queda
+   bien resuelto con delta_prev o hace falta una bandera por camino, y como
+   instrumentar el trazado por camino sin agregar un binding. Si el reparto
+   86/14 medido contradice la formula, explica por que.
 
-C. THE EMISSIVE-MESH MIS THAT DOES NOT CLOSE. Today the emission of a mesh light
-   reaches the beauty ONLY through next-event estimation; the BSDF-side hit adds
-   exclusively to the emission AOV (for bloom). When the two-sided weights were
-   enabled the mean went up +25% (1.1437 -> 1.4262 on the backroom scene, 128
-   spp) with fireflies. Already measured and ruled out: missing K factor
-   (1.4347), wrong k_ant (1.4160), distance reconstructed from t instead of p_ant
-   (1.4941), pdf_luz_bvh() disagreeing with the live sampling (measured 1.000
-   over 64k px), abs(cos_l), clamp asymmetry (1.4280 vs 1.4264), two-sided
-   emission, and splitting "same light vs other light" by triangle index (worse,
-   1.9269, because the K-sample NEE already estimates ALL lights).
-   Firm measurement: backroom walls are glossy, pdf_nee ~= 24 and pdf_bsdf ~= 9,
-   so the correct split is 86/14.
-   Question: give the exact accounting for this architecture, i.e. the weight
-   formulas for the NEE sample and for the BSDF hit when (a) K samples of the
-   light CDF are taken per bounce, (b) the previous bounce may have been delta,
-   (c) the previous bounce may have been a volume scatter. State explicitly
-   whether `w_nee + w_bsdf = 1` must be computed as if that light had been
-   sampled, and where the `1/K` belongs so the estimator stays unbiased.
+C. CRYPTOMATTE. ¿El manifiesto necesita escapado JSON completo? ¿Blender espera
+   los ids como hex de 8 digitos en minuscula? ¿Algo mas que falte para que el
+   nodo Cryptomatte del compositor reconozca las capas?
 
-D. TLAS/BLAS. The engine rebuilds one flat BVH per frame; there is no instancing
-   and no per-triangle object index (object coordinates are recovered from a
-   per-object inverse matrix table and a bbox). Design the smallest change that
-   adds (1) a BLAS per mesh + a TLAS of instances, (2) a per-hit object/instance
-   id usable for Object ID, motion vectors and the denoiser. It must fit in the
-   existing 11 bindings — say exactly which buffer to reuse or how to pack it
-   into `extra`, and how to keep `.btr` backwards compatible.
+D. BUGS REALES. Cita archivo:linea. Nada de estilo ni de "esto se escribe mas
+   corto". Si la propuesta agrega un binding, no sirve.
 
-E. WHAT IS NOT WORTH DOING, and why. Be blunt. This project is about learning
-   the technique, not beating Cycles; anything that is a big rewrite for <5%
-   is a no.
+E. QUE NO VALE LA PENA, y por que. Se directo: el proyecto es para aprender la
+   tecnica, no para ganarle a Cycles; cualquier reescritura grande por <5% es no.
 
-RESPONSE FORMAT:
-- One section per point, in order.
-- For every proposal: the formula/algorithm, where it applies in the pipeline
-  (file:line), the concrete diff against the files in this dump, and how to
-  measure that the result did not regress (which scene, how many spp, what
-  number).
-- If something cannot be deduced from this dump, write "cannot be deduced from
-  the dump" instead of guessing.
-- Separate measurable improvements from opinion.
+FORMATO DE RESPUESTA:
+- Una seccion por punto, en orden.
+- Por cada propuesta: formula/algoritmo, donde va en el pipeline (archivo:linea
+  de este volcado), el diff concreto contra los archivos, y como medir que no
+  rompio nada (escena, spp, numero esperado).
+- Si algo no se deduce del volcado, escribe "no se deduce del volcado" en vez de
+  adivinar.
+- Separa lo medible de la opinion.
 
 ================================================================================
-END OF REQUEST — the code follows
+FIN DEL PEDIDO - debajo va el codigo, archivo por archivo
 ================================================================================
-
