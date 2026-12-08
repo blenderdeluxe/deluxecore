@@ -297,6 +297,43 @@ entorno HDRI, muchas luces, bloom, instancias, procedural, normal map y un
 `backroom` pensado para cazar fireflies (tiras emisivas en el techo, suelo
 brillante y un metal pulido que las refleja).
 
+## VM de nodos (BTRF)
+
+Los materiales con grafo procedural ya no dependen de hornear a textura: el
+exportador compila Base Color a bytecode y el motor lo interpreta por impacto.
+Cada instrucción son 8 floats (`op, dst, s1, s2, s3, const_off, p1, p2`) y hay
+16 registros `vec4`; el bytecode y el pool de constantes van al final del SSBO
+`extra`, así que no se agrega ningún binding (sigue entrando en la UHD 620).
+
+Nodos compilados hoy:
+
+- Coordenadas: `TexCoord` (UV, Object, Generated por objeto), `Mapping`,
+  `New Geometry` (Position, Normal, Incoming).
+- Texturas: `Noise`, `Checker`, `Wave` (bandas y anillos), `Voronoi` (F1),
+  `Gradient` (lineal, cuadrático, easing, diagonal, radial, esférico), `Brick`
+  pendiente.
+- Color: `Color Ramp` (LINEAR/CONSTANT, N paradas), `Mix` (MIX, ADD, MULTIPLY,
+  SCREEN, OVERLAY, DIFFERENCE, DARKEN, LIGHTEN), `Hue/Saturation`, `Invert`,
+  `RGB`.
+- Matemática: `Math` (24 operaciones + clamp), `Vector Math` (suma a producto
+  punto, longitud, normalizar, reflect, project, scale), `Map Range`, `Clamp`,
+  `Separate XYZ`, `Combine XYZ`, `Separate/Combine Color`.
+
+Cómo se prueba: `tools/escena_vm_checker.py` (Checker→Ramp) y
+`tools/escena_vm_nodos.py` (Voronoi→MapRange→Ramp y Wave→Ramp→Mix) exportan sin
+hornear y se comparan contra la versión horneada con `BTR_FORZAR_BAKE=1`; la
+correlación del damero VM contra el horneado de Cycles dio 0,995–0,998.
+
+Aviso de implementación: la paridad del `Checker` se calcula con `fract` y un
+sesgo de `1e-4`, no con `floor()` directo. Un plano apoyado en `z = 0` tiene
+`z = ±1e-6` por cancelación en `o + d·t`, y el signo cambiaba por píxel: la
+paridad salía aleatoria en una zona circular alrededor del centro. El sesgo deja
+`z = 0` siempre del lado de `floor(0) = 0`, igual que Blender.
+
+`BTR_VM_DEBUG=n` pinta el registro n al terminar el bytecode (1 = coordenada,
+2 = escala del checker, 3 = bases del bloque, 4 = registro 1) y
+`BTR_DEBUG_VM=1` vuelca el bytecode desde el host.
+
 ## Verificación
 
 Todo cambio de energía o de ruido se mide contra Cycles (`view_transform =

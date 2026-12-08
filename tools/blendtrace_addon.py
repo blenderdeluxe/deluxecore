@@ -21,7 +21,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 3, 0),
+    "version": (1, 4, 0),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -387,6 +387,10 @@ class BlendTracePanel(bpy.types.Panel):
         self.layout.prop(context.scene.render, "film_transparent")
         self.layout.separator()
         self.layout.operator("blendtrace.convertir_materiales", icon="MATERIAL")
+        # Los grafos procedurales de Base Color (Noise, Checker, Wave, Voronoi,
+        # Gradient, Math, Map Range, Mix...) se compilan a bytecode y se
+        # evaluan por impacto: no hace falta hornear nada para verlos nitidos.
+        self.layout.label(text="Procedural base color runs on the GPU", icon="NODETREE")
 
 
 def register():
