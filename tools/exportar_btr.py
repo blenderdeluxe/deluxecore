@@ -679,6 +679,7 @@ VECT_OPS = {"ADD": 0, "SUBTRACT": 1, "MULTIPLY": 2, "DIVIDE": 3, "CROSS_PRODUCT"
             "FRACTION": 14, "MINIMUM": 15, "MAXIMUM": 16, "SCALE": 17}
 VM = {}          # nombre de material -> (instr_off, n_instr, out_reg)
 VM2 = {}         # nombre de material -> (instr_off, n_instr, out_reg, socket)
+VM3 = {}         # nombre de material -> (instr_off, n_instr, out_reg, fuerza)  BTRH
 # socket del segundo programa: 0 = Roughness, 1 = Metallic
 VM_INSTR = []    # floats
 VM_CONST = []    # floats
@@ -1093,6 +1094,44 @@ def _compilar_color(vm, nodo):
     return None
 
 
+def compilar_vm3(mat):
+    """Tercer programa de la VM: altura del nodo Bump (BTRH)."""
+    global VM_INSTR, VM_CONST
+    b = _principled(mat)
+    if not b:
+        return None
+    ent = b.inputs.get("Normal")
+    if not ent or not ent.is_linked:
+        return None
+    nodo = ent.links[0].from_node
+    if nodo.type != "BUMP":
+        return None
+    altura = nodo.inputs.get("Height")
+    if not altura or not altura.is_linked:
+        return None
+    # Cycles escala el relieve por strength * distance (el "Distance" del nodo,
+    # 1 m por defecto). Sin la distancia el relieve sale ~20x mas fuerte.
+    fuerza = float(_sock_valor(nodo.inputs.get("Strength"), 1.0)) * \
+             float(_sock_valor(nodo.inputs.get("Distance"), 1.0))
+    vm = _VM()
+    try:
+        out = _compilar_scalar(vm, altura.links[0].from_node.outputs[0])
+    except (ValueError, KeyError, AttributeError):
+        out = None
+    if out is None or not vm.instr:
+        return None
+    off = len(VM_INSTR) // 8
+    base_const = len(VM_CONST)
+    for i in range(5, len(vm.instr), 8):
+        if vm.instr[i] >= 0.0:
+            vm.instr[i] += float(base_const)
+    VM_INSTR.extend(vm.instr)
+    VM_CONST.extend(vm.consts)
+    VM3[mat.name] = (off, len(vm.instr) // 8, out, fuerza)
+    print("BTR: vm3", mat.name, "Bump instrucciones", len(vm.instr) // 8, "fuerza", round(fuerza, 3))
+    return VM3[mat.name]
+
+
 def compilar_vm2(mat):
     """Segundo programa de la VM: Roughness (o Metallic) sin hornear."""
     global VM_INSTR, VM_CONST
@@ -1319,6 +1358,7 @@ def main():
         for mat in mats:
             compilar_vm(mat)
             compilar_vm2(mat)
+            compilar_vm3(mat)
     for mat in mats:
         d = None if (forzar or mat.name in VM) else detectar_procedural(mat)
         if d:
@@ -1529,7 +1569,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRG")
+        f.write(b"BTRH")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -1645,6 +1685,9 @@ def main():
             # BTRG: segundo programa de la VM (Roughness o Metallic)
             v2 = VM2.get(mat.name, (0, 0, 0, 0))
             f.write(struct.pack("<4f", float(v2[0]), float(v2[1]), float(v2[2]), float(v2[3])))
+            # BTRH: tercer programa de la VM (altura del nodo Bump) y su fuerza
+            v3 = VM3.get(mat.name, (0, 0, 0, 0.0))
+            f.write(struct.pack("<4f", float(v3[0]), float(v3[1]), float(v3[2]), float(v3[3])))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))

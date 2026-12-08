@@ -69,6 +69,9 @@ struct Material {
   // BTRF: VM de nodos (offset de instrucciones, cantidad y registro de salida)
   int vm_off = 0, vm_cnt = 0, vm_out = 0;
   int vm2_off = 0, vm2_cnt = 0, vm2_out = 0, vm2_socket = 0;
+  // BTRH: tercer programa de la VM para el nodo Bump (altura) y su fuerza
+  int vm3_off = 0, vm3_cnt = 0, vm3_out = 0;
+  float bump_strength = 0.0f;
   float proc[72] = {0};
 };
 
@@ -133,9 +136,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'G') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'H') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTRF=15): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRH=16): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -191,9 +194,13 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     if (magic[3] >= '7' && std::fread(cy, 4, 11, f) != 11) { error = "bloque de materiales truncado"; return false; }
     int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
     // BTRD: transformacion de UV del material + alpha cutout
-    float uvt[16] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f,
-                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (magic[3] >= 'G') {
+    float uvt[20] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f};
+    if (magic[3] >= 'H') {
+      // BTRH: + tercer programa de la VM (bump) y su fuerza
+      if (std::fread(uvt, 4, 20, f) != 20) { error = "bloque uv truncado"; return false; }
+    } else if (magic[3] >= 'G') {
       // BTRG: + segundo programa de la VM (roughness/metallic)
       if (std::fread(uvt, 4, 16, f) != 16) { error = "bloque uv truncado"; return false; }
     } else if (magic[3] >= 'F') {
@@ -238,6 +245,19 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       s.mats[i].vm_out = (int)uvt[10];
     }
     if (magic[3] >= 'G') {
+      s.mats[i].vm3_off = (int)uvt[16];
+      s.mats[i].vm3_cnt = (int)uvt[17];
+      s.mats[i].vm3_out = (int)uvt[18];
+      // Escala global del Bump. La formula del shader es la de Cycles
+      // (strength * distance * gradiente), pero el gradiente se mide sobre un
+      // eps fijo de 1 mm por metro de objeto, mas fino que el pie de pixel que
+      // usa Cycles: la perilla compensa esa diferencia y es lo unico que se
+      // calibra. Medido en tools/escena_vm_bump.py contra Cycles (detalle de
+      // alta frecuencia sobre el plano): Cycles 10.5, motor 5.94 con 2 y 11.9
+      // con 3 -> 2.8. Por debajo de 2 el relieve desaparece; por encima de 4
+      // el plano se quema en blanco y negro.
+      s.mats[i].bump_strength = uvt[19] *
+          (std::getenv("BTR_BUMP_ESCALA") ? (float)std::atof(std::getenv("BTR_BUMP_ESCALA")) : 2.8f);
       s.mats[i].vm2_off = (int)uvt[11];
       s.mats[i].vm2_cnt = (int)uvt[12];
       s.mats[i].vm2_out = (int)uvt[13];
@@ -2317,7 +2337,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_nodos)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(int) * idx.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_idx)) return false;
-  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 52 * s.mats.size()),
+  if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 56 * s.mats.size()),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_mats)) return false;
   if (!crear_buffer(c, std::max<size_t>(16, sizeof(float) * 20 * std::max(1, NL)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luces)) return false;
@@ -2450,7 +2470,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     float *p = (float *)b_mats.map;
     for (size_t i = 0; i < s.mats.size(); i++) {
       const Material &m = s.mats[i];
-      float v[52] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
+      float v[56] = {m.base.x, m.base.y, m.base.z, 0, m.emi.x, m.emi.y, m.emi.z, m.emi_pow,
                      m.metallic, m.rough, m.subsurface, m.sss_radio,
                      m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, (float)m.vm_off, (float)m.vm_cnt, (float)m.vm_out,
@@ -2463,8 +2483,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                      m.sheen_w, m.sheen_rough, 0, 0,
                      m.sheen_tint.x, m.sheen_tint.y, m.sheen_tint.z, 0,
                      // BTRD: transformacion de UV
-                     m.uv_escala_u, m.uv_escala_v, m.uv_offset_u, m.uv_offset_v};
-      for (int k = 0; k < 52; k++) p[i * 52 + k] = v[k];
+                     m.uv_escala_u, m.uv_escala_v, m.uv_offset_u, m.uv_offset_v,
+                     // BTRH: tercer programa de la VM (bump)
+                     (float)m.vm3_off, (float)m.vm3_cnt, (float)m.vm3_out, m.bump_strength};
+      for (int k = 0; k < 56; k++) p[i * 56 + k] = v[k];
     }
   }
   // 5 vec4 por luz: pos.w = forma (o area del triangulo), dir.w = size_y (o

@@ -297,6 +297,24 @@ entorno HDRI, muchas luces, bloom, instancias, procedural, normal map y un
 `backroom` pensado para cazar fireflies (tiras emisivas en el techo, suelo
 brillante y un metal pulido que las refleja).
 
+## Bump por VM (BTRH)
+
+El nodo `Bump` no hornea: su entrada `Height` se compila como un **tercer
+programa** de la VM por material y el shader la evalua en tres puntos del plano
+tangente para sacar el gradiente (diferencias finitas). El relieve se aplica a
+la normal de sombreado antes de cualquier lobulo, asi que afecta a difusa,
+especular y NEE a la vez.
+
+- Formato **BTRH**: el bloque de material pasa de 16 a 20 floats
+  (`vm3_off, vm3_cnt, vm3_out, bump_strength`).
+- Escala: `strength * distance` del nodo, igual que Cycles, con un factor 2,8
+  porque el gradiente se mide sobre `1e-3 * tamano del objeto` en vez del pie
+  de pixel que usa Cycles. Medido con `tools/escena_vm_bump.py` contra Cycles
+  (detalle de alta frecuencia sobre el plano): Cycles **10,5**; motor **5,94**
+  con factor 2 y **11,9** con 3. Ajustable con `BTR_BUMP_ESCALA`.
+- Escena de prueba: `tools/escena_vm_bump.py` (Noise -> Bump -> Normal,
+  correlacion **0,992** contra el render de Cycles del mismo `.blend`).
+
 ## VM de nodos (BTRF)
 
 Los materiales con grafo procedural ya no dependen de hornear a textura: el

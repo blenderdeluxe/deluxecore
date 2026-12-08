@@ -7,7 +7,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 struct Tri { vec4 a; vec4 b; vec4 c; vec4 na; vec4 nb; vec4 nc; uvec4 md; vec4 uv0; vec4 uv1; };
 struct Node { vec4 bmin; vec4 bmax; ivec4 hijos; };
 struct Mat { vec4 base; vec4 emi; vec4 props; vec4 extra; vec4 tex; vec4 norm; vec4 rtex; vec4 mtex;
-             vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; vec4 uvx; };
+             vec4 coat; vec4 ctint; vec4 sheen; vec4 stint; vec4 uvx; vec4 bump; };
 // BTRD: escala y offset de UV por material (nodo Mapping).
 vec2 uv_material(Mat m, vec2 uv) { return uv * m.uvx.xy + m.uvx.zw; }
 struct Light {
@@ -612,6 +612,13 @@ vec4 vm_eval(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
 vec4 vm_eval2(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
   return vm_run(int(mats[mat].rtex.y + 0.5), int(mats[mat].rtex.z + 0.5),
                 int(mats[mat].rtex.w + 0.5), uv, pw, obj, nrm, dir);
+}
+// Programa 3 (BTRH): altura del nodo Bump. Se evalua en tres puntos del plano
+// tangente para sacar el gradiente; devuelve un escalar.
+float vm_eval3(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
+  if (mats[mat].bump.y < 0.5) return 0.0;
+  return vm_run(int(mats[mat].bump.x + 0.5), int(mats[mat].bump.y + 0.5),
+                int(mats[mat].bump.z + 0.5), uv, pw, obj, nrm, dir).x;
 }
 
 vec3 evaluar_proc(int m, vec2 uv, vec3 pw, int obj) {
@@ -1941,6 +1948,27 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
                          tr.uv0.xy, tr.uv0.zw, tr.uv1.xy, gu, gv, m.norm.w);
     }
     vec2 uv_t = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
+    // BTRH: nodo Bump. La altura sale del tercer programa de la VM; el relieve
+    // se obtiene con diferencias finitas sobre el marco tangente de la cara
+    // (euclideo, con el signo de la bitangente corregido por det < 0).
+    if (m.bump.y >= 0.5 && m.bump.w > 1e-4) {
+      vec3 dp1 = tr.b.xyz - tr.a.xyz;
+      vec3 dp2 = tr.c.xyz - tr.a.xyz;
+      vec2 ua = tr.uv0.xy, ub = tr.uv0.zw, uc = tr.uv1.xy;
+      float det = (ub.x - ua.x) * (uc.y - ua.y) - (uc.x - ua.x) * (ub.y - ua.y);
+      if (abs(det) > 1e-12) {
+        vec3 T = normalize((dp1 * (uc.y - ua.y) - dp2 * (ub.y - ua.y)) / det);
+        vec3 Tn = normalize(T - n * dot(n, T));
+        vec3 Bn = cross(n, Tn) * (det < 0.0 ? -1.0 : 1.0);
+        vec3 bmin_b, bmax_b;
+        float esc = caja_objeto(int(tr.uv1.z), bmin_b, bmax_b) ? length(bmax_b - bmin_b) : 1.0;
+        float eps = max(1e-4, 1e-3 * esc);
+        float h0 = vm_eval3(int(tr.md.x), uv_t, p, int(tr.uv1.z), n, d);
+        float h1 = vm_eval3(int(tr.md.x), uv_t, p + Tn * eps, int(tr.uv1.z), n, d);
+        float h2 = vm_eval3(int(tr.md.x), uv_t, p + Bn * eps, int(tr.uv1.z), n, d);
+        n = normalize(n - m.bump.w * ((h1 - h0) / eps) * Tn - m.bump.w * ((h2 - h0) / eps) * Bn);
+      }
+    }
     vec3 alb = m.base.rgb * muestrear_textura(int(m.tex.x), uv_t, gu, gv);
     vec3 proc = evaluar_proc(int(tr.md.x), uv_t, p, int(tr.uv1.z));
     vec3 vmc = vm_eval(int(tr.md.x), uv_t, p, int(tr.uv1.z), n, d).rgb;
