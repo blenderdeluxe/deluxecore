@@ -1,8 +1,8 @@
 """
 BlendTrace para Blender: registra el motor de render BlendTrace en Blender.
 
-Exporta la escena a .btr, llama al binario de BlendTrace y muestra el PNG
-resultante en el visor. No pretende ser interactivo: es render final.
+Exporta la escena a .btr, llama al binario y entrega pases HDR lineales
+a Blender para su gestion de color y salida PNG, JPEG y OpenEXR. No pretende ser interactivo: es render final.
 
 Instalacion:
     Preferencias > Add-ons > Install from Disk > blendtrace_addon.py
@@ -13,9 +13,7 @@ Rutas (en las preferencias del addon):
     Exportador ruta a tools/exportar_btr.py
 """
 import os
-import runpy
 import subprocess
-import sys
 import tempfile
 
 import bpy
@@ -23,7 +21,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -100,7 +98,7 @@ class BlendTraceEngine(bpy.types.RenderEngine):
     bl_idname = "BLENDTRACE"
     bl_label = "BlendTrace"
     bl_use_preview = False
-    bl_use_shading_nodes = False
+    bl_use_shading_nodes = True
 
     def render(self, depsgraph):
         escena = depsgraph.scene
@@ -121,47 +119,97 @@ class BlendTraceEngine(bpy.types.RenderEngine):
             self.report({"ERROR"}, "No existe el exportador: %s" % exportador)
             return
 
-        tmp = tempfile.mkdtemp(prefix="blendtrace_")
-        btr = os.path.join(tmp, "escena.btr")
-        png = os.path.join(tmp, "salida.png")
-
-        # exportar con el mismo script que usa la linea de comandos
-        viejo = sys.argv
-        sys.argv = ["blender", "--", btr]
         try:
-            runpy.run_path(exportador, run_name="__main__")
-        finally:
-            sys.argv = viejo
+            with tempfile.TemporaryDirectory(prefix="blendtrace_") as tmp:
+                btr = os.path.join(tmp, "escena.btr")
+                exr = os.path.join(tmp, "salida.exr")
+                snapshot = os.path.join(tmp, "escena.blend")
+                bpy.data.libraries.write(snapshot, {escena}, path_remap='ABSOLUTE')
+                env = os.environ.copy()
+                env["BTR_BLENDER_LAYER"] = depsgraph.view_layer.name
+                env["BTR_DENOISE"] = "1" if escena.blendtrace_denoise else "0"
+                env["BTR_VIEW_LAYER"] = depsgraph.view_layer.name
+                export_cmd = [bpy.app.binary_path, '-b', snapshot, '--python-exit-code', '1',
+                    '--python-expr', 'import bpy,os; bpy.context.scene.render.engine="CYCLES"; '
+                    'bpy.context.window.view_layer=bpy.context.scene.view_layers[os.environ["BTR_VIEW_LAYER"]]',
+                    '--python', exportador, '--', btr, str(spp)]
+                # Exportar/hornear en otro proceso protege materiales, seleccion y motor.
+                for cmd, expected in ((export_cmd, btr),
+                        ([binario, btr, exr, str(spp), str(ancho), str(alto)], exr)):
+                    with open(os.path.join(tmp, "render.log"), "w+") as log:
+                        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+                        try:
+                            while proc.poll() is None:
+                                if self.test_break():
+                                    proc.terminate()
+                                    return
+                                try:
+                                    proc.wait(timeout=0.1)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                        finally:
+                            if proc.poll() is None:
+                                proc.terminate()
+                                try:
+                                    proc.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    proc.wait()
+                        if proc.returncode != 0 or not os.path.exists(expected):
+                            log.seek(0)
+                            raise RuntimeError(log.read()[-2000:])
 
-        if not os.path.exists(btr):
-            self.report({"ERROR"}, "El exportador no genero el .btr")
-            return
+                resultado = self.begin_result(0, 0, ancho, alto, layer=depsgraph.view_layer.name)
+                try:
+                    resultado.load_from_file(exr)
+                finally:
+                    self.end_result(resultado)
+        except Exception as exc:
+            self.report({"ERROR"}, "BlendTrace: %s" % exc)
 
-        cmd = [binario, btr, png, str(spp), str(ancho), str(alto)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0 or not os.path.exists(png):
-            self.report({"ERROR"}, "BlendTrace fallo: %s" % (proc.stderr or proc.stdout)[-400:])
-            return
+    def update_render_passes(self, scene, renderlayer):
+        for name, channels, ids, kind in PASSES:
+            self.register_pass(scene, renderlayer, name, channels, ids, kind)
 
-        img = bpy.data.images.load(png)
-        resultado = self.begin_result(0, 0, ancho, alto)
-        capa = resultado.layers[0]
-        pixels = list(img.pixels)
-        pase = capa.passes["Combined"] if "Combined" in capa.passes else capa.passes[0]
-        pase.rect.foreach_set(pixels)
-        self.end_result(resultado)
-        bpy.data.images.remove(img)
 
-        for f in (btr, png):
-            try:
-                os.remove(f)
-            except OSError:
-                pass
+PASSES = (
+    ("Combined", 4, "RGBA", "COLOR"),
+    ("Noisy Image", 4, "RGBA", "COLOR"),
+    ("Denoised Image", 4, "RGBA", "COLOR"),
+    ("DiffDir", 3, "RGB", "COLOR"),
+    ("DiffInd", 3, "RGB", "COLOR"),
+    ("GlossDir", 3, "RGB", "COLOR"),
+    ("GlossInd", 3, "RGB", "COLOR"),
+    ("Emit", 3, "RGB", "COLOR"),
+    ("DiffCol", 3, "RGB", "COLOR"),
+    ("Normal", 3, "XYZ", "VECTOR"),
+    ("Depth", 1, "Z", "VALUE"),
+    ("AO", 1, "R", "VALUE"),
+)
+
+
+class BlendTracePanel(bpy.types.Panel):
+    bl_label = "BlendTrace"
+    bl_idname = "RENDER_PT_blendtrace"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "render"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.render.engine == "BLENDTRACE"
+
+    def draw(self, context):
+        self.layout.prop(context.scene, "blendtrace_spp")
+        self.layout.prop(context.scene, "blendtrace_denoise")
+        self.layout.prop(context.scene.render, "film_transparent")
 
 
 def register():
     bpy.utils.register_class(BlendTracePreferences)
     bpy.utils.register_class(BlendTraceEngine)
+    bpy.utils.register_class(BlendTracePanel)
+    bpy.types.Scene.blendtrace_denoise = bpy.props.BoolProperty(name="Denoise", default=True)
     bpy.types.Scene.blendtrace_spp = bpy.props.IntProperty(
         name="Muestras", default=64, min=1, max=4096,
         description="Muestras por pixel de BlendTrace",
@@ -169,6 +217,8 @@ def register():
 
 
 def unregister():
+    del bpy.types.Scene.blendtrace_denoise
+    bpy.utils.unregister_class(BlendTracePanel)
     del bpy.types.Scene.blendtrace_spp
     bpy.utils.unregister_class(BlendTraceEngine)
     bpy.utils.unregister_class(BlendTracePreferences)

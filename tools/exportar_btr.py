@@ -18,6 +18,8 @@ import struct
 import os
 import sys
 import math
+import subprocess
+import tempfile
 
 # Tope de resolucion al hornear una textura en el .btr. Las de ambientcg suelen
 # venir a 2048: recortarlas a 1024 era la mitad del detalle que se perdia.
@@ -81,11 +83,7 @@ def material_de(mat):
     coat_w, coat_rough, coat_ior, coat_tint = 0.0, 0.03, 1.5, (1.0, 1.0, 1.0)
     sheen_w, sheen_rough, sheen_tint = 0.0, 0.5, (1.0, 1.0, 1.0)
     if mat and mat.use_nodes:
-        bsdf = None
-        for n in mat.node_tree.nodes:
-            if n.type == "BSDF_PRINCIPLED":
-                bsdf = n
-                break
+        bsdf = _principled(mat)
         if bsdf:
             base = color_nodo(bsdf.inputs.get("Base Color"))
             metallic = bsdf.inputs["Metallic"].default_value
@@ -152,10 +150,112 @@ def _sock(nodo, ident):
 def _principled(mat):
     if not mat or not mat.use_nodes:
         return None
-    for n in mat.node_tree.nodes:
-        if n.type == "BSDF_PRINCIPLED":
-            return n
+    output = mat.node_tree.get_output_node('ALL')
+    node = _origen(output.inputs.get("Surface")) if output else None
+    if node and node.type == "BSDF_PRINCIPLED":
+        return node
+    raise RuntimeError("Material '%s': Surface debe conectar a un Principled BSDF; "
+                       "mezclas/grupos de shaders aun no soportados" % mat.name)
+
+
+def _origen(socket):
+    """Sigue el enlace real, incluyendo reroutes; ignora nodos desconectados."""
+    seen = set()
+    while socket and socket.is_linked:
+        node = socket.links[0].from_node
+        if node.type != 'REROUTE':
+            return node
+        if node.as_pointer() in seen:
+            raise RuntimeError("Ciclo de reroutes")
+        seen.add(node.as_pointer())
+        socket = node.inputs[0]
     return None
+
+
+def _hornear_world(escena):
+    """Evalua el World con Blender en un proceso aislado, sin tocar la escena.
+
+    Es un mapa HDR de compatibilidad (Nishita, Mapping, Mix, grupos), no un
+    modelo atmosferico propio. El trazado de la escena sigue siendo BlendTrace.
+    """
+    tam = max(64, int(os.environ.get("BTR_ENV_MAX", "2048")))
+    temporal = bpy.data.scenes.new("BlendTrace World Bake")
+    camera_data = bpy.data.cameras.new("BlendTrace World Bake")
+    camera = bpy.data.objects.new("BlendTrace World Bake", camera_data)
+    temporal.collection.objects.link(camera)
+    temporal.camera = camera
+    temporal.world = escena.world
+    camera.rotation_euler = (math.pi / 2, 0, -math.pi / 2)
+    camera_data.type = 'PANO'
+    if hasattr(camera_data, 'panorama_type'):
+        camera_data.panorama_type = 'EQUIRECTANGULAR'
+    else:
+        camera_data.cycles.panorama_type = 'EQUIRECTANGULAR'
+    temporal.render.engine = 'CYCLES'
+    temporal.cycles.samples = max(1, int(os.environ.get('BTR_ENV_SAMPLES', '16')))
+    temporal.cycles.use_denoising = False
+    temporal.render.resolution_x = tam
+    temporal.render.resolution_y = tam // 2
+    temporal.render.resolution_percentage = 100
+    temporal.render.image_settings.file_format = 'OPEN_EXR'
+    temporal.render.image_settings.color_depth = '32'
+    temporal.render.image_settings.color_mode = 'RGB'
+    temporal.frame_set(escena.frame_current, subframe=escena.frame_subframe)
+    try:
+        with tempfile.TemporaryDirectory(prefix='btr_world_') as tmp:
+            blend = os.path.join(tmp, 'world.blend')
+            exr = os.path.join(tmp, 'world.exr')
+            temporal.render.filepath = exr
+            bpy.data.libraries.write(blend, {temporal}, path_remap='ABSOLUTE')
+            print('BTR: horneando World conectado a HDR %dx%d' % (tam, tam // 2), flush=True)
+            proc = subprocess.run([bpy.app.binary_path, '-b', blend, '--python-exit-code', '1',
+                '--python-expr', 'import bpy; bpy.ops.render.render(write_still=True)'],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if proc.returncode or not os.path.isfile(exr):
+                raise RuntimeError('No se pudo hornear World: ' + proc.stdout[-2000:])
+            image = bpy.data.images.load(exr, check_existing=False)
+            image.pack()  # conservar pixeles despues de borrar el temporal
+            return image
+    finally:
+        bpy.data.scenes.remove(temporal)
+        bpy.data.objects.remove(camera, do_unlink=True)
+        bpy.data.cameras.remove(camera_data)
+
+
+def mundo_de(escena):
+    world = escena.world
+    if world is None:
+        return (0.0, 0.0, 0.0), 0.0, None
+    if not world.use_nodes:
+        return tuple(world.color), 1.0, None
+    output = world.node_tree.get_output_node('ALL')
+    if output is None:
+        return (0.0, 0.0, 0.0), 0.0, None
+    if output.inputs['Volume'].is_linked:
+        raise RuntimeError('World Volume por nodos aun no soportado')
+    node = _origen(output.inputs['Surface'])
+    if node is None:
+        return (0.0, 0.0, 0.0), 0.0, None
+    if node.type == 'BACKGROUND' and not node.inputs['Strength'].is_linked:
+        strength = node.inputs['Strength'].default_value
+        source = _origen(node.inputs['Color'])
+        if source is None:
+            return tuple(node.inputs['Color'].default_value[:3]), strength, None
+        if (source.type == 'TEX_ENVIRONMENT' and source.image and
+                source.projection == 'EQUIRECTANGULAR' and not source.inputs['Vector'].is_linked):
+            return (1.0, 1.0, 1.0), strength, source.image
+    # Un mapa no puede representar iluminacion distinta segun el tipo de rayo.
+    def verificar(tree, seen):
+        if tree.as_pointer() in seen:
+            return
+        seen.add(tree.as_pointer())
+        for n in tree.nodes:
+            if n.type == 'LIGHT_PATH':
+                raise RuntimeError('World con Light Path aun no soportado por el mapa HDR')
+            if n.type == 'GROUP' and n.node_tree:
+                verificar(n.node_tree, seen)
+    verificar(world.node_tree, set())
+    return (1.0, 1.0, 1.0), 1.0, _hornear_world(escena)
 
 
 def necesita_horneado(mat):
@@ -179,7 +279,7 @@ def hornear_socket(ob, mat, socket, tam=512):
     copia = mat.copy()
     nt = copia.node_tree
     b = _principled(copia)
-    salida = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    salida = nt.get_output_node('ALL')
     if not b or not salida:
         return None
     ent = b.inputs.get(socket)
@@ -373,7 +473,9 @@ def normal_de(mat):
     """Imagen de normal map conectada al Principled, si la hay."""
     if not mat or not mat.use_nodes:
         return None
-    for n in mat.node_tree.nodes:
+    for n in [_principled(mat)]:
+        if n is None:
+            continue
         if n.type == "BSDF_PRINCIPLED":
             ent = n.inputs.get("Normal")
             if ent and ent.is_linked:
@@ -394,7 +496,9 @@ def textura_de(mat):
         return HORNEADAS[mat.name]["base"]
     if not mat or not mat.use_nodes:
         return None
-    for n in mat.node_tree.nodes:
+    for n in [_principled(mat)]:
+        if n is None:
+            continue
         if n.type == "BSDF_PRINCIPLED":
             ent = n.inputs.get("Base Color")
             if ent and ent.is_linked:
@@ -410,10 +514,11 @@ def main():
     escena = bpy.context.scene
     deps = bpy.context.evaluated_depsgraph_get()
 
-    ancho = escena.render.resolution_x
-    alto = escena.render.resolution_y
+    escala = escena.render.resolution_percentage / 100.0
+    ancho = max(1, int(escena.render.resolution_x * escala))
+    alto = max(1, int(escena.render.resolution_y * escala))
     muestras = muestras_forzadas or getattr(escena.cycles, "samples", 64)
-    rebotes = 8
+    rebotes = max(1, int(getattr(escena.cycles, "max_bounces", 8)))
 
     # camara
     cam = escena.camera
@@ -445,6 +550,7 @@ def main():
     # tiene animacion, es la misma y el motion sale en cero (correcto).
     pos_prev, target_prev, up_prev = pos.copy(), target.copy(), up.copy()
     f_actual = escena.frame_current
+    subframe_actual = escena.frame_subframe
     if f_actual > 1 or cam.animation_data is not None:
         try:
             escena.frame_set(max(1, f_actual - 1))
@@ -453,30 +559,13 @@ def main():
             pos_prev = m2.translation.copy()
             target_prev = pos_prev + (m2.to_3x3() @ Vector((0.0, 0.0, -1.0)))
             up_prev = (m2.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
-            escena.frame_set(f_actual)
-            bpy.context.view_layer.update()
         except Exception as e:
             print("BTR: no pude leer el frame anterior:", e)
+        finally:
+            escena.frame_set(f_actual, subframe=subframe_actual)
+            bpy.context.view_layer.update()
 
-    # mundo
-    mundo = (0.05, 0.05, 0.06)
-    fuerza_mundo = 1.0
-    img_entorno = None
-    if escena.world and escena.world.use_nodes:
-        for n in escena.world.node_tree.nodes:
-            if n.type == "BACKGROUND":
-                # si el color viene de una textura de entorno, va como textura
-                # equirect (tipo 2 si es HDR) y el fondo deja de ser plano
-                enlace = n.inputs["Color"].links[0] if n.inputs["Color"].is_linked else None
-                if enlace:
-                    src = enlace.from_node
-                    if src.type in ("TEX_ENVIRONMENT", "TEX_IMAGE") and getattr(src, "image", None):
-                        img_entorno = src.image
-                if not enlace:
-                    c = n.inputs["Color"].default_value
-                    mundo = (c[0], c[1], c[2])
-                fuerza_mundo = n.inputs["Strength"].default_value
-                break
+    mundo, fuerza_mundo, img_entorno = mundo_de(escena)
 
     # materiales: indice estable por nombre
     mats = []
@@ -713,9 +802,11 @@ def main():
         if entorno_tex is not None:
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
-        # BTRB (11): luces con forma, ejes, spread, spot, radio y angulo del sol
-        f.write(b"BTRB")
+        # BTRC (12): frame y Film Transparent despues de las dimensiones.
+        f.write(b"BTRC")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
+        f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
+                            int(escena.render.film_transparent)))
         f.write(struct.pack("<3f", pos.x, pos.y, pos.z))
         f.write(struct.pack("<3f", target.x, target.y, target.z))
         f.write(struct.pack("<3f", up.x, up.y, up.z))
@@ -910,4 +1001,5 @@ def main():
           % (salida, ancho, alto, muestras, len(mats), len(mallas), total_tris, len(luces)))
 
 
-main()
+if __name__ == "__main__":
+    main()

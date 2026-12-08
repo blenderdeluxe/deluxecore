@@ -17,7 +17,7 @@ struct Light {
 };
 struct Params {
   uvec4 dims;     // w, h, spp, bounces
-  uvec4 counts;   // ntris, nnodes, nlights, seed
+  uvec4 counts;   // ntris, nnodes, nlights, pasada (desde 1)
   vec4 mundo;     // rgb, fuerza
   vec4 camPos;
   vec4 camTarget;
@@ -30,6 +30,7 @@ struct Params {
   vec4 calidad;   // x = luces en el 1er rebote, y = en los demas, z = cada cuantas
                   // pasadas se muestrea el AOV/AO (va al final: moverlo corre
                   // el indice de proc en el host)
+  uvec4 film;     // semilla del render, transparente, muestras anteriores, reservado
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -346,8 +347,9 @@ float rnd(inout uint s) {
 int g_muestra = 0;
 
 vec2 bn(ivec2 px, int canal, int rebote) {
-  ivec2 c = ivec2((px.x + canal * 23 + rebote * 7) & (BLUE - 1),
-                  (px.y + canal * 41 + rebote * 13) & (BLUE - 1));
+  uint scramble = hash_u(params.film.x ^ uint(canal * 131 + rebote * 719));
+  ivec2 c = ivec2((px.x + canal * 23 + rebote * 7 + int(scramble & 63u)) & (BLUE - 1),
+                  (px.y + canal * 41 + rebote * 13 + int((scramble >> 6) & 63u)) & (BLUE - 1));
   uint v = blue_datos[c.y * BLUE + c.x];
   // Cuatro pares de bytes distintos segun el canal: con solo dos pares, los
   // canales 1,2,5,6 leian siempre (B,A) y eso metia correlacion espacial
@@ -358,12 +360,13 @@ vec2 bn(ivec2 px, int canal, int rebote) {
   else if (par == 1) { a = (v >> 16) & 0xFFu; b = (v >> 24) & 0xFFu; }
   else if (par == 2) { a = (v >> 8) & 0xFFu;  b = (v >> 16) & 0xFFu; }
   else               { a = (v >> 24) & 0xFFu; b = v & 0xFFu; }
-  vec2 base = vec2(float(a), float(b)) * (1.0 / 255.0);
+  vec2 base = (vec2(float(a), float(b)) + 0.5) * (1.0 / 256.0);
   // Cranley-Patterson con la secuencia R2 (Roberts): dos irrationales
   // independientes por pasada. La version anterior no era una R2 valida.
   float n = float(g_muestra + 1);
   vec2 r2 = fract(vec2(0.7548776662466927, 0.5698402909980532) * n);
-  return fract(base + r2);
+  vec2 rotacion = vec2(hash_u(scramble), hash_u(scramble ^ 0xa511e9b3u)) * (1.0 / 4294967296.0);
+  return fract(base + r2 + rotacion);
 }
 
 vec3 esfera_dir(float u1, float u2) {
@@ -420,6 +423,7 @@ bool interseccion(int i, vec3 o, vec3 d, inout float t_mejor, out float u_out, o
 }
 
 bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out float u_sal, out float v_sal) {
+  if (params.counts.x == 0u) return false;
   vec3 dd = vec3(abs(d.x) < 1e-20 ? 1e-20 : d.x,
                  abs(d.y) < 1e-20 ? 1e-20 : d.y,
                  abs(d.z) < 1e-20 ? 1e-20 : d.z);
@@ -1329,7 +1333,8 @@ vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, v
   return normalize(Tn * t.x + Bn * t.y + n * t.z);
 }
 
-vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
+vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cobertura) {
+  cobertura = params.film.y != 0u ? 0.0 : 1.0;
   vec3 aporte = vec3(0);
   vec3 peso = vec3(1);
   uint rng = hash_u(uint(px.x) * 1973u + uint(px.y) * 9277u + uint(semilla) * 26699u) | 1u;
@@ -1356,6 +1361,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     if (params.medio.x > 0.0) {
       float t_med = 0.0;
       if (delta_track(o, d, tmax, rng, t_med)) {
+        cobertura = 1.0;
         vec3 x = o + d * t_med;
         // El medio dispersa luz difusa. Tiene que entrar en un pase: el beauty
         // se reconstruye como suma de los cinco y `aporte` se descarta.
@@ -1371,6 +1377,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
     }
 
     if (!hay_geo) {
+      // Ocultar solo el World visto por camara; conserva su iluminacion y reflejos.
+      if (params.film.y != 0u && cobertura == 0.0) break;
       // El cielo es emision: si solo va a `aporte`, main lo descarta al
       // reconstruir el beauty como suma de los cinco pases (salia negro).
       vec3 cielo;
@@ -1411,6 +1419,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, int semilla, inout Pases ps) {
         continue;
       }
     }
+    cobertura = 1.0;
     if (m.norm.x > -0.5) {
       vec2 uvn = tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v;
       n = normal_mapeada(n, int(m.norm.x), uvn, tr.a.xyz, tr.b.xyz, tr.c.xyz,
@@ -1693,8 +1702,8 @@ void main() {
   // Si el pixel ya convergio no se traza: se vuelve a sumar su propia media,
   // que deja el promedio intacto y no obliga a tocar el divisor del host.
   // Se exige un minimo de pasadas porque la varianza de las primeras es ruido.
-  if (params.calidad.w > 0.0 && params.calidad.w < 1.0) {
-    float n_prev = float(params.counts.w - 1u) * float(params.dims.z);
+  if (params.film.y == 0u && params.calidad.w > 0.0 && params.calidad.w < 1.0) {
+    float n_prev = float(params.film.z);
     if (n_prev >= 32.0) {
       int ii = px.y * int(params.dims.x) + px.x;
       vec4 acc = salida[ii];
@@ -1710,13 +1719,12 @@ void main() {
         // sube 1 por PASADA (no por muestra), asi que se replica una pasada.
         for (int k = 0; k < 5; k++) {
           vec4 pk = pases_salida[ii * 5 + k];
-          pases_salida[ii * 5 + k] = pk + vec4(pk.rgb / max(1.0, pk.w), 1.0);
+          pases_salida[ii * 5 + k] = pk + vec4(pk.rgb * pp / n_prev, k == 4 ? pp : 1.0);
         }
         return;
       }
     }
   }
-  uint semilla_base = params.counts.w;
   float apertura = params.cam2.x;
   float foco = max(0.05, params.cam2.y);
 
@@ -1725,9 +1733,10 @@ void main() {
   // por_pasada muestras metia un factor por_pasada^2 y la varianza que veia el
   // denoiser era 3*media^2 + sigma^2, o sea ~1.7 constante en toda la imagen.
   float sum_lum2 = 0.0;
+  float sum_cobertura = 0.0;
   for (int s = 0; s < int(params.dims.z); s++) {
-    g_muestra = int(params.counts.w - 1u) * int(params.dims.z) + s;
-    vec2 j = jitter_pixel(bn(px, 0, s));
+    g_muestra = int(params.film.z) + s;
+    vec2 j = jitter_pixel(bn(px, 0, 0));
     vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
     float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
     float sy = (1.0 - 2.0 * uv.y) * mitad;
@@ -1736,13 +1745,15 @@ void main() {
     // de foco. Con apertura 0 queda la pinhole de siempre.
     vec3 origen = params.camPos.xyz;
     if (apertura > 1e-6) {
-      vec2 disco = sample_disk(bn(px, 6, s)) * apertura;
+      vec2 disco = sample_disk(bn(px, 6, 0)) * apertura;
       origen += rt * disco.x + up * disco.y;
       vec3 objetivo = params.camPos.xyz + dir * (foco / max(0.05, dot(dir, fw)));
       dir = normalize(objetivo - origen);
     }
     Pases antes = pases_px;
-    color += traza(origen, dir, px, int(semilla_base) + s * 7919, pases_px);
+    float cobertura;
+    color += traza(origen, dir, px, hash_u(params.film.x ^ uint(g_muestra)), pases_px, cobertura);
+    sum_cobertura += cobertura;
     // Clamp de fireflies POR MUESTRA: si se aplica a la suma de las 4 muestras
     // del dispatch, el brillo depende de BTR_POR_PASADA (medido: 4x con pp=4).
     Pases d;
@@ -1796,15 +1807,15 @@ void main() {
   }
   // El componente w acumula la luminancia al cuadrado: con eso el host estima la
   // varianza real por pixel (mean(L^2) - mean(L)^2) y el denoiser filtra mas
-  // donde hay mas ruido y menos donde la imagen ya esta limpia. El alpha del EXR
-  // sale de la normal, no de aca, asi que ese canal estaba libre.
+  // donde hay mas ruido y menos donde la imagen ya esta limpia.
+  // La cobertura se acumula por muestra en el cuarto canal del pase de emision.
   salida[i] += vec4(color, sum_lum2);
   // El mismo factor de clamp que el beauty: si no, los pases no suman igual.
   pases_salida[i * 5 + 0] += vec4(pases_px.dif_dir * esc, 1.0);
   pases_salida[i * 5 + 1] += vec4(pases_px.dif_ind * esc, 1.0);
   pases_salida[i * 5 + 2] += vec4(pases_px.esp_dir * esc, 1.0);
   pases_salida[i * 5 + 3] += vec4(pases_px.esp_ind * esc, 1.0);
-  pases_salida[i * 5 + 4] += vec4(pases_px.emi * esc, 1.0);
+  pases_salida[i * 5 + 4] += vec4(pases_px.emi * esc, sum_cobertura);
 
   // AOV y AO por pasadas: antes el AO eran 12 rayos fijos en la pasada 1 y se
   // quedaba ahi aunque renderizaras 512 spp. Ahora entra un rayo de AO cada

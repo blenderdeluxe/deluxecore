@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include <OpenEXR/ImfFrameBuffer.h>
 #include <OpenEXR/ImfHeader.h>
 #include <OpenEXR/ImfOutputFile.h>
+#include <OpenEXR/ImfStringAttribute.h>
 #include <Imath/half.h>
 
 #include "png.h"
@@ -90,6 +92,8 @@ struct Camera {
 
 struct Scene {
   int w = 800, h = 600, spp = 64, bounces = 8;
+  uint32_t frame = 1;
+  bool transparent = false;
   Camera cam;
   Camera cam_prev;      // para motion vector (frame anterior)
   Vec3 world{0.05f, 0.05f, 0.06f};
@@ -109,14 +113,20 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'C') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTRB=11): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRC=12): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
   if (std::fread(cab, 4, 4, f) != 4) { std::fclose(f); error = "cabecera corta"; return false; }
   s.w = (int)cab[0]; s.h = (int)cab[1]; s.spp = (int)cab[2]; s.bounces = (int)cab[3];
+  if (magic[3] >= 'C') {
+    uint32_t film[2];
+    if (std::fread(film, 4, 2, f) != 2) { std::fclose(f); error = "film corto"; return false; }
+    s.frame = film[0];
+    s.transparent = (film[1] & 1u) != 0;
+  }
   float cam[10];
   if (std::fread(cam, 4, 10, f) != 10) { std::fclose(f); error = "camara corta"; return false; }
   s.cam.pos = Vec3(cam[0], cam[1], cam[2]);
@@ -1759,9 +1769,20 @@ static void denoise_atrous(std::vector<float> &c, const std::vector<float> &alb,
 
 
 static std::string g_ruta_exr;   // seteada en main, usada al final del render
+static uint32_t g_seed;
+
+static uint32_t semilla_render(uint32_t frame) {
+  // Entropia por invocacion + reloj + frame. Nunca una semilla fija de produccion.
+  uint64_t t = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  std::random_device rd;
+  std::seed_seq seq{rd(), rd(), (uint32_t)t, (uint32_t)(t >> 32), frame};
+  uint32_t seed;
+  seq.generate(&seed, &seed + 1);
+  return seed;
+}
 
 // EXR multilayer para composicion: beauty (crudo, sin denoise), beauty_denoised
-// (el que alimenta el PNG), los 5 pases, albedo, normal, position, ao, depth,
+// (antes de efectos artisticos), los 5 pases, albedo, normal, position, ao, depth,
 // alpha y motion. Va en HDR lineal, antes de la exposicion y del tonemap.
 static bool escribir_exr(const char *ruta, int w, int h,
                          const std::vector<float> &beauty,
@@ -1775,11 +1796,11 @@ static bool escribir_exr(const char *ruta, int w, int h,
   using namespace Imath;
   try {
     const size_t n = (size_t)w * h;
-    std::vector<half> ha(n * 3), hn(n * 3), hp(n * 3), hz(n), hal(n), hao(n);
+    std::vector<half> ha(n * 3), hn(n * 3), hp(n * 3), hz(n), hao(n);
+    std::vector<float> hal(n);
     // beauty y los 5 pases en FLOAT: half no alcanza para que la suma cuadre
     // beauty = crudo (sin denoise, la suma exacta de los 5 pases)
-    // beauty_denoised = el mismo HDR ya con denoise/causticas/bloom aplicados,
-    // el que alimenta el PNG (sin exposicion ni tonemap).
+    // beauty_denoised = solo denoise, antes de causticas/bloom/exposicion/tonemap.
     std::vector<float> hb(n * 3), hbd(n * 3), hpd(n * 3), hpi(n * 3), hsd(n * 3), hsi(n * 3), hem(n * 3);
     for (size_t i = 0; i < n; i++) {
       hb[i * 3 + 0] = beauty[i * 4 + 0];
@@ -1798,7 +1819,7 @@ static bool escribir_exr(const char *ruta, int w, int h,
       hp[i * 3 + 1] = half(pos[i * 4 + 1]);
       hp[i * 3 + 2] = half(pos[i * 4 + 2]);
       hz[i] = half(nor[i * 4 + 3]);
-      hal[i] = half(nor[i * 4 + 3] > 0.0f ? 1.0f : 0.0f);
+      hal[i] = beauty[i * 4 + 3];
       hao[i] = half(alb[i * 4 + 3]);
       hpd[i * 3 + 0] = pases[(i * 5 + 0) * 4 + 0];
       hpd[i * 3 + 1] = pases[(i * 5 + 0) * 4 + 1];
@@ -1819,6 +1840,8 @@ static bool escribir_exr(const char *ruta, int w, int h,
 
     Header hd(w, h);
     hd.compression() = ZIP_COMPRESSION;
+    hd.insert("blendtrace:seed", StringAttribute(std::to_string(g_seed)));
+    hd.insert("blendtrace:color_space", StringAttribute("scene-linear Rec.709; premultiplied alpha"));
     const char *canales[] = {"beauty.R", "beauty.G", "beauty.B",
                              "beauty_denoised.R", "beauty_denoised.G", "beauty_denoised.B",
                              "albedo.R", "albedo.G", "albedo.B",
@@ -1860,7 +1883,8 @@ static bool escribir_exr(const char *ruta, int w, int h,
     fb.insert("position.Z", Slice(HALF, (char *)(hp.data() + 2), px * 3, fila3));
     fb.insert("ao.R", Slice(HALF, (char *)hao.data(), px, sizeof(half) * w));
     fb.insert("depth.Z", Slice(HALF, (char *)hz.data(), px, sizeof(half) * w));
-    fb.insert("alpha.A", Slice(HALF, (char *)hal.data(), px, sizeof(half) * w));
+    hd.channels().insert("alpha.A", Channel(FLOAT));
+    fb.insert("alpha.A", Slice(FLOAT, (char *)hal.data(), sizeof(float), sizeof(float) * w));
     std::vector<half> hmx(n), hmy(n);
     for (size_t i = 0; i < n; i++) {
       hmx[i] = half(motion[i * 2 + 0]);
@@ -1884,6 +1908,33 @@ static bool escribir_exr(const char *ruta, int w, int h,
     fb.insert("emission.G", Slice(FLOAT, (char *)(hem.data() + 1), sizeof(float) * 3, sizeof(float) * 3 * w));
     fb.insert("emission.B", Slice(FLOAT, (char *)(hem.data() + 2), sizeof(float) * 3, sizeof(float) * 3 * w));
 
+    // RGBA principal para lectores comunes y alpha en las dos imagenes HDR.
+    for (int k = 0; k < 3; k++) {
+      std::string ch(1, "RGB"[k]);
+      hd.channels().insert(ch, Channel(FLOAT));
+      fb.insert(ch, fb[std::string("beauty_denoised.") + ch]);
+    }
+    for (const char *ch : {"A", "beauty.A", "beauty_denoised.A"}) {
+      hd.channels().insert(ch, Channel(FLOAT));
+      fb.insert(ch, fb["alpha.A"]);
+    }
+    // Blender reconoce layer.pass.channel. Los aliases no alteran el HDR.
+    if (const char *layer = std::getenv("BTR_BLENDER_LAYER")) {
+      hd.insert("BlenderMultiChannel", StringAttribute("Blender V2.43"));
+      const char *source[] = {"beauty_denoised", "beauty", "beauty_denoised", "diffuse_direct",
+        "diffuse_indirect", "specular_direct", "specular_indirect", "emission", "albedo", "normal", "depth", "ao"};
+      const char *dest[] = {"Combined", "Noisy Image", "Denoised Image", "DiffDir", "DiffInd",
+        "GlossDir", "GlossInd", "Emit", "DiffCol", "Normal", "Depth", "AO"};
+      const char *channels[] = {"RGBA", "RGBA", "RGBA", "RGB", "RGB", "RGB", "RGB", "RGB", "RGB", "XYZ", "Z", "R"};
+      for (int p = 0; p < 12; p++) {
+        for (const char *c = channels[p]; *c; c++) {
+          std::string from = std::string(source[p]) + "." + *c;
+          std::string to = std::string(layer) + "." + dest[p] + "." + *c;
+          hd.channels().insert(to, *hd.channels().findChannel(from));
+          fb.insert(to, fb[from]);
+        }
+      }
+    }
     OutputFile salida(ruta, hd);
     salida.setFrameBuffer(fb);
     salida.writePixels(h);
@@ -1964,6 +2015,11 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   int w = aw > 0 ? aw : s.w;
   int h = ah > 0 ? ah : s.h;
   int muestras = spp > 0 ? spp : s.spp;
+  if (w <= 0 || h <= 0 || muestras <= 0) {
+    std::fprintf(stderr, "Resolucion y muestras deben ser positivas.\n");
+    return false;
+  }
+  if (s.mats.empty()) s.mats.emplace_back();
 
   std::printf("BlendTrace Vulkan | %dx%d | %d spp | %zu tris | %zu luces\n",
               w, h, muestras, s.tris.size(), s.lights.size());
@@ -2230,7 +2286,7 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   {
     uint32_t *p = (uint32_t *)b_params.map;
     p[0] = (uint32_t)w; p[1] = (uint32_t)h; p[2] = (uint32_t)muestras;
-    p[3] = (uint32_t)(std::getenv("BTR_BOUNCES") ? std::atoi(std::getenv("BTR_BOUNCES")) : 8);
+    p[3] = (uint32_t)std::max(1, std::getenv("BTR_BOUNCES") ? std::atoi(std::getenv("BTR_BOUNCES")) : s.bounces);
     p[4] = (uint32_t)NT; p[5] = (uint32_t)NN; p[6] = (uint32_t)NL; p[7] = 1;
     float *f = (float *)b_params.map;
     f[8] = s.world.x; f[9] = s.world.y; f[10] = s.world.z; f[11] = s.world_pow;
@@ -2287,6 +2343,9 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     f[2345] = std::getenv("BTR_K2") ? (float)std::atof(std::getenv("BTR_K2")) : 2.0f;
     // cada cuantas pasadas se muestrea el AOV/AO (1 = todas)
     f[2346] = std::getenv("BTR_AOV_INTERVALO") ? (float)std::atof(std::getenv("BTR_AOV_INTERVALO")) : 4.0f;
+    p[2348] = g_seed;
+    p[2349] = s.transparent ? 1u : 0u;
+    p[2350] = 0;
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
@@ -2571,6 +2630,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
 
   for (uint32_t k = 0; k < pasadas; k++) {
     pp[7] = k + 1;
+    pp[2] = (uint32_t)std::min(por_pasada, muestras - (int)k * por_pasada);
+    pp[2350] = k * (uint32_t)por_pasada;
     VkCommandBufferAllocateInfo cbai2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai2.commandPool = c.pool;
     cbai2.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -2605,11 +2666,6 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<float> hdr((size_t)w * h * 4);
   std::memcpy(hdr.data(), b_out.map, hdr.size() * sizeof(float));
   float inv = 1.0f / (float)muestras;
-  // El shader acumula `por_pasada` muestras por pasada, asi que el total real
-  // es pasadas*por_pasada. Con muestras no multiplo (10 spp, por_pasada=4 ->
-  // 12 reales) dividir por `muestras` sobreexponia: 12/10 = +20%.
-  if ((uint32_t)muestras != pasadas * (uint32_t)por_pasada)
-    inv = 1.0f / (float)(pasadas * (uint32_t)por_pasada);
   for (auto &v : hdr) v *= inv;
   std::vector<float> hdr_crudo = hdr;   // sin denoise: es lo que va al EXR
   // Varianza real por pixel: el shader acumula L y L^2 en el mismo vec4, asi que
@@ -2696,6 +2752,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<float> aov_pases((size_t)w * h * 5 * 4);
   std::memcpy(aov_pases.data(), b_pases.map, aov_pases.size() * sizeof(float));
   for (auto &v : aov_pases) v *= inv;   // mismo promedio que el beauty
+  // El cuarto canal de salida era L^2. Ya se calculo la varianza: reemplazar
+  // por cobertura real, independiente del intervalo de los AOV y del denoiser.
+  for (size_t i = 0; i < (size_t)w * h; i++)
+    hdr_crudo[i * 4 + 3] = hdr[i * 4 + 3] = std::clamp(aov_pases[i * 20 + 19], 0.0f, 1.0f);
   {
     const char *dn = std::getenv("BTR_DENOISE");
     if (!dn || std::atoi(dn) != 0) {
@@ -2792,6 +2852,61 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                   cpu ? " (forzado por BTR_DENOISE_CPU)" : (okd ? "" : " (fallback)"));
     }
   }
+  for (size_t i = 0; i < (size_t)w * h; i++) {
+    hdr[i * 4 + 3] = hdr_crudo[i * 4 + 3];
+    if (hdr[i * 4 + 3] == 0.0f)
+      for (int k = 0; k < 3; k++) hdr[i * 4 + k] = 0.0f;
+  }
+  const std::vector<float> hdr_denoised = hdr; // antes de efectos artisticos
+  // Motion vector de camara: se proyecta la posicion world con la camara actual
+  // y con la del frame anterior. En un render estatico el delta es cero.
+  std::vector<float> motion((size_t)w * h * 2, 0.0f);
+  {
+    auto proyectar = [](const Camera &c, const Vec3 &p, int w, int h, float &u, float &v) {
+      Vec3 fw{c.target.x - c.pos.x, c.target.y - c.pos.y, c.target.z - c.pos.z};
+      float lf = std::sqrt(fw.x * fw.x + fw.y * fw.y + fw.z * fw.z);
+      if (lf < 1e-8f) return false;
+      fw.x /= lf; fw.y /= lf; fw.z /= lf;
+      Vec3 rt{fw.y * c.up.z - fw.z * c.up.y, fw.z * c.up.x - fw.x * c.up.z,
+              fw.x * c.up.y - fw.y * c.up.x};
+      float lr = std::sqrt(rt.x * rt.x + rt.y * rt.y + rt.z * rt.z);
+      if (lr < 1e-8f) return false;
+      rt.x /= lr; rt.y /= lr; rt.z /= lr;
+      Vec3 up2{rt.y * fw.z - rt.z * fw.y, rt.z * fw.x - rt.x * fw.z,
+               rt.x * fw.y - rt.y * fw.x};
+      Vec3 d{p.x - c.pos.x, p.y - c.pos.y, p.z - c.pos.z};
+      float z = d.x * fw.x + d.y * fw.y + d.z * fw.z;
+      if (z <= 1e-6f) return false;
+      float th = std::tan(c.fov * 0.5f);
+      float asp = (float)w / (float)h;
+      float x = (d.x * rt.x + d.y * rt.y + d.z * rt.z) / (z * th * asp);
+      float y = (d.x * up2.x + d.y * up2.y + d.z * up2.z) / (z * th);
+      u = x * 0.5f + 0.5f;
+      v = 1.0f - (y * 0.5f + 0.5f);
+      return true;
+    };
+    int movidos = 0;
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      float uc, vc, up_, vp;
+      Vec3 p{aov_pos[i * 4], aov_pos[i * 4 + 1], aov_pos[i * 4 + 2]};
+      if (aov_pos[i * 4 + 3] <= 0.0f) continue;
+      if (!proyectar(s.cam, p, w, h, uc, vc)) continue;
+      if (!proyectar(s.cam_prev, p, w, h, up_, vp)) continue;
+      motion[i * 2 + 0] = (uc - up_) * (float)w;
+      motion[i * 2 + 1] = (vc - vp) * (float)h;
+      if (std::fabs(motion[i * 2 + 0]) + std::fabs(motion[i * 2 + 1]) > 0.01f) movidos++;
+    }
+    std::printf("Motion: %d pixeles con desplazamiento\n", movidos);
+  }
+
+  if (!g_ruta_exr.empty()) {
+    // Las dos imagenes son scene-linear antes de cualquier efecto artistico.
+    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, hdr_denoised,
+                            aov_alb, aov_nor, aov_pos, aov_pases, motion);
+    std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
+    if (!okx) return false;
+  }
+  if (fs::path(salida).extension() == ".exr") return true;
   {
     int nf = std::getenv("BTR_CAUSTICS") ? std::atoi(std::getenv("BTR_CAUSTICS")) : 0;
     if (nf > 0) {
@@ -2849,60 +2964,74 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       aplicar_bloom(hdr, w, h, bloom, umb / std::max(0.005f, expo), rad);
     }
   }
-  // Motion vector de camara: se proyecta la posicion world con la camara actual
-  // y con la del frame anterior. En un render estatico el delta es cero.
-  std::vector<float> motion((size_t)w * h * 2, 0.0f);
-  {
-    auto proyectar = [](const Camera &c, const Vec3 &p, int w, int h, float &u, float &v) {
-      Vec3 fw{c.target.x - c.pos.x, c.target.y - c.pos.y, c.target.z - c.pos.z};
-      float lf = std::sqrt(fw.x * fw.x + fw.y * fw.y + fw.z * fw.z);
-      if (lf < 1e-8f) return false;
-      fw.x /= lf; fw.y /= lf; fw.z /= lf;
-      Vec3 rt{fw.y * c.up.z - fw.z * c.up.y, fw.z * c.up.x - fw.x * c.up.z,
-              fw.x * c.up.y - fw.y * c.up.x};
-      float lr = std::sqrt(rt.x * rt.x + rt.y * rt.y + rt.z * rt.z);
-      if (lr < 1e-8f) return false;
-      rt.x /= lr; rt.y /= lr; rt.z /= lr;
-      Vec3 up2{rt.y * fw.z - rt.z * fw.y, rt.z * fw.x - rt.x * fw.z,
-               rt.x * fw.y - rt.y * fw.x};
-      Vec3 d{p.x - c.pos.x, p.y - c.pos.y, p.z - c.pos.z};
-      float z = d.x * fw.x + d.y * fw.y + d.z * fw.z;
-      if (z <= 1e-6f) return false;
-      float th = std::tan(c.fov * 0.5f);
-      float asp = (float)w / (float)h;
-      float x = (d.x * rt.x + d.y * rt.y + d.z * rt.z) / (z * th * asp);
-      float y = (d.x * up2.x + d.y * up2.y + d.z * up2.z) / (z * th);
-      u = x * 0.5f + 0.5f;
-      v = 1.0f - (y * 0.5f + 0.5f);
-      return true;
-    };
-    int movidos = 0;
-    for (size_t i = 0; i < (size_t)w * h; i++) {
-      float uc, vc, up_, vp;
-      Vec3 p{aov_pos[i * 4], aov_pos[i * 4 + 1], aov_pos[i * 4 + 2]};
-      if (aov_pos[i * 4 + 3] <= 0.0f) continue;
-      if (!proyectar(s.cam, p, w, h, uc, vc)) continue;
-      if (!proyectar(s.cam_prev, p, w, h, up_, vp)) continue;
-      motion[i * 2 + 0] = (uc - up_) * (float)w;
-      motion[i * 2 + 1] = (vc - vp) * (float)h;
-      if (std::fabs(motion[i * 2 + 0]) + std::fabs(motion[i * 2 + 1]) > 0.01f) movidos++;
-    }
-    std::printf("Motion: %d pixeles con desplazamiento\n", movidos);
-  }
-
-  if (!g_ruta_exr.empty()) {
-    // hdr ya lleva denoise + causticas + bloom; hdr_crudo es la suma exacta de
-    // los pases. Los dos van al EXR para poder comparar ruido vs denoise.
-    bool okx = escribir_exr(g_ruta_exr.c_str(), w, h, hdr_crudo, hdr,
-                            aov_alb, aov_nor, aov_pos, aov_pases, motion);
-    std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
-  }
   std::vector<uint8_t> pix;
   float forzada = std::getenv("BTR_EXPOSURE") ? (float)std::atof(std::getenv("BTR_EXPOSURE")) : 0.0f;
-  tonemap_a_bytes(hdr, w, h, 4, forzada, pix);
+  float expo_png = 0.0f;
+  // PNG guarda alpha recto: desasociar ANTES de la curva no lineal.
+  if (s.transparent) for (size_t i = 0; i < (size_t)w * h; i++) {
+    float a = hdr_crudo[i * 4 + 3];
+    for (int k = 0; k < 3; k++) hdr[i * 4 + k] = a > 0.0f ? hdr[i * 4 + k] / a : 0.0f;
+  }
+  tonemap_a_bytes(hdr, w, h, 4, forzada, pix, &expo_png);
+  if (s.transparent) {
+    std::vector<uint8_t> rgba((size_t)w * h * 4);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      for (int k = 0; k < 3; k++) rgba[i * 4 + k] = pix[i * 3 + k];
+      rgba[i * 4 + 3] = (uint8_t)std::lround(hdr_crudo[i * 4 + 3] * 255.0f);
+    }
+    pix.swap(rgba);
+  }
   crc32_init();
-  bool ok = escribir_png(salida, w, h, pix);
+  bool ok = escribir_png(salida, w, h, pix, s.transparent ? 4 : 3);
   std::printf(ok ? "Listo: %s\n" : "ERROR al escribir %s\n", salida);
+
+  // Segundo PNG SIN denoise: BTR_PNG_CRUDO=<ruta> (o =1 -> <salida>_crudo.png).
+  // Se revela con la MISMA exposicion que el PNG final, asi la unica diferencia
+  // entre las dos imagenes es el denoiser (+ bloom y causticas, que solo lleva
+  // la final). No cuesta un segundo render: hdr_crudo ya se guarda para el EXR.
+  const char *crudo_env = std::getenv("BTR_PNG_CRUDO");
+  if (crudo_env && *crudo_env) {
+    std::string ruta_crudo = crudo_env;
+    if (ruta_crudo == "1") {
+      ruta_crudo = salida;
+      size_t punto = ruta_crudo.rfind(".png");
+      if (punto != std::string::npos) ruta_crudo = ruta_crudo.substr(0, punto);
+      ruta_crudo += "_crudo.png";
+    }
+    std::vector<float> crudo = hdr_crudo;
+    if (s.transparent) for (size_t i = 0; i < (size_t)w * h; i++) {
+      float a = crudo[i * 4 + 3];
+      for (int k = 0; k < 3; k++) crudo[i * 4 + k] = a > 0.0f ? crudo[i * 4 + k] / a : 0.0f;
+    }
+    std::vector<uint8_t> pix_crudo;
+    tonemap_a_bytes(crudo, w, h, 4, expo_png, pix_crudo);
+    bool okc = escribir_png(ruta_crudo.c_str(), w, h, pix_crudo, 3);
+    std::printf(okc ? "Sin denoise: %s\n" : "ERROR al escribir %s\n", ruta_crudo.c_str());
+  }
+
+  // Pase de emision solo: BTR_PNG_EMISION=<ruta> (o =1 -> <salida>_emision.png).
+  // El bloom definitivo se hace en post, asi que hace falta sacar SOLO lo que
+  // emite (mallas emisivas) y difuminarlo aparte. El pase del EXR
+  // (emission.R/G/B, FLOAT) es el bueno para post; este PNG es la vista previa.
+  const char *emi_env = std::getenv("BTR_PNG_EMISION");
+  if (emi_env && *emi_env) {
+    std::string ruta_emi = emi_env;
+    if (ruta_emi == "1") {
+      ruta_emi = salida;
+      size_t punto = ruta_emi.rfind(".png");
+      if (punto != std::string::npos) ruta_emi = ruta_emi.substr(0, punto);
+      ruta_emi += "_emision.png";
+    }
+    std::vector<float> solo_emision((size_t)w * h * 4, 0.0f);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+      for (int k = 0; k < 3; k++) solo_emision[i * 4 + k] = aov_pases[i * 20 + 16 + k];
+      solo_emision[i * 4 + 3] = 1.0f;
+    }
+    std::vector<uint8_t> pix_emi;
+    tonemap_a_bytes(solo_emision, w, h, 4, expo_png, pix_emi);
+    bool oke = escribir_png(ruta_emi.c_str(), w, h, pix_emi, 3);
+    std::printf(oke ? "Pase emision: %s\n" : "ERROR al escribir %s\n", ruta_emi.c_str());
+  }
   return ok;
 }
 
@@ -2953,6 +3082,12 @@ int main(int argc, char **argv) {
   int aw = argc > 4 ? std::atoi(argv[4]) : 0;
   int ah = argc > 5 ? std::atoi(argv[5]) : 0;
   std::string ruta_exr = argc > 6 ? argv[6] : "";
+  std::string output_ext = fs::path(salida).extension().string();
+  if (output_ext == ".exr") ruta_exr = salida;
+  else if (output_ext != ".png") {
+    std::fprintf(stderr, "Salida nativa: .png o .exr. Para JPEG usa el complemento de Blender.\n");
+    return 2;
+  }
   if (ruta_exr.empty() && std::getenv("BTR_EXR")) {
     ruta_exr = salida;
     size_t punto = ruta_exr.find_last_of('.');
@@ -2988,5 +3123,7 @@ int main(int argc, char **argv) {
     std::printf("ERROR: %s (%s)\n", err.c_str(), btr.c_str());
     return 2;
   }
+  g_seed = semilla_render(s.frame);
+  std::printf("Semilla: %u (frame %u)\n", g_seed, s.frame);
   return render_vulkan(s, salida, spp, aw, ah) ? 0 : 3;
 }

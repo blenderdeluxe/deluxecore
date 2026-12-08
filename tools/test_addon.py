@@ -5,7 +5,7 @@ import sys
 
 import bpy
 
-RUTA = "/home/diego/Proyectos/blendtrace/tools/blendtrace_addon.py"
+RUTA = os.path.join(os.path.dirname(__file__), "blendtrace_addon.py")
 spec = importlib.util.spec_from_file_location("blendtrace_addon", RUTA)
 mod = importlib.util.module_from_spec(spec)
 sys.modules["blendtrace_addon"] = mod

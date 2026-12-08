@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Renderiza una escena de Blender con BlendTrace (Vulkan, GPU NVIDIA).
+# Renderiza una escena de Blender con BlendTrace (Vulkan).
 # uso: ./render.sh escena.blend [salida.png] [spp] [ancho] [alto] [salida.exr]
 #      BTR_EXR=1 ./render.sh ... escribe tambien <salida>.exr con los pases
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 # Blender: variable BLENDER, o el primero que aparezca (el mas nuevo si hay varios)
+if [ -z "${BLENDER:-}" ]; then
+  BLENDER="$(command -v blender || true)"
+fi
 if [ -z "${BLENDER:-}" ]; then
   # "|| true" adentro: con pipefail el ls que no encuentra /usr/bin/blender
   # devuelve 2 y con set -e el script moria antes de imprimir la ayuda
@@ -26,17 +29,18 @@ fi
 ENTRADA="$1"
 BASE="$(basename "${ENTRADA%.*}")"
 SALIDA="${2:-$HOME/$BASE.png}"
-SPP="${3:-128}"
-W="${4:-1280}"
-H="${5:-720}"
-BTR="${TMPDIR:-/tmp}/blendtrace_$BASE.btr"
+SPP="${3:-0}"
+W="${4:-0}"
+H="${5:-0}"
+TRABAJO="$(mktemp -d "${TMPDIR:-/tmp}/blendtrace.XXXXXXXX")"
+trap 'rm -rf -- "$TRABAJO"' EXIT
+BTR="$TRABAJO/escena.btr"
 EXR="${6:-}"
 
 echo "== exportando $ENTRADA"
-"$BLENDER" -b "$ENTRADA" --python "$DIR/tools/exportar_btr.py" -- "$BTR" 2>&1 \
-  | grep -E "^BTR:|procedural|horneado" || true
+"$BLENDER" -b "$ENTRADA" --python-exit-code 1 --python "$DIR/tools/exportar_btr.py" -- "$BTR" "$SPP"
 
-echo "== renderizando $SPP spp a ${W}x${H}"
+echo "== renderizando (0 conserva el archivo): $SPP spp a ${W}x${H}"
 time "$DIR/blendtrace_vk" "$BTR" "$SALIDA" "$SPP" "$W" "$H" ${EXR:+"$EXR"}
 
 echo "== listo: $SALIDA"

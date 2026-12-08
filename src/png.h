@@ -1,5 +1,6 @@
 // Escritura PNG sin dependencias (zlib con bloques sin comprimir) y tonemap.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -39,7 +40,11 @@ static void png_chunk(FILE *f, const char *tipo, const std::vector<uint8_t> &dat
   std::fwrite(buf, 1, 4, f);
 }
 
-static bool escribir_png(const char *ruta, int w, int h, const std::vector<uint8_t> &rgb) {
+static bool escribir_png(const char *ruta, int w, int h, const std::vector<uint8_t> &rgb,
+                         int canales = 3) {
+  if (w <= 0 || h <= 0 || (canales != 3 && canales != 4) ||
+      rgb.size() != (size_t)w * h * canales) return false;
+  crc32_init();
   FILE *f = std::fopen(ruta, "wb");
   if (!f) return false;
   static const uint8_t firma[8] = {137, 80, 78, 71, 13, 10, 26, 10};
@@ -47,14 +52,14 @@ static bool escribir_png(const char *ruta, int w, int h, const std::vector<uint8
   std::vector<uint8_t> ihdr(13);
   ihdr[0] = (uint8_t)(w >> 24); ihdr[1] = (uint8_t)(w >> 16); ihdr[2] = (uint8_t)(w >> 8); ihdr[3] = (uint8_t)w;
   ihdr[4] = (uint8_t)(h >> 24); ihdr[5] = (uint8_t)(h >> 16); ihdr[6] = (uint8_t)(h >> 8); ihdr[7] = (uint8_t)h;
-  ihdr[8] = 8; ihdr[9] = 2;
+  ihdr[8] = 8; ihdr[9] = canales == 4 ? 6 : 2;
   png_chunk(f, "IHDR", ihdr);
 
   std::vector<uint8_t> crudo;
-  crudo.reserve((size_t)h * (1 + (size_t)w * 3));
+  crudo.reserve((size_t)h * (1 + (size_t)w * canales));
   for (int y = 0; y < h; y++) {
     crudo.push_back(0);
-    crudo.insert(crudo.end(), rgb.begin() + (size_t)y * w * 3, rgb.begin() + (size_t)(y + 1) * w * 3);
+    crudo.insert(crudo.end(), rgb.begin() + (size_t)y * w * canales, rgb.begin() + (size_t)(y + 1) * w * canales);
   }
 
   std::vector<uint8_t> z;
@@ -77,8 +82,8 @@ static bool escribir_png(const char *ruta, int w, int h, const std::vector<uint8
   z.push_back((uint8_t)(adler >> 8));  z.push_back((uint8_t)adler);
   png_chunk(f, "IDAT", z);
   png_chunk(f, "IEND", std::vector<uint8_t>());
-  std::fclose(f);
-  return true;
+  bool ok = !std::ferror(f);
+  return std::fclose(f) == 0 && ok;
 }
 
 static inline uint8_t a_srgb(float x) {
@@ -135,23 +140,32 @@ static inline void agx_tonemap(float &r, float &g, float &b) {
 // exposicion 'Log' de Blender). Con media aritmetica, un solo emisor muy
 // brillante infla el promedio y subexpone toda la habitacion.
 static inline float media_log_luminancia(const std::vector<float> &hdr, size_t n, int canales) {
-  double suma = 0.0;
+  double suma = 0.0, peso = 0.0;
   for (size_t i = 0; i < n; i++) {
+    float a = canales == 4 ? std::clamp(hdr[i * canales + 3], 0.0f, 1.0f) : 1.0f;
     float L = 0.2126f * hdr[i * canales] + 0.7152f * hdr[i * canales + 1] +
               0.0722f * hdr[i * canales + 2];
-    suma += std::log((double)std::max(1e-4f, L));
+    suma += a * std::log((double)std::max(1e-4f, L));
+    peso += a;
   }
-  return (float)std::exp(suma / (double)(n ? n : 1));
+  return (float)std::exp(suma / (peso > 0.0 ? peso : 1.0));
 }
 
 // Convierte un buffer lineal RGB float a bytes sRGB con autoexposicion.
+// expo_out (opcional) devuelve la exposicion usada: sirve para revelar un
+// segundo buffer (p. ej. el crudo sin denoise) con EXACTAMENTE la misma
+// exposicion y que la comparacion A/B no dependa del autoexposure.
 static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int canales,
-                            float exposicion_forzada, std::vector<uint8_t> &pix) {
+                            float exposicion_forzada, std::vector<uint8_t> &pix,
+                            float *expo_out = nullptr) {
   size_t n = (size_t)w * h;
-  double suma = 0.0;
-  for (size_t i = 0; i < n; i++)
-    suma += 0.2126 * hdr[i * canales] + 0.7152 * hdr[i * canales + 1] + 0.0722 * hdr[i * canales + 2];
-  float media = (float)(suma / (double)(n ? n : 1));
+  double suma = 0.0, peso = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    float a = canales == 4 ? std::clamp(hdr[i * canales + 3], 0.0f, 1.0f) : 1.0f;
+    suma += a * (0.2126 * hdr[i * canales] + 0.7152 * hdr[i * canales + 1] + 0.0722 * hdr[i * canales + 2]);
+    peso += a;
+  }
+  float media = (float)(suma / (peso > 0.0 ? peso : 1.0));
   // BTR_EXPO_MODO=media vuelve a la media aritmetica de antes.
   const char *modo_exp = std::getenv("BTR_EXPO_MODO");
   bool expo_log = !(modo_exp && std::string(modo_exp) == "media");
@@ -161,6 +175,7 @@ static void tonemap_a_bytes(const std::vector<float> &hdr, int w, int h, int can
                                       : (base > 1e-6f ? 0.18f / base : 1.0f);
   if (expo < 0.005f) expo = 0.005f;
   if (expo > 8.0f) expo = 8.0f;
+  if (expo_out) *expo_out = expo;
   std::printf("Exposicion aplicada: %.4f (media lineal %.4f, media log %.4f, %s)\n", expo,
               media, media_log, expo_log ? "log" : "aritmetica");
 

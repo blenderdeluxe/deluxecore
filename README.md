@@ -8,6 +8,61 @@ El objetivo del proyecto es entender y controlar el pipeline completo —formato
 escena, BVH, BSDF, muestreo, denoise y salida—, no ganarle a Cycles. Las
 comparaciones que aparecen acá están medidas, no estimadas.
 
+## Integración con Blender y salida HDR
+
+Instala `tools/blendtrace_addon.py` y configura las rutas al binario Vulkan y a
+`tools/exportar_btr.py` en sus preferencias. Selecciona **BlendTrace** como motor.
+El panel de render permite ajustar muestras, denoise y **Film Transparent**.
+
+El complemento entrega **pases lineales float**, no un PNG ya tonemapeado.
+Blender aplica su gestión de color al guardar PNG/JPEG. Selecciona
+**OpenEXR Multilayer** para conservar `Noisy Image`, `Denoised Image`, `Combined`
+y los pases de iluminación, albedo, normal, profundidad y AO. Las dos imágenes
+HDR se conservan antes de bloom, exposición y tonemapping; con denoise apagado
+son idénticas. JPEG guarda RGB; usa PNG RGBA o EXR para transparencia.
+
+La exportación del complemento se ejecuta en otro proceso para evitar que el
+horneado cambie materiales, selección o motor de la escena abierta. Lee el
+Principled conectado al Material Output activo, incluso a través de reroutes.
+Los grupos y mezclas de **shaders de superficie** todavía no se traducen: se
+informa un error en lugar de elegir otro Principled desconectado.
+
+El World usa su salida activa. Un HDRI equirectangular directo se exporta sin
+horneado; Nishita, Mapping y otros árboles de World se evalúan con Cycles en una
+escena vacía y un proceso aislado, generando un mapa HDR que ilumina el trazador
+Vulkan. `BTR_ENV_MAX` controla la resolución (2048 por defecto) y
+`BTR_ENV_SAMPLES` el horneado (16 por defecto). Esta es una ruta de compatibilidad,
+**no un modelo de cielo propio superior a Nishita**. World Volume y World con
+Light Path no están soportados por esta representación.
+
+Film Transparent oculta el fondo para cámara y conserva la iluminación del World
+y su presencia en reflejos. El alpha se integra por muestra, con el mismo jitter
+blue noise y la misma lente que el color: incluye cobertura parcial en bordes.
+No implementa todavía las opciones especiales de transparencia de vidrio de
+Cycles. El EXR lleva RGB premultiplicado; el PNG lleva alpha recto.
+
+Cada invocación combina entropía del sistema, tiempo y frame para cambiar la
+semilla del trazador y la transformación de la tabla blue noise. La semilla se
+imprime y se guarda en `blendtrace:seed` del EXR nativo. La tabla base reutiliza
+un patrón fijo; la secuencia efectiva del render nunca usa una semilla fija.
+Cambiar la semilla evita repetir el patrón, pero no reemplaza aumentar muestras
+ni constituye un denoiser temporal para animación.
+
+El ejecutable nativo acepta `.png` y `.exr`; JPEG se genera desde Blender.
+`render.sh` conserva muestras y resolución del archivo cuando se omiten sus
+argumentos. El último lote calcula solo las muestras restantes (9 spp son 9).
+La exportación fallida detiene el wrapper y no reutiliza escenas temporales viejas.
+
+Prueba de integración (Blender, Vulkan, Python con numpy, Pillow y OpenEXR):
+
+```bash
+python3 tests/test_pipeline.py
+```
+
+Comprueba alpha, suma de pases, semillas variables, Nishita, selección del nodo
+activo, lectura BTRB y guardado PNG/JPEG/EXR desde el complemento. La velocidad
+y la calidad comparativa requieren benchmarks con las escenas y GPU objetivo.
+
 ```
 escena.blend ──(tools/exportar_btr.py, bpy)──▶ escena.btr ──▶ blendtrace_vk ──▶ PNG / EXR
 ```
@@ -68,8 +123,9 @@ position, ao, depth, alpha, motion).
 
 ## Formato `.btr`
 
-Binario little-endian escrito por `tools/exportar_btr.py`. Cabecera `BTRA`
-(versión 10; el lector acepta BTR5 en adelante) y después:
+Binario little-endian escrito por `tools/exportar_btr.py`. Cabecera `BTRC`
+(versión 12; el lector acepta BTR5..BTRC), dimensiones/muestras/rebotes y dos
+`uint32` nuevos: frame y flags (bit 0 = Film Transparent). Después:
 
 1. **cámara** — posición, objetivo, up, fov, apertura y distancia de foco (DOF).
 2. **mundo** — color y fuerza; si el `Background` tiene una textura de entorno,
@@ -84,7 +140,7 @@ Binario little-endian escrito por `tools/exportar_btr.py`. Cabecera `BTRA`
 7. **luces** — desde BTRB cada luz ocupa 20 floats: `tipo`, posición, dirección,
    color, potencia, `size_x`, `size_y`, `spread`, eje X local, `spot_size`,
    `spot_blend`, radio de sombra suave y forma (0 cuadrado, 1 rectángulo,
-   2 disco, 3 elipse). El lector acepta BTR5..BTRB; en los archivos viejos las
+   2 disco, 3 elipse). El lector acepta BTR5..BTRC; en los archivos viejos las
    áreas se muestrean como disco de diámetro `size`.
 
 ## Qué hace el motor
@@ -125,7 +181,8 @@ GPU y tiene versión de CPU como respaldo.
 
 **Salida.** PNG con tonemap ACES (por defecto), AgX o lineal; autoexposición por
 media geométrica; compresión de altas luces (estilo Corona) opcional; saturación
-y bloom. EXR multicapa en HDR lineal antes de la exposición.
+y bloom. EXR multicapa en HDR lineal antes de los efectos de salida. Blender
+gestiona su propia salida y color al usar el complemento.
 
 **Extras.** Niebla volumétrica por delta tracking con NEE en cada dispersión,
 cáusticas por photon mapping en CPU, bloom multi-escala y clamp de fireflies por
@@ -153,6 +210,17 @@ junto (como antes), `BTR_DENOISE_VAR=0` apaga la guía de varianza,
 `BTR_DENOISE_PROF` (0,05): diferencia relativa de profundidad a partir de la cual
 dos píxeles no se mezclan. Evita que el filtro pase iluminación entre dos
 superficies paralelas (una pared delante de otra). 0 lo apaga.
+
+**Salidas de imagen**
+`BTR_PNG_CRUDO=<ruta>` escribe además el beauty **sin denoise**; con `1` el nombre
+sale de la salida (`<salida>_crudo.png`). Se revela con la MISMA exposición que el
+PNG final, así la única diferencia entre las dos imágenes es el denoiser (más el
+bloom y las cáusticas, que solo lleva la final). No cuesta un segundo render: el
+beauty crudo ya se conserva para el EXR. Es el par que usa el panel para el
+comparador sin/con denoise.
+`BTR_PNG_EMISION=<ruta>` escribe **solo el pase de emisión** (`1` →
+`<salida>_emision.png`), para difuminar el bloom en post. En el EXR el mismo pase
+va en FLOAT como `emission.R/G/B`; el PNG es una vista previa a 8 bits.
 
 **Alpha cutout.** Las texturas se empaquetan RGBA8 (un `uint32` por texel) y el
 cuarto byte es el alfa de la imagen. Si un material tiene algún texel con A<250
@@ -231,6 +299,15 @@ referencia todavía tiene grano, y cualquier diferencia de tonemap o de
 autoexposición entre las dos imágenes introduce errores del 60 % que no son bugs.
 
 ## Limitaciones conocidas
+
+- La compatibilidad de materiales sigue siendo parcial: no es un evaluador
+  general de todos los nodos de Blender. SSS es aproximado, hay límites de
+  texturas/procedurales y falta soporte completo de alpha de materiales y vidrio.
+- El cielo horneado pierde detalle según su resolución; el muestreo del entorno
+  sigue limitado por la CDF descrita más abajo. No se afirma superioridad frente
+  a Nishita, Corona, RenderMan o Hyperion.
+- El muestreo adaptativo se desactiva con Film Transparent: hasta medir también
+  la varianza de cobertura, parar por luminancia puede dejar bordes sin converger.
 
 - **Sin TLAS/BLAS.** El instancing expande las matrices en el host: 200 esferas son
   10 M de triángulos y 27 s de carga. La rama `instancing-tlas` quedó abandonada

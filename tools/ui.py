@@ -21,7 +21,7 @@ SALIDAS = os.path.expanduser("~/Imágenes/blendtrace")
 
 ESTADO = {
     "fase": "idle", "escena": "", "log": "", "error": None,
-    "paso": 0, "total": 0, "inicio": 0, "fin": 0, "png": None,
+    "paso": 0, "total": 0, "inicio": 0, "fin": 0, "png": None, "png_sin": None,
 }
 CANDADO = threading.Lock()
 PROCESO = None
@@ -77,16 +77,17 @@ def fijar(**kw):
         ESTADO.update(kw)
 
 
-def trabajar(escena, spp, w, h, con_exr):
+def trabajar(escena, spp, w, h, con_exr, comparar=True):
     global PROCESO
     os.makedirs(SALIDAS, exist_ok=True)
     nombre = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(escena))[0])
     btr = os.path.join("/tmp", "blendtrace_%s.btr" % nombre)
     marca = int(time.time())
     png = os.path.join(SALIDAS, "%s_%d.png" % (nombre, marca))
+    png_sin = os.path.join(SALIDAS, "%s_%d_sin.png" % (nombre, marca)) if comparar else ""
     exr = os.path.join(SALIDAS, "%s_%d.exr" % (nombre, marca)) if con_exr else ""
     fijar(fase="exportando", escena=escena, log="", error=None, paso=0, total=0,
-          inicio=time.time(), fin=0, png=None, exr=None)
+          inicio=time.time(), fin=0, png=None, png_sin=None, exr=None)
     try:
         exp = subprocess.run(
             [blender(), "-b", escena, "--python", EXPORTADOR, "--", btr],
@@ -100,8 +101,14 @@ def trabajar(escena, spp, w, h, con_exr):
         orden = [BIN, btr, png, str(spp), str(w), str(h)]
         if exr:
             orden.append(exr)
+        # El "sin denoise" NO cuesta un segundo render: el binario conserva el
+        # beauty crudo y con BTR_PNG_CRUDO escribe el segundo PNG en la misma
+        # pasada, revelado con la misma exposicion.
+        entorno = dict(os.environ)
+        if png_sin:
+            entorno["BTR_PNG_CRUDO"] = png_sin
         PROCESO = subprocess.Popen(
-            orden,
+            orden, env=entorno,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         buf = b""
         while True:
@@ -121,7 +128,9 @@ def trabajar(escena, spp, w, h, con_exr):
             raise RuntimeError("el render terminó con código %d" % codigo)
         if not os.path.isfile(png):
             raise RuntimeError("no se generó el PNG")
-        fijar(fase="listo", png=png, exr=(exr if exr and os.path.isfile(exr) else None),
+        fijar(fase="listo", png=png,
+              png_sin=(png_sin if png_sin and os.path.isfile(png_sin) else None),
+              exr=(exr if exr and os.path.isfile(exr) else None),
               fin=time.time())
     except Exception as e:  # noqa: BLE001
         fijar(fase="error", error=str(e), fin=time.time())
@@ -161,10 +170,17 @@ padding:9px 12px;border-radius:6px;margin-right:10px;cursor:pointer;font-size:14
 .barra i{display:block;height:100%;width:0;background:var(--acento);transition:width .25s}
 .estado{font-size:14px;color:var(--suave);margin-top:10px;display:flex;justify-content:space-between}
 .visor{min-height:320px;display:flex;align-items:center;justify-content:center;flex-direction:column;
-gap:12px;overflow:auto;max-height:78vh;position:relative}
-.visor img{display:none;border-radius:8px}
-.visor.fit img{max-width:100%;max-height:70vh;margin:auto}
-.visor.real img{max-width:none;max-height:none;cursor:grab}
+gap:12px;overflow:auto;max-height:78vh;position:relative;width:100%}
+.par{display:none;width:100%;gap:14px}
+.par.on{display:grid;grid-template-columns:1fr 1fr;align-items:start}
+.par figure{margin:0;min-width:0}
+.par figcaption{font-size:13px;color:var(--suave);padding:2px 0 6px;display:flex;
+justify-content:space-between;gap:8px}
+.par figcaption b{color:var(--texto);font-weight:600}
+.par img{display:block;width:100%;max-width:100%;border-radius:8px}
+.visor.fit .par img{max-height:70vh;object-fit:contain;margin:0 auto}
+.visor.real .par{grid-template-columns:none;grid-auto-flow:column;width:max-content;justify-content:start}
+.visor.real .par img{width:auto;max-width:none;max-height:none;cursor:grab}
 .zoom{display:none;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center;
 position:sticky;top:0;background:var(--panel);padding:6px 0;z-index:2;border-bottom:1px solid var(--borde);width:100%}
 .zoom button{margin:0;width:auto;padding:8px 12px;min-height:38px;font-size:14px;
@@ -206,6 +222,10 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px
       <input type="checkbox" id="exr" style="width:20px;height:20px;min-height:0">
       Guardar EXR con pases
     </label>
+    <label style="display:flex;align-items:center;gap:10px;margin-top:10px;color:var(--texto);font-size:15px">
+      <input type="checkbox" id="comparar" checked style="width:20px;height:20px;min-height:0">
+      Mostrar sin / con denoise
+    </label>
     <button id="render">Renderizar</button>
     <div class="barra"><i id="prog"></i></div>
     <div class="estado"><span id="fase">Listo para renderizar</span><span id="tiempo"></span></div>
@@ -220,7 +240,12 @@ details{margin-top:12px}summary{cursor:pointer;color:var(--suave);font-size:14px
     </div>
     <div class="visor fit" id="visor">
       <div class="pista" id="pista">Elige una escena y pulsa Renderizar.<br>El resultado aparecerá aquí.</div>
-      <img id="img" alt="render">
+      <div class="par" id="par">
+        <figure><figcaption><b>Sin denoise</b><span>crudo, sin bloom</span></figcaption>
+          <img id="imgsin" alt="render sin denoise"></figure>
+        <figure><figcaption><b>Con denoise</b><span>PNG final</span></figcaption>
+          <img id="img" alt="render"></figure>
+      </div>
     </div>
     <a id="lnkexr" href="#" style="display:none;margin-top:12px;color:var(--acento);font-size:14px">
       Descargar EXR con pases</a>
@@ -268,12 +293,14 @@ $('render').addEventListener('click', async () => {
   const escena = $('escena').value;
   if (!escena){ alert('Elige una escena .blend'); return; }
   ocupado = true; t0 = Date.now(); eligio = false;
-  $('render').disabled = true; $('img').style.display = 'none';
+  $('render').disabled = true;
+  $('par').classList.remove('on');
   $('pista').style.display = 'block'; $('pista').textContent = 'Preparando…';
   $('log').textContent = '';
   await fetch('/api/render', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({escena, spp:+$('spp').value, ancho:+$('ancho').value,
-                          alto:+$('alto').value, exr:$('exr').checked})});
+                          alto:+$('alto').value, exr:$('exr').checked,
+                          comparar:$('comparar').checked})});
 });
 async function refrescar(){
   try{
@@ -291,11 +318,20 @@ async function refrescar(){
     else $('fase').textContent = 'Listo para renderizar';
     if (e.fase === 'exportando' || e.fase === 'renderizando') $('tiempo').textContent = ((Date.now()-t0)/1000).toFixed(0) + ' s';
     if (e.fase === 'listo' && e.png){
-      const img = $('img');
-      if (!img.src.endsWith(encodeURI(e.png))){
-        img.src = '/api/imagen?ruta=' + encodeURIComponent(e.png) + '&t=' + Date.now();
+      const con = $('img'), sin = $('imgsin');
+      const url = ruta => '/api/imagen?ruta=' + encodeURIComponent(ruta) + '&t=' + Date.now();
+      if (!con.dataset.ruta || con.dataset.ruta !== e.png){
+        con.dataset.ruta = e.png; con.src = url(e.png);
       }
-      if (img.style.display !== 'block'){ img.style.display = 'block'; barra.style.display = 'flex'; }
+      // Sin denoise: si el binario no lo generó, se oculta el panel izquierdo
+      // en vez de dejar un hueco con la imagen rota.
+      const figSin = sin.parentElement;
+      if (e.png_sin){
+        if (sin.dataset.ruta !== e.png_sin){ sin.dataset.ruta = e.png_sin; sin.src = url(e.png_sin); }
+        figSin.style.display = '';
+      } else { figSin.style.display = 'none'; }
+      $('par').classList.add('on');
+      barra.style.display = 'flex';
       $('pista').style.display = 'none';
       $('tiempo').textContent = (e.fin - e.inicio).toFixed(1) + ' s';
       const lnk = document.getElementById('lnkexr');
@@ -310,18 +346,21 @@ async function refrescar(){
 }
 // ---- zoom de la imagen ----
 let zoom = 'fit';
-const visor = $('visor'), img = $('img'), barra = $('zoom');
+const visor = $('visor'), img = $('img'), imgsin = $('imgsin'), barra = $('zoom');
 const PASOS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
 
 function aplicarZoom(){
+  const pares = [img, imgsin];
   if (zoom === 'fit'){
     visor.classList.add('fit'); visor.classList.remove('real');
-    img.style.width = ''; img.style.maxWidth = ''; img.style.maxHeight = '';
+    pares.forEach(i => { i.style.width = ''; i.style.maxWidth = ''; i.style.maxHeight = ''; });
     $('zinfo').textContent = 'ajustar';
   } else {
     visor.classList.remove('fit'); visor.classList.add('real');
-    img.style.maxWidth = 'none'; img.style.maxHeight = 'none';
-    img.style.width = Math.round(img.naturalWidth * zoom) + 'px';
+    pares.forEach(i => {
+      i.style.maxWidth = 'none'; i.style.maxHeight = 'none';
+      i.style.width = Math.round((i.naturalWidth || 0) * zoom) + 'px';
+    });
     $('zinfo').textContent = Math.round(zoom * 100) + '%';
   }
   document.querySelectorAll('[data-z]').forEach(b => b.classList.remove('on'));
@@ -357,6 +396,11 @@ window.addEventListener('mousemove', e => {
 });
 window.addEventListener('mouseup', () => { pan = false; });
 img.addEventListener('click', () => {
+  if (movido > 6) { movido = 0; return; }
+  zoom = (zoom === 'fit') ? 1 : 'fit';
+  aplicarZoom();
+});
+imgsin.addEventListener('click', () => {
   if (movido > 6) { movido = 0; return; }
   zoom = (zoom === 'fit') ? 1 : 'fit';
   aplicarZoom();
@@ -443,7 +487,8 @@ class Manejador(BaseHTTPRequestHandler):
             hilo = threading.Thread(target=trabajar, args=(
                 escena, int(cuerpo.get("spp", 128)),
                 int(cuerpo.get("ancho", 1280)), int(cuerpo.get("alto", 720)),
-                bool(cuerpo.get("exr", False))), daemon=True)
+                bool(cuerpo.get("exr", False)),
+                bool(cuerpo.get("comparar", True))), daemon=True)
             hilo.start()
             self._json({"ok": True})
         elif u.path == "/api/subir":

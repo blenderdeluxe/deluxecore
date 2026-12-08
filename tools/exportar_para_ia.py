@@ -150,6 +150,8 @@ PERILLAS EN TIEMPO DE RENDER (todas por variable de entorno)
   siempre; medido que 0.35 empeora), BTR_ENV_NEE=0 (entorno solo por BSDF).
   Imagen: BTR_TONEMAP=aces|agx|lineal, BTR_EXPOSURE, BTR_EXPO_MODO=media,
   BTR_BLOOM / BTR_BLOOM_UMBRAL / BTR_BLOOM_RADIO, BTR_SAT, BTR_HC.
+  Salidas: BTR_PNG_CRUDO=<ruta|1> (PNG sin denoise, misma exposicion),
+  BTR_PNG_EMISION=<ruta|1> (PNG solo del pase emission), BTR_EXPOSURE.
   Texturas: BTR_TEX_LOD, BTR_TEX_MIP, BTR_TEX_MAX, BTR_TEX_DUMP.
   Exportador (bpy): BTR_BEVEL / BTR_BEVEL_SEG / BTR_BEVEL_ANG, BTR_ENV_MAX,
   BTR_TEX_MAX.
