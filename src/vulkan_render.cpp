@@ -2382,6 +2382,19 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       extra.insert(extra.end(), s.vm_const.begin(), s.vm_const.end());
     }
     if (extra.empty()) extra.push_back(0.0f);
+    if (std::getenv("BTR_DEBUG_VM")) {
+      std::fprintf(stderr, "[vm] base_i=%d base_c=%d instr=%zu const=%zu extra=%zu\n",
+                   base_vm_i, base_vm_c, s.vm_instr.size(), s.vm_const.size(), extra.size());
+      for (size_t i = 0; base_vm_i >= 0 && i + 8 <= s.vm_instr.size(); i += 8)
+        std::fprintf(stderr, "[vm] i%zu: op=%g dst=%g s1=%g s2=%g s3=%g coff=%g\n", i / 8,
+                     s.vm_instr[i], s.vm_instr[i + 1], s.vm_instr[i + 2], s.vm_instr[i + 3],
+                     s.vm_instr[i + 4], s.vm_instr[i + 5]);
+      for (size_t i = 0; i < s.vm_const.size(); i++)
+        std::fprintf(stderr, "[vm] c%zu = %g\n", i, s.vm_const[i]);
+      for (size_t i = 0; i < s.mats.size(); i++)
+        std::fprintf(stderr, "[vm] mat %zu: off=%d cnt=%d out=%d\n", i, s.mats[i].vm_off,
+                     s.mats[i].vm_cnt, s.mats[i].vm_out);
+    }
     if (std::getenv("BTR_DEBUG_OBJ")) {
       std::fprintf(stderr, "[obj] objetos=%zu base=%d extra=%zu\n", s.objetos.size(), base_objetos,
                    extra.size());
