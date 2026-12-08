@@ -678,6 +678,8 @@ VECT_OPS = {"ADD": 0, "SUBTRACT": 1, "MULTIPLY": 2, "DIVIDE": 3, "CROSS_PRODUCT"
             "LENGTH": 9, "NORMALIZE": 10, "FLOOR": 11, "CEIL": 12, "ABSOLUTE": 13,
             "FRACTION": 14, "MINIMUM": 15, "MAXIMUM": 16, "SCALE": 17}
 VM = {}          # nombre de material -> (instr_off, n_instr, out_reg)
+VM2 = {}         # nombre de material -> (instr_off, n_instr, out_reg, socket)
+# socket del segundo programa: 0 = Roughness, 1 = Metallic
 VM_INSTR = []    # floats
 VM_CONST = []    # floats
 
@@ -1079,6 +1081,37 @@ def _compilar_color(vm, nodo):
     return None
 
 
+def compilar_vm2(mat):
+    """Segundo programa de la VM: Roughness (o Metallic) sin hornear."""
+    global VM_INSTR, VM_CONST
+    b = _principled(mat)
+    if not b:
+        return None
+    # Roughness tiene prioridad: es el socket que mas se mueve en un grafo.
+    for socket, nombre, indice in (("Roughness", "Roughness", 0), ("Metallic", "Metallic", 1)):
+        ent = b.inputs.get(nombre)
+        if not ent or not ent.is_linked:
+            continue
+        vm = _VM()
+        try:
+            out = _compilar_scalar(vm, ent.links[0].from_node.outputs[0])
+        except (ValueError, KeyError, AttributeError):
+            out = None
+        if out is None or not vm.instr:
+            continue
+        off = len(VM_INSTR) // 8
+        base_const = len(VM_CONST)
+        for i in range(5, len(vm.instr), 8):
+            if vm.instr[i] >= 0.0:
+                vm.instr[i] += float(base_const)
+        VM_INSTR.extend(vm.instr)
+        VM_CONST.extend(vm.consts)
+        VM2[mat.name] = (off, len(vm.instr) // 8, out, indice)
+        print("BTR: vm2", mat.name, nombre, "instrucciones", len(vm.instr) // 8)
+        return VM2[mat.name]
+    return None
+
+
 def compilar_vm(mat):
     """Bytecode para Base Color, o None si el grafo no entra en este tramo."""
     global VM_INSTR, VM_CONST
@@ -1273,6 +1306,7 @@ def main():
     if not forzar:
         for mat in mats:
             compilar_vm(mat)
+            compilar_vm2(mat)
     for mat in mats:
         d = None if (forzar or mat.name in VM) else detectar_procedural(mat)
         if d:
@@ -1483,7 +1517,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRF")
+        f.write(b"BTRG")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -1596,6 +1630,9 @@ def main():
             f.write(struct.pack("<4f", float(ai), 0.5, float(nfuerza), 0.0))
             vmo, vmn, vmr = VM.get(mat.name, (0, 0, 0))
             f.write(struct.pack("<4f", float(vmo), float(vmn), float(vmr), 0.0))
+            # BTRG: segundo programa de la VM (Roughness o Metallic)
+            v2 = VM2.get(mat.name, (0, 0, 0, 0))
+            f.write(struct.pack("<4f", float(v2[0]), float(v2[1]), float(v2[2]), float(v2[3])))
             f.write(struct.pack("<i", ti))
             f.write(struct.pack("<i", ni))
             f.write(struct.pack("<i", ri))

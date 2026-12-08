@@ -335,11 +335,8 @@ vec3 punto_objeto(int obj, vec3 pw) {
 // Registro de 8 vec4, instrucciones de 8 floats en el SSBO `extra`.
 // Devuelve (-1) si el material no usa la VM.
 // ---------------------------------------------------------------------------
-vec4 vm_eval(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
+vec4 vm_run(int off, int cnt, int outr, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
   if (params.vm.z == 0u) return vec4(-1.0);
-  int off = int(mats[mat].tex.y + 0.5);
-  int cnt = int(mats[mat].tex.z + 0.5);
-  int outr = int(mats[mat].tex.w + 0.5);
   if (cnt <= 0 || outr < 0 || outr > 15) return vec4(-1.0);
   int ib = int(params.vm.x), cb = int(params.vm.y);
   vec4 r[16];
@@ -605,6 +602,16 @@ vec4 vm_eval(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
   if (params.vm.w == 3u) return vec4(float(ib) * 0.01, float(cb) * 0.01, float(cnt) * 0.1, 1.0);
   if (params.vm.w == 4u) return vec4(r[1].rgb, 1.0);
   return r[outr];
+}
+
+// Programa 1: Base Color. Programa 2 (BTRG): Roughness o Metallic.
+vec4 vm_eval(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
+  return vm_run(int(mats[mat].tex.y + 0.5), int(mats[mat].tex.z + 0.5),
+                int(mats[mat].tex.w + 0.5), uv, pw, obj, nrm, dir);
+}
+vec4 vm_eval2(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
+  return vm_run(int(mats[mat].rtex.y + 0.5), int(mats[mat].rtex.z + 0.5),
+                int(mats[mat].rtex.w + 0.5), uv, pw, obj, nrm, dir);
 }
 
 vec3 evaluar_proc(int m, vec2 uv, vec3 pw, int obj) {
@@ -1940,6 +1947,15 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
     if (vmc.x >= 0.0) alb = vmc; else if (proc.x >= 0.0) alb = proc;
     float rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
     float metal = (m.mtex.x > -0.5) ? muestrear_textura(int(m.mtex.x), uv_t, gu, gv).r : m.props.x;
+    // BTRG: si el material trae un segundo programa, manda sobre el valor fijo
+    // o la textura (Roughness o Metallic segun vm2_socket).
+    {
+      vec4 v2 = vm_eval2(int(tr.md.x), uv_t, p, int(tr.uv1.z), n, d);
+      if (v2.x >= -0.5) {
+        if (int(m.mtex.y + 0.5) == 1) metal = clamp(v2.x, 0.0, 1.0);
+        else rough = clamp(v2.x, 0.0, 1.0);
+      }
+    }
     // Path simplification (Burley et al. 2018, 4.1.3): en rebotes secundarios
     // se sube la rugosidad minima. Los caminos casi-causticos (glossy -> difuso)
     // son los que dejan grano que ningun denoiser limpia sin comerse el detalle.

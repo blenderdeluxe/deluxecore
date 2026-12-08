@@ -68,6 +68,7 @@ struct Material {
   float normal_strength = 1.0f;
   // BTRF: VM de nodos (offset de instrucciones, cantidad y registro de salida)
   int vm_off = 0, vm_cnt = 0, vm_out = 0;
+  int vm2_off = 0, vm2_cnt = 0, vm2_out = 0, vm2_socket = 0;
   float proc[72] = {0};
 };
 
@@ -132,7 +133,7 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'F') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'G') {
     std::fclose(f);
     error = "formato .btr no soportado (BTR5 a BTRF=15): reexporta con tools/exportar_btr.py";
     return false;
@@ -190,8 +191,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     if (magic[3] >= '7' && std::fread(cy, 4, 11, f) != 11) { error = "bloque de materiales truncado"; return false; }
     int32_t tex_idx = -1, nrm_idx = -1, r_idx = -1, m_idx = -1;
     // BTRD: transformacion de UV del material + alpha cutout
-    float uvt[12] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (magic[3] >= 'F') {
+    float uvt[16] = {1.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f,
+                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (magic[3] >= 'G') {
+      // BTRG: + segundo programa de la VM (roughness/metallic)
+      if (std::fread(uvt, 4, 16, f) != 16) { error = "bloque uv truncado"; return false; }
+    } else if (magic[3] >= 'F') {
       if (std::fread(uvt, 4, 12, f) != 12) { error = "bloque uv truncado"; return false; }
     } else if (magic[3] >= 'E') {
       if (std::fread(uvt, 4, 8, f) != 8) { error = "bloque uv truncado"; return false; }
@@ -231,6 +236,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       s.mats[i].vm_off = (int)uvt[8];
       s.mats[i].vm_cnt = (int)uvt[9];
       s.mats[i].vm_out = (int)uvt[10];
+    }
+    if (magic[3] >= 'G') {
+      s.mats[i].vm2_off = (int)uvt[11];
+      s.mats[i].vm2_cnt = (int)uvt[12];
+      s.mats[i].vm2_out = (int)uvt[13];
+      s.mats[i].vm2_socket = (int)uvt[14];
     }
   }
 
@@ -2444,8 +2455,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                      m.transmision, m.ior, m.spec_level, 0,
                      (float)m.textura, (float)m.vm_off, (float)m.vm_cnt, (float)m.vm_out,
                      (float)m.normal_tex, (float)m.alpha_tex, m.alpha_corte, m.normal_strength,
-                     (float)m.rough_tex, 0, 0, 0,
-                     (float)m.metal_tex, 0, 0, 0,
+                     (float)m.rough_tex, (float)m.vm2_off, (float)m.vm2_cnt, (float)m.vm2_out,
+                     (float)m.metal_tex, (float)m.vm2_socket, 0, 0,
                      // BTR7: coat y sheen (4 vec4 mas)
                      m.coat_w, m.coat_rough, m.coat_ior, 0,
                      m.coat_tint.x, m.coat_tint.y, m.coat_tint.z, 0,
