@@ -614,7 +614,16 @@ def detectar_procedural(mat, socket="Base Color"):
     tipo = 0
     mixa = (0.0, 0.0, 0.0)
     mixb = (0.0, 0.0, 0.0)
+    modo_rampa, color_rampa, hue_rampa = "LINEAR", "RGB", "NEAR"
+
+    def _leer_rampa(ramp):
+        nonlocal modo_rampa, color_rampa, hue_rampa
+        modo_rampa = getattr(ramp, "interpolation", "LINEAR")
+        color_rampa = getattr(ramp, "color_mode", "RGB")
+        hue_rampa = getattr(ramp, "hue_interpolation", "NEAR")
+
     if nodo.type == "VALTORGB":
+        _leer_rampa(nodo.color_ramp)
         for el in nodo.color_ramp.elements:
             paradas.append((el.position, tuple(el.color[:3])))
         e = nodo.inputs["Fac"]
@@ -627,6 +636,7 @@ def detectar_procedural(mat, socket="Base Color"):
         e = _sock(nodo, "Factor_Float") or nodo.inputs["Factor"]
         nodo = e.links[0].from_node if e.is_linked else None
         if nodo is not None and nodo.type == "VALTORGB":
+            _leer_rampa(nodo.color_ramp)
             for el in nodo.color_ramp.elements:
                 paradas.append((el.position, tuple(el.color[:3])))
             e = nodo.inputs["Fac"]
@@ -638,7 +648,11 @@ def detectar_procedural(mat, socket="Base Color"):
     coord, loc, rot, sc = _coord_de(vec.links[0].from_node if vec.is_linked else None)
     return {"coord": coord, "loc": loc, "rot": rot, "scale": sc,
             "noise": noise, "paradas": paradas[:8], "tipo": tipo,
-            "mixa": mixa, "mixb": mixb}
+            "mixa": mixa, "mixb": mixb,
+            "modo_rampa": {"LINEAR": 0, "CONSTANT": 1, "EASE": 2,
+                           "B_SPLINE": 3, "CARDINAL": 4}.get(modo_rampa, 0),
+            "color_rampa": {"RGB": 0, "HSV": 1, "HSL": 2}.get(color_rampa, 0),
+            "hue_rampa": {"NEAR": 0, "FAR": 1, "CW": 2, "CCW": 3}.get(hue_rampa, 0)}
 
 
 def escribir_procedural(f, mat):
@@ -655,6 +669,11 @@ def escribir_procedural(f, mat):
         datos[12:15] = d["scale"]
         datos[16] = n["scale"]; datos[17] = n["detail"]; datos[18] = n["rough"]; datos[19] = n["dist"]
         datos[20] = n["lac"]; datos[21] = n["w"]
+        # 7 = modo de color de la rampa (RGB/HSV/HSL), 22 = interpolacion
+        # (LINEAR/CONSTANT/EASE/B_SPLINE/CARDINAL), 23 = paso del tono.
+        datos[7] = float(d.get("color_rampa", 0))
+        datos[22] = float(d.get("modo_rampa", 0))
+        datos[23] = float(d.get("hue_rampa", 0))
         for i, (pos, col) in enumerate(d["paradas"][:8]):
             base = 24 + i * 4
             datos[base] = pos
