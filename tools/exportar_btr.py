@@ -662,7 +662,8 @@ VM_MAX_REGS = 16
 VM_OPS = {"SETC": 1, "COORD": 2, "MAPPING": 3, "CHECKER": 4, "RAMP": 5,
           "NOISE": 6, "BW": 7, "MATH": 8, "VECT": 9, "MAPR": 10, "CLAMP": 11,
           "SEPA": 12, "COMB": 13, "GEOM": 19, "MIXC": 20, "HSV": 21,
-          "INVERT": 22, "GRAD": 23, "WAVE": 24, "VORONOI": 25}
+          "INVERT": 22, "GRAD": 23, "WAVE": 24, "VORONOI": 25,
+          "BRIGHT": 27, "GAMMA": 28, "BRICK": 29}
 
 # Operaciones de ShaderNodeMath -> indice del interprete (trace.comp, op 8)
 MATH_OPS = {"ADD": 0, "SUBTRACT": 1, "MULTIPLY": 2, "DIVIDE": 3, "POWER": 4,
@@ -899,7 +900,8 @@ def _compilar_scalar(vm, sock):
         d = vm.reg()
         vm.emit("SEPA", d, vec, p1=canal)
         return d
-    if nodo.type in ("HUE_SAT", "INVERT", "TEX_WAVE", "TEX_VORONOI", "TEX_GRADIENT"):
+    if nodo.type in ("HUE_SAT", "INVERT", "TEX_WAVE", "TEX_VORONOI", "TEX_GRADIENT",
+                     "BRIGHTCONTRAST", "GAMMA", "TEX_BRICK"):
         col = _compilar_color(vm, nodo)
         if col is None:
             return None
@@ -1014,6 +1016,42 @@ def _compilar_color(vm, nodo):
             _sock_valor(nodo.inputs["Detail Scale"], 1.0),
             _sock_valor(nodo.inputs["Detail Roughness"], 0.5),
             _sock_valor(nodo.inputs["Phase Offset"], 0.0)]), p1=tipo)
+        return d
+    if nodo.type == "BRIGHTCONTRAST":
+        col = _compilar_color(vm, nodo.inputs["Color"].links[0].from_node) \
+            if nodo.inputs["Color"].is_linked else \
+            _const_vec(vm, _color_socket(nodo.inputs["Color"]) or (0.5, 0.5, 0.5))
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("BRIGHT", d, col, coff=vm.const([
+            _sock_valor(nodo.inputs["Bright"], 0.0),
+            _sock_valor(nodo.inputs["Contrast"], 0.0)]))
+        return d
+    if nodo.type == "GAMMA":
+        col = _compilar_color(vm, nodo.inputs["Color"].links[0].from_node) \
+            if nodo.inputs["Color"].is_linked else \
+            _const_vec(vm, _color_socket(nodo.inputs["Color"]) or (0.5, 0.5, 0.5))
+        if col is None:
+            return None
+        d = vm.reg()
+        vm.emit("GAMMA", d, col, coff=vm.const([_sock_valor(nodo.inputs["Gamma"], 1.0)]))
+        return d
+    if nodo.type == "TEX_BRICK":
+        vec = _compilar_vector(vm, nodo.inputs["Vector"])
+        if vec is None:
+            return None
+        c1 = _color_socket(nodo.inputs["Color1"]) or (0.5, 0.2, 0.1)
+        c2 = _color_socket(nodo.inputs["Color2"]) or (0.3, 0.1, 0.05)
+        mo = _color_socket(nodo.inputs["Mortar"]) or (0.8, 0.8, 0.8)
+        d = vm.reg()
+        vm.emit("BRICK", d, vec, coff=vm.const([
+            _sock_valor(nodo.inputs["Scale"], 5.0),
+            _sock_valor(nodo.inputs["Mortar Size"], 0.02),
+            _sock_valor(nodo.inputs["Mortar Smooth"], 0.1),
+            0.0,
+            _sock_valor(nodo.inputs.get("Offset"), getattr(nodo, "offset", 0.5)),
+        ] + list(c1) + list(c2) + list(mo)))
         return d
     if nodo.type == "TEX_VORONOI":
         vec = _compilar_vector(vm, nodo.inputs["Vector"])

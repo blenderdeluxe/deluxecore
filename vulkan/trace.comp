@@ -560,6 +560,32 @@ vec4 vm_eval(int mat, vec2 uv, vec3 pw, int obj, vec3 nrm, vec3 dir) {
             mejor = min(mejor, d);
           }
       r[dst] = vec4(mejor, mejor, mejor, 1.0);
+    } else if (op == 27) {               // BRIGHT/CONTRAST
+      vec3 A = r[s1].rgb;
+      float br = extra[c], ct = extra[c + 1];
+      vec3 o2 = clamp((A - 0.5) * (1.0 + ct) + 0.5 + br, 0.0, 1.0);
+      r[dst] = vec4(o2, 1.0);
+    } else if (op == 28) {               // GAMMA
+      vec3 A = max(r[s1].rgb, vec3(0.0));
+      float g = max(1e-4, extra[c]);
+      r[dst] = vec4(pow(A, vec3(1.0 / g)), 1.0);
+    } else if (op == 29) {               // BRICK
+      vec3 p = r[s1].xyz * extra[c];
+      p += vec3(1e-4);                   // mismo motivo que el Checker
+      float fila = floor(p.y);
+      float desp = mod(fila, 2.0) * extra[c + 4];
+      float bx = p.x + desp;
+      float col_l = floor(bx);
+      float fx = fract(bx), fy = fract(p.y);
+      float m = min(min(fx, 1.0 - fx), min(fy, 1.0 - fy));
+      float suave = max(1e-4, extra[c + 2]);
+      float w = smoothstep(extra[c + 1] - suave, extra[c + 1] + suave, m);
+      float azar = fract(sin(dot(vec2(col_l, fila), vec2(12.9898, 78.233))) * 43758.5453);
+      vec3 ladrillo = mix(vec3(extra[c + 5], extra[c + 6], extra[c + 7]),
+                          vec3(extra[c + 8], extra[c + 9], extra[c + 10]),
+                          azar);
+      vec3 mortero = vec3(extra[c + 11], extra[c + 12], extra[c + 13]);
+      r[dst] = vec4(mix(mortero, ladrillo, w), 1.0);
     } else if (op == 26) {               // MUSGRAVE (multifractal)
       vec3 p = r[s1].xyz * extra[c];
       float det = extra[c + 1], dim = max(0.0, extra[c + 2]);
