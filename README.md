@@ -315,6 +315,26 @@ especular y NEE a la vez.
 - Escena de prueba: `tools/escena_vm_bump.py` (Noise -> Bump -> Normal,
   correlacion **0,992** contra el render de Cycles del mismo `.blend`).
 
+## Nombres en el .btr (BTRI)
+
+Los `.btr` desde la version BTRI terminan con dos tablas de nombres, escritas
+despues del bloque de bytecode de la VM:
+
+```
+u32 n_mat_names;  por cada nombre: u16 len + len bytes UTF-8
+u32 n_obj_names;  por cada nombre: u16 len + len bytes UTF-8
+```
+
+`n_obj_names` sigue **el mismo orden en que el exportador expande las
+matrices de instancia**, que es el orden en que el motor reparte los indices
+de objeto: por eso una malla repetida 200 veces da 200 nombres y cada
+triangulo expandido conserva su objeto. Medido: `inst200.blend` ->
+`nombres: 1 materiales, 200 objetos`.
+
+Los `.btr` anteriores a BTRI (BTRH y hacia atras) se leen igual: los vectores
+quedan vacios y el nombre del objeto se sintetiza cuando haga falta. Verificado
+con un `.btr` BTRG: misma imagen (93,40) que su equivalente BTRI (93,39).
+
 ## VM de nodos (BTRF)
 
 Los materiales con grafo procedural ya no dependen de hornear a textura: el

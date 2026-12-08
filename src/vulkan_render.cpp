@@ -125,6 +125,7 @@ struct Scene {
   std::vector<Tri> tris;
   std::vector<ObjXform> objetos;
   std::vector<float> vm_instr, vm_const;   // BTRF: bytecode de nodos
+  std::vector<std::string> nombres_mat, nombres_obj;   // BTRI: Cryptomatte
   std::vector<Light> lights;
   std::vector<float> tex_data;          // BTR5/6: RGBA8 empaquetado en 1 float
   std::vector<uint16_t> tex_data16;     // BTR9: tipos HDR, 4 medios float por texel
@@ -136,9 +137,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
   FILE *f = std::fopen(ruta, "rb");
   if (!f) { error = "no se puede abrir"; return false; }
   char magic[4];
-  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'H') {
+  if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "BTR", 3) != 0 || magic[3] < '5' || magic[3] > 'I') {
     std::fclose(f);
-    error = "formato .btr no soportado (BTR5 a BTRH=16): reexporta con tools/exportar_btr.py";
+    error = "formato .btr no soportado (BTR5 a BTRI=17): reexporta con tools/exportar_btr.py";
     return false;
   }
   uint32_t cab[4];
@@ -491,6 +492,24 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
         }
       }
     }
+  }
+  // BTRI: tablas de nombres (material y objeto) para Cryptomatte. En los .btr
+  // anteriores no existen y los vectores quedan vacios: el nombre se sintetiza.
+  if (magic[3] >= 'I') {
+    auto leer_nombres = [&](std::vector<std::string> &dst) {
+      uint32_t n = 0;
+      if (std::fread(&n, 4, 1, f) != 1 || n > (1u << 20)) return;
+      dst.reserve(n);
+      for (uint32_t i = 0; i < n; i++) {
+        uint16_t len = 0;
+        if (std::fread(&len, 2, 1, f) != 1) return;
+        std::string nom(len, '\0');
+        if (len && std::fread(&nom[0], 1, len, f) != len) return;
+        dst.push_back(nom);
+      }
+    };
+    leer_nombres(s.nombres_mat);
+    leer_nombres(s.nombres_obj);
   }
   std::fclose(f);
   if (s.mats.empty()) s.mats.push_back(Material());
@@ -2209,6 +2228,9 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
 
   std::printf("BlendTrace Vulkan | %dx%d | %d spp | %zu tris | %zu luces\n",
               w, h, muestras, s.tris.size(), s.lights.size());
+  if (!s.nombres_obj.empty() || !s.nombres_mat.empty())
+    std::printf("BlendTrace Vulkan | nombres: %zu materiales, %zu objetos\n",
+                s.nombres_mat.size(), s.nombres_obj.size());
 
   // BVH
   std::vector<Tri> tris = s.tris;

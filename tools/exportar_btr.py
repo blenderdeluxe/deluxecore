@@ -1455,6 +1455,7 @@ def main():
             print("BTR: bisel %.4f m (%d segmentos) en %d mallas" % (bevel, seg, n))
             bpy.context.view_layer.update()
             deps = bpy.context.evaluated_depsgraph_get()
+    nombres_obj = []          # BTRI: nombre de cada instancia, en orden de expansion
     for ob in escena.objects:
         if ob.type != "MESH":
             continue
@@ -1477,6 +1478,7 @@ def main():
         matriz = tuple(float(mw[r][c]) for r in range(4) for c in range(4))
         if clave in clave_indice:
             mallas[clave_indice[clave]]["matrices"].append(matriz)
+            nombres_obj.append(ob.name)
             total_tris += len(mallas[clave_indice[clave]]["tris"])
             ev.to_mesh_clear()
             continue
@@ -1514,6 +1516,7 @@ def main():
         if tris:
             clave_indice[clave] = len(mallas)
             mallas.append({"verts": verts, "tris": tris, "matrices": [matriz]})
+            nombres_obj.append(ob.name)
             total_tris += len(tris)
         ev.to_mesh_clear()
 
@@ -1569,7 +1572,7 @@ def main():
             texturas.append((entorno_tex, 2))
             idx_entorno = len(texturas) - 1
         # BTRC (12): frame y Film Transparent despues de las dimensiones.
-        f.write(b"BTRH")
+        f.write(b"BTRI")
         f.write(struct.pack("<4I", ancho, alto, int(muestras), rebotes))
         f.write(struct.pack("<2I", escena.frame_current & 0xffffffff,
                             int(escena.render.film_transparent)))
@@ -1790,6 +1793,18 @@ def main():
             f.write(struct.pack("<f", v))
         for v in VM_CONST:
             f.write(struct.pack("<f", v))
+
+        # BTRI: tablas de nombres para Cryptomatte. Van al final para que los
+        # .btr BTRH y anteriores (sin ellas) se sigan leyendo igual.
+        nombres_mat_total = [m.name for m in mats]
+        f.write(struct.pack("<I", len(nombres_mat_total)))
+        for nom in nombres_mat_total:
+            b = nom.encode("utf-8")[:65535]
+            f.write(struct.pack("<H", len(b)) + b)
+        f.write(struct.pack("<I", len(nombres_obj)))
+        for nom in nombres_obj:
+            b = nom.encode("utf-8")[:65535]
+            f.write(struct.pack("<H", len(b)) + b)
 
     os.replace(temporal, salida)
 
