@@ -1209,6 +1209,27 @@ static bool crear_texturas_vk(VkCtx &c, Scene &s, std::vector<BucketTex> &bucket
   vkGetPhysicalDeviceFeatures(c.phys, &f);
   VkPhysicalDeviceProperties pr{};
   vkGetPhysicalDeviceProperties(c.phys, &pr);
+  // Validacion de arranque: el shader declara 14 SSBO y 8 samplers por stage.
+  // Si la GPU no llega, el fallo tiene que ser un mensaje claro y no un error
+  // opaco del driver al crear el descriptor set.
+  // Ojo: en esta Mesa (anv, UHD 620) esos dos campos llegan con un valor raro
+  // (0x0C000000 y 0x18000000). El limite real que importa es que el descriptor
+  // set se cree, y eso se comprueba mas abajo; aqui solo se avisa si la GPU
+  // declara abiertamente menos de lo que el shader pide.
+  const uint32_t kSSBO = 14, kSamplers = 8;
+  std::fprintf(stderr, "[vk] %s | SSBO/stage %u (necesita %u) | samplers/stage %u (necesita %u)"
+               " | img2D %u | storageRange %llu\n",
+               pr.deviceName, pr.limits.maxPerStageDescriptorStorageBuffers, kSSBO,
+               pr.limits.maxPerStageDescriptorSamplers, kSamplers,
+               pr.limits.maxImageDimension2D,
+               (unsigned long long)pr.limits.maxStorageBufferRange);
+  if (pr.limits.maxPerStageDescriptorStorageBuffers < kSSBO ||
+      pr.limits.maxPerStageDescriptorSamplers < kSamplers) {
+    std::fprintf(stderr,
+                 "GPU no soportada: el motor necesita %u SSBO y %u samplers por stage.\n",
+                 kSSBO, kSamplers);
+    return false;
+  }
   VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
   sci.magFilter = VK_FILTER_LINEAR;
   sci.minFilter = VK_FILTER_LINEAR;
