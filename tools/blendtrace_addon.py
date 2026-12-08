@@ -21,7 +21,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 2, 0),
+    "version": (1, 3, 0),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -94,30 +94,175 @@ class BlendTracePreferences(bpy.types.AddonPreferences):
         col.prop(self, "exportador")
 
 
-def _voltear_pases(resultado, ancho, alto):
-    """Invierte cada pase en vertical.
+_CLASES = {
+    "BSDF_PRINCIPLED": "principled",
+    "BSDF_GLASS": "glass",
+    "EMISSION": "emission",
+    "BSDF_EMISSION": "emission",
+    "BSDF_TRANSPARENT": "transparent",
+}
 
-    El EXR se escribe de arriba hacia abajo (convencion OpenEXR, la que leen
-    ffmpeg, Nuke y AE), pero el RenderResult de Blender guarda las lineas de
-    abajo hacia arriba y load_from_file() NO convierte: sin esto la imagen sale
-    espejada en vertical (la esfera del Cornell aparece pegada al techo).
-    """
-    try:
-        import numpy as np
-    except ImportError:
+
+def _origen(socket):
+    """Sigue el enlace hasta el nodo real (los reroute se saltan)."""
+    vistos = set()
+    while socket and socket.is_linked:
+        nodo = socket.links[0].from_node
+        if nodo.type != "REROUTE":
+            return nodo
+        if nodo.as_pointer() in vistos:
+            return None
+        vistos.add(nodo.as_pointer())
+        socket = nodo.inputs[0]
+    return None
+
+
+def _superficie(arbol):
+    """Closure de la salida Surface: (clase, nodo) o ('mix', nodo, fac, a, b)."""
+    salida = arbol.get_output_node("ALL")
+    if not salida:
+        return None
+    return _closure(_origen(salida.inputs.get("Surface")), 0)
+
+
+def _closure(nodo, prof):
+    if nodo is None or prof > 8:
+        return None
+    if nodo.type == "GROUP" and nodo.node_tree:
+        for n in nodo.node_tree.nodes:
+            if n.type == "GROUP_OUTPUT":
+                return _closure(_origen(n.inputs.get("Surface")), prof + 1)
+        return None
+    if nodo.type in _CLASES:
+        return (_CLASES[nodo.type], nodo)
+    if nodo.type == "MIX_SHADER":
+        a = _closure(_origen(nodo.inputs[1]), prof + 1)
+        b = _closure(_origen(nodo.inputs[2]), prof + 1)
+        fac = nodo.inputs[0]
+        if a and b:
+            return ("mix", nodo, fac, a, b)
+    return None
+
+
+def _sumar(sup, w, acc):
+    clase = sup[0]
+    if clase == "mix":
+        fac = sup[2]
+        if fac.is_linked:
+            _sumar(sup[3], w, acc)
+            _sumar(sup[4], w, acc)
+        else:
+            f = float(fac.default_value)
+            _sumar(sup[3], w * (1.0 - f), acc)
+            _sumar(sup[4], w * f, acc)
         return
-    for capa in resultado.layers:
-        for pase in capa.passes:
-            canales = pase.channels
-            if canales <= 0:
-                continue
-            total = ancho * alto * canales
-            if len(pase.rect) != total:
-                continue
-            buf = np.empty(total, dtype=np.float32)
-            pase.rect.foreach_get(buf)
-            buf = np.ascontiguousarray(buf.reshape(alto, ancho, canales)[::-1])
-            pase.rect.foreach_set(buf.ravel())
+    if clase == "transparent":
+        return
+    nodo = sup[1]
+    if clase == "emission":
+        c = nodo.inputs.get("Color")
+        f = nodo.inputs.get("Strength")
+        acc["emi"] = [acc["emi"][k] + (c.default_value[k] if c else 1.0) * w for k in range(3)]
+        acc["fuerza"] += (f.default_value if f else 1.0) * w
+        return
+    if clase == "glass":
+        acc["transmision"] += w
+        acc["rough"] = nodo.inputs["Roughness"].default_value
+        acc["ior"] = nodo.inputs["IOR"].default_value
+        c = nodo.inputs.get("Color")
+        if c:
+            acc["base"] = [acc["base"][k] * (1 - w) + c.default_value[k] * w for k in range(3)]
+        return
+    # Principled
+    b = nodo.inputs
+    misma_cola = nodo.id_data is acc.get("_arbol")
+    if misma_cola:
+        acc["principled"] = acc.get("principled") or nodo
+    if "Base Color" in b:
+        c = b["Base Color"]
+        if not c.is_linked:
+            acc["base"] = [acc["base"][k] * (1 - w) + c.default_value[k] * w for k in range(3)]
+        elif w >= 0.5 and misma_cola:
+            acc["color_link"] = c
+    for nombre, clave in (("Metallic", "metallic"), ("Roughness", "rough"),
+                          ("IOR", "ior"), ("Transmission Weight", "transmision")):
+        if nombre in b:
+            acc[clave] = acc.get(clave, 0.0) + float(b[nombre].default_value) * w
+    if "Emission Color" in b:
+        c = b["Emission Color"]
+        acc["emi"] = [acc["emi"][k] + c.default_value[k] * w for k in range(3)]
+    if "Emission Strength" in b:
+        acc["fuerza"] += float(b["Emission Strength"].default_value) * w
+
+
+class BLENDTRACE_OT_convertir_materiales(bpy.types.Operator):
+    """Deja cada material con un solo Principled equivalente.
+
+    Traduce Glass, Emission, Diffuse/Glossy, Mix Shader con Transparent y los
+    Node Groups a un Principled con los mismos valores, para que el arbol se
+    pueda editar como uno solo (y Cycles y BlendTrace ensenen lo mismo). No
+    borra los nodos viejos: solo reconecta la salida.
+    """
+
+    bl_idname = "blendtrace.convertir_materiales"
+    bl_label = "Convertir materiales a BlendTrace"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        hechos = 0
+        for mat in bpy.data.materials:
+            try:
+                if mat.use_nodes and _convertir_material(mat):
+                    hechos += 1
+            except Exception as exc:  # noqa: BLE001
+                self.report({"WARNING"}, "BlendTrace: %s: %s" % (mat.name, exc))
+        self.report({"INFO"}, "BlendTrace: %d materiales convertidos" % hechos)
+        return {"FINISHED"}
+
+
+def _convertir_material(mat):
+    arbol = mat.node_tree
+    salida = arbol.get_output_node("ALL")
+    nodo_sup = _origen(salida.inputs.get("Surface")) if salida else None
+    if nodo_sup is not None and nodo_sup.type == "BSDF_PRINCIPLED":
+        return False                      # ya es un solo Principled
+    sup = _superficie(arbol)
+    if sup is None:
+        return False
+    acc = {"base": [0.8, 0.8, 0.8], "metallic": 0.0, "rough": 0.5,
+           "ior": 1.45, "transmision": 0.0, "emi": [0.0, 0.0, 0.0], "fuerza": 0.0,
+           "_arbol": arbol}
+    _sumar(sup, 1.0, acc)
+    principled = acc.get("principled")
+    if principled is None:
+        principled = arbol.nodes.new("ShaderNodeBsdfPrincipled")
+        principled.location = (arbol.nodes.get("Material Output").location.x - 320,
+                               arbol.nodes.get("Material Output").location.y)
+    b = principled.inputs
+    if "color_link" in acc:
+        enlace = acc["color_link"]
+        for l in list(b["Base Color"].links):
+            arbol.links.remove(l)
+        arbol.links.new(enlace.links[0].from_socket, b["Base Color"])
+    else:
+        b["Base Color"].default_value = (acc["base"][0], acc["base"][1], acc["base"][2], 1.0)
+    if "Metallic" in b:
+        b["Metallic"].default_value = min(1.0, max(0.0, acc["metallic"]))
+    if "Roughness" in b:
+        b["Roughness"].default_value = min(1.0, max(0.0, acc["rough"]))
+    if "IOR" in b:
+        b["IOR"].default_value = acc["ior"]
+    if "Transmission Weight" in b:
+        b["Transmission Weight"].default_value = min(1.0, max(0.0, acc["transmision"]))
+    if "Emission Color" in b:
+        b["Emission Color"].default_value = (acc["emi"][0], acc["emi"][1], acc["emi"][2], 1.0)
+    if "Emission Strength" in b:
+        b["Emission Strength"].default_value = acc["fuerza"]
+    salida = arbol.get_output_node("ALL")
+    for l in list(salida.inputs["Surface"].links):
+        arbol.links.remove(l)
+    arbol.links.new(principled.outputs[0], salida.inputs["Surface"])
+    return True
 
 
 class BlendTraceEngine(bpy.types.RenderEngine):
@@ -187,8 +332,10 @@ class BlendTraceEngine(bpy.types.RenderEngine):
 
                 resultado = self.begin_result(0, 0, ancho, alto, layer=depsgraph.view_layer.name)
                 try:
+                    # El volteo va SOLO en el motor (BTR_BLENDER_LAYER): hacerlo
+                    # tambien aca invertia los pases de un canal (Depth/AO) y
+                    # dejaba el Combined bien, con lo que el bug no se veia.
                     resultado.load_from_file(exr)
-                    _voltear_pases(resultado, ancho, alto)
                 finally:
                     self.end_result(resultado)
         except Exception as exc:
@@ -230,12 +377,15 @@ class BlendTracePanel(bpy.types.Panel):
         self.layout.prop(context.scene, "blendtrace_spp")
         self.layout.prop(context.scene, "blendtrace_denoise")
         self.layout.prop(context.scene.render, "film_transparent")
+        self.layout.separator()
+        self.layout.operator("blendtrace.convertir_materiales", icon="MATERIAL")
 
 
 def register():
     bpy.utils.register_class(BlendTracePreferences)
     bpy.utils.register_class(BlendTraceEngine)
     bpy.utils.register_class(BlendTracePanel)
+    bpy.utils.register_class(BLENDTRACE_OT_convertir_materiales)
     bpy.types.Scene.blendtrace_denoise = bpy.props.BoolProperty(name="Denoise", default=True)
     bpy.types.Scene.blendtrace_spp = bpy.props.IntProperty(
         name="Muestras", default=64, min=1, max=4096,
@@ -245,6 +395,7 @@ def register():
 
 def unregister():
     del bpy.types.Scene.blendtrace_denoise
+    bpy.utils.unregister_class(BLENDTRACE_OT_convertir_materiales)
     bpy.utils.unregister_class(BlendTracePanel)
     del bpy.types.Scene.blendtrace_spp
     bpy.utils.unregister_class(BlendTraceEngine)
