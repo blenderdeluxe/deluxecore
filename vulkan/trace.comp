@@ -1378,6 +1378,52 @@ vec3 sheen_sample(vec3 n, vec3 V, float rough, vec2 u, out float factor) {
   return normalize(T * lo.x + B * lo.y + n * lo.z);
 }
 
+// Radiancia de las luces de area/disco que el rayo de CAMARA ve directamente.
+// Las luces no son geometria (no estan en el BVH), asi que el rayo primario las
+// atraviesa: sin esto el pase de emision sale negro donde hay una lampara y el
+// bloom de post no tiene de donde sacar el halo. Se suma SOLO al pase de
+// emision, nunca al beauty (que ya recibe la luz por NEE en las superficies).
+vec3 luz_a_camara(vec3 o, vec3 d, out float dist) {
+  dist = 1e30;
+  vec3 suma = vec3(0.0);
+  int nluces = int(params.counts.z);
+  for (int i = 0; i < nluces; i++) {
+    Light L = lights[i];
+    if (L.props.w >= 0.5) continue;            // solo luces de area
+    int forma = int(L.pos.w + 0.5);            // 0 cuadrado, 1 rect, 2 disco, 3 elipse
+    vec3 nL = normalize(L.dir.xyz);
+    float den = dot(d, nL);
+    if (abs(den) < 1e-6) continue;
+    float tt = dot(L.pos.xyz - o, nL) / den;
+    if (tt <= 0.0 || tt >= dist) continue;
+    vec3 p = o + d * tt;
+    vec3 rel = p - L.pos.xyz;
+    vec3 t1 = L.eje_u.xyz;
+    if (dot(t1, t1) < 1e-6) t1 = abs(nL.z) < 0.9 ? cross(nL, vec3(0, 0, 1)) : cross(nL, vec3(1, 0, 0));
+    t1 = normalize(t1 - nL * dot(nL, t1));
+    vec3 t2 = normalize(cross(nL, t1));
+    float sx = max(0.001, L.props.y);
+    float sy = max(0.001, L.dir.w);
+    bool dentro;
+    float area;
+    if (forma == 2 || forma == 3) {
+      vec2 q = vec2(dot(rel, t1) / max(1e-6, sx), dot(rel, t2) / max(1e-6, sy));
+      dentro = dot(q, q) <= 0.25;
+      area = 3.14159265 * sx * sy;
+    } else {
+      dentro = abs(dot(rel, t1)) <= 0.5 * sx && abs(dot(rel, t2)) <= 0.5 * sy;
+      area = sx * sy;
+    }
+    if (!dentro) continue;
+    // Una lampara detras de una pared no se ve: rayo de sombra hasta ella.
+    if (ocluido(p + nL * 1e-3, -d, max(1e-3, tt - 1e-3))) continue;
+    // Potencia -> radiancia de un emisor lambertiano.
+    suma += L.color.rgb * (L.props.x / max(1e-6, area * 3.14159265));
+    dist = tt;
+  }
+  return suma;
+}
+
 vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 px, int reb,
                  vec3 alb, float rough, out vec3 esp_out) {
   vec3 acum = vec3(0);
@@ -1858,6 +1904,12 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
   vec3 alb_ant = vec3(0.5);
   float rough_ant = 0.5;
   for (int reb = 0; reb < int(params.dims.w); reb++) {
+    // Lamparas visibles a camara: solo al pase de emision (bloom/post).
+    if (reb == 0) {
+      float dcam;
+      vec3 lv = luz_a_camara(o, d, dcam);
+      if (dcam < 1e29) ps.emi += lv;
+    }
     float t; int ti; float u, v;
     bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
     float tmax = hay_geo ? t : 1e30;
