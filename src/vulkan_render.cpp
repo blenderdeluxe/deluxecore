@@ -2281,7 +2281,11 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
     const int GW = 256, GH = 128;
-    cdf_entorno.assign((size_t)GW * GH, 0.0f);
+    // CDF en dos niveles: marginal de filas (GH) + condicional de columnas por
+    // fila (GW*GH). Mismas probabilidades por celda que la CDF plana, pero el
+    // muestreo son dos buscas de 7 y 8 pasos sobre 128 y 256 floats en vez de
+    // una de 12 sobre 32.768 (menos saltos aleatorios sobre `extra`).
+    std::vector<double> lum_celda((size_t)GW * GH, 0.0), fila((size_t)GH, 0.0);
     double total = 0.0, suma_sin = 0.0;
     for (int cy = 0; cy < GH; cy++) {
       double th = M_PI * (cy + 0.5) / GH;
@@ -2295,15 +2299,31 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         for (int y = y0; y < std::min(y1, em.h); y++)
           for (int x = a0; x < std::min(a1, em.w); x++, n++) acc += lum_texel(x, y);
         double lum = n ? acc / n : 0.0;
-        total += lum * st;
+        double w = lum * st;
+        lum_celda[(size_t)cy * GW + cx] = w;
+        fila[cy] += w;
+        total += w;
         suma_sin += st;
-        cdf_entorno[(size_t)cy * GW + cx] = (float)total;
       }
     }
+    cdf_entorno.assign((size_t)GW * GH + GH, 0.0f);
     if (total > 1e-9) {
-      for (auto &v : cdf_entorno) v = (float)(v / total);
+      double acum = 0.0;
+      for (int cy = 0; cy < GH; cy++) {
+        double acf = 0.0, den = (fila[cy] > 1e-12) ? fila[cy] : 1.0;
+        for (int cx = 0; cx < GW; cx++) {
+          acf += lum_celda[(size_t)cy * GW + cx];
+          cdf_entorno[(size_t)cy * GW + cx] = (float)(acf / den);
+        }
+        acum += fila[cy];
+        cdf_entorno[(size_t)GW * GH + cy] = (float)(acum / total);
+      }
     } else {
-      for (int c = 0; c < GW * GH; c++) cdf_entorno[c] = float(c + 1) / float(GW * GH);
+      for (int cy = 0; cy < GH; cy++) {
+        for (int cx = 0; cx < GW; cx++)
+          cdf_entorno[(size_t)cy * GW + cx] = float(cx + 1) / float(GW);
+        cdf_entorno[(size_t)GW * GH + cy] = float(cy + 1) / float(GH);
+      }
     }
     double lum_media = (suma_sin > 1e-12) ? (total / suma_sin) : 0.0;
     Light L;

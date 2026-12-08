@@ -1262,7 +1262,11 @@ float pdf_entorno(vec3 d) {
   int cy = clamp(int(uv.y * float(ENV_GH)), 0, ENV_GH - 1);
   int c = cy * ENV_GW + cx;
   int base = int(params.entorno.z);
-  float p = extra[base + c] - (c > 0 ? extra[base + c - 1] : 0.0);
+  // p(celda) = p(fila) * p(columna | fila)
+  float pr = extra[base + ENV_GW * ENV_GH + cy] -
+             (cy > 0 ? extra[base + ENV_GW * ENV_GH + cy - 1] : 0.0);
+  float pc = extra[base + c] - (cx > 0 ? extra[base + c - 1] : 0.0);
+  float p = pr * pc;
   float theta = uv.y * PI;
   // dW = 2 pi^2 sin(theta) du dv ; la celda tiene densidad uniforme
   return p * float(ENV_GW * ENV_GH) / (2.0 * PI * PI * max(1e-3, sin(theta)));
@@ -1270,19 +1274,32 @@ float pdf_entorno(vec3 d) {
 
 // elige una direccion del entorno con probabilidad proporcional a
 // luminancia * sin(theta) (CDF 64x32 construida en el host)
-vec3 muestrear_entorno(float u1, float u2, float u3, out float pdf) {
+vec3 muestrear_entorno(float u1, float u2, float u3, float u4, out float pdf) {
   int base = int(params.entorno.z);
   int n = ENV_GW * ENV_GH;
-  int lo = 0, hi = n - 1;
-  for (int it = 0; it < 12; it++) {
+  int bm = base + n;                       // marginal de filas
+  // 1) fila por la marginal (7 pasos sobre ENV_GH floats)
+  int lo = 0, hi = ENV_GH - 1;
+  for (int it = 0; it < 8; it++) {
     if (lo >= hi) break;
     int mid = (lo + hi) >> 1;
-    if (extra[base + mid] <= u1) lo = mid + 1; else hi = mid;
+    if (extra[bm + mid] <= u1) lo = mid + 1; else hi = mid;
   }
-  int celda = clamp(lo, 0, n - 1);
-  float p_celda = extra[base + celda] - (celda > 0 ? extra[base + celda - 1] : 0.0);
-  float cu = (float(celda % ENV_GW) + u2) / float(ENV_GW);
-  float cv = (float(celda / ENV_GW) + u3) / float(ENV_GH);
+  int cy = clamp(lo, 0, ENV_GH - 1);
+  float p_fila = extra[bm + cy] - (cy > 0 ? extra[bm + cy - 1] : 0.0);
+  // 2) columna por la condicional de esa fila (8 pasos sobre ENV_GW floats)
+  int bf = base + cy * ENV_GW;
+  int lo2 = 0, hi2 = ENV_GW - 1;
+  for (int it = 0; it < 9; it++) {
+    if (lo2 >= hi2) break;
+    int mid = (lo2 + hi2) >> 1;
+    if (extra[bf + mid] <= u2) lo2 = mid + 1; else hi2 = mid;
+  }
+  int cx = clamp(lo2, 0, ENV_GW - 1);
+  float p_col = extra[bf + cx] - (cx > 0 ? extra[bf + cx - 1] : 0.0);
+  float p_celda = p_fila * p_col;
+  float cu = (float(cx) + u3) / float(ENV_GW);
+  float cv = (float(cy) + u4) / float(ENV_GH);
   float theta = (1.0 - cv) * PI;      // v = 0 es el nadir
   float phi = (cu - 0.5) * 2.0 * PI;
   float st = sin(theta);
@@ -1467,7 +1484,7 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
     float pdf_ent = 0.0;
     float peso_mis = 1.0;           // lo fija la rama del entorno o la del triangulo
     if (es_ent) {                   // entorno equirect: direccion por importancia
-      dir = muestrear_entorno(rnd(rng), rnd(rng), rnd(rng), pdf_ent);
+      dir = muestrear_entorno(rnd(rng), rnd(rng), rnd(rng), rnd(rng), pdf_ent);
       // el cielo no esta a distancia infinita "sin geometria": hay que tirar el
       // rayo de sombra igual, o la esfera no ocluye nada y todo sale de mas
       if (ocluido(p + n * 1e-3, dir, 1e29)) continue;
