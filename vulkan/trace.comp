@@ -1113,8 +1113,11 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
   // Rugosidad efectiva del primer impacto: la usa el denoiser para no borrar un
   // reflejo nitido (vidrio pulido) y limpiar mas donde el especular es rugoso.
   rough = (m.rtex.x > -0.5) ? muestrear_textura(int(m.rtex.x), uv_t, gu, gv).r : m.props.y;
-  // BTRG: el segundo programa manda sobre el valor fijo y sobre la textura.
-  if (rvm.x >= 0.0) rough = rvm.x;
+  // BTRG: el segundo programa manda sobre el valor fijo y sobre la textura,
+  // pero solo si escribe Roughness. Si escribe Metallic, este pase no la usa:
+  // antes se colaba el metal como si fuera rugosidad y el denoiser guiaba el
+  // filtro especular con el mapa de metalicidad.
+  if (rvm.x >= 0.0 && int(m.mtex.y + 0.5) != 1) rough = rvm.x;
   ao = ao_muestra(pos, n_geo, n_map, bn(px, 2, int(semilla & 7u)), hash_u(uint(px.x) * 733u + uint(px.y) * 929u + semilla * 7919u) | 1u);
 }
 

@@ -245,6 +245,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       s.mats[i].vm_cnt = (int)uvt[9];
       s.mats[i].vm_out = (int)uvt[10];
     }
+    if (magic[3] >= 'G') {
+      s.mats[i].vm2_off = (int)uvt[11];
+      s.mats[i].vm2_cnt = (int)uvt[12];
+      s.mats[i].vm2_out = (int)uvt[13];
+      s.mats[i].vm2_socket = (int)uvt[14];
+    }
     if (magic[3] >= 'H') {
       s.mats[i].vm3_off = (int)uvt[16];
       s.mats[i].vm3_cnt = (int)uvt[17];
@@ -259,10 +265,6 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       // el plano se quema en blanco y negro.
       s.mats[i].bump_strength = uvt[19] *
           (std::getenv("BTR_BUMP_ESCALA") ? (float)std::atof(std::getenv("BTR_BUMP_ESCALA")) : 2.8f);
-      s.mats[i].vm2_off = (int)uvt[11];
-      s.mats[i].vm2_cnt = (int)uvt[12];
-      s.mats[i].vm2_out = (int)uvt[13];
-      s.mats[i].vm2_socket = (int)uvt[14];
     }
   }
 
@@ -2006,6 +2008,31 @@ static uint32_t murmur3_32(const void *key, size_t len, uint32_t seed) {
   h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
   return h;
 }
+// JSON no admite comillas ni barras sin escapar: un objeto llamado
+// Mesa "grande" rompia el manifiesto y el nodo Cryptomatte lo descartaba.
+static std::string escapar_json(const std::string &s) {
+  std::string o;
+  o.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"':  o += "\\\""; break;
+      case '\\': o += "\\\\"; break;
+      case '\n': o += "\\n"; break;
+      case '\r': o += "\\r"; break;
+      case '\t': o += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char b[8];
+          std::snprintf(b, sizeof b, "\\u%04x", c);
+          o += b;
+        } else {
+          o += (char)c;
+        }
+    }
+  }
+  return o;
+}
+
 static float hash_a_float(uint32_t m) {
   uint32_t exp = (m >> 23) & 255u;
   if (exp == 0u || exp == 255u) m ^= (1u << 23);
@@ -2196,6 +2223,14 @@ static bool escribir_exr(const char *ruta, int w, int h,
     };
     construir_crypto(crypto, crypto_obj, noms_obj, cb_obj);
     construir_crypto(crypto + (crypto ? (size_t)n * crypto_obj * 4 : 0), crypto_mat, noms_mat, cb_mat);
+    // Mismo volteo que el resto de los pases: Blender carga el EXR tal cual y
+    // espera las filas de abajo hacia arriba. Sin esto el beauty salia derecho
+    // y las capas Crypto* espejadas: el cuentagotas seleccionaba el objeto
+    // equivocado (la esfera del Cornell aparecia en la mitad opuesta).
+    if (std::getenv("BTR_BLENDER_LAYER")) {
+      for (auto &buf : cb_obj) voltear_filas(buf, w, h, 4);
+      for (auto &buf : cb_mat) voltear_filas(buf, w, h, 4);
+    }
 
     auto insertar_crypto = [&](std::vector<std::vector<float>> &bufs, const char *pase) {
       for (size_t v = 0; v < bufs.size(); v++) {
@@ -2236,7 +2271,7 @@ static bool escribir_exr(const char *ruta, int w, int h,
           char h[16];
           std::snprintf(h, sizeof h, "%08x", murmur3_32(noms[i].data(), noms[i].size(), 0));
           if (i) js += ",";
-          js += "\"" + noms[i] + "\":\"" + h + "\"";
+          js += "\"" + escapar_json(noms[i]) + "\":\"" + h + "\"";
         }
         js += "}";
         hd.insert(base + "manifest", StringAttribute(js));
