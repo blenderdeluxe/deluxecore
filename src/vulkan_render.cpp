@@ -93,6 +93,23 @@ struct Tri {
   int obj = -1;   // indice en Scene::objetos
 };
 
+// TLAS/BLAS: una malla que se repite se sube UNA vez en espacio local y cada
+// instancia guarda su matriz. El shader convierte el triangulo a mundo al
+// golpearlo, asi normal_mapeada/gradientes_uv/bump siguen viendo lo mismo.
+struct InstanciaBLAS {
+  float o2w[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};   // 3 filas (xyz + t)
+  float w2o[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+  float bmin[3] = {0, 0, 0}, bmax[3] = {1, 1, 1};            // caja local
+  float wmin[3] = {0, 0, 0}, wmax[3] = {0, 0, 0};            // caja en mundo (TLAS)
+  int rango = -1;     // indice en Scene::blas_rangos
+  int obj_id = -1;    // indice en Scene::objetos
+};
+
+struct RangoBLAS {
+  int ini = 0, fin = 0;   // indices en Scene::tris (ya desplazados)
+  int raiz = -1;          // nodo raiz dentro del arbol compartido
+};
+
 struct Light {
   int tipo = 1;
   Vec3 pos, dir{0, 0, -1}, color{1, 1, 1};
@@ -125,6 +142,11 @@ struct Scene {
   std::vector<Tri> tris;
   std::vector<ObjXform> objetos;
   std::vector<float> vm_instr, vm_const;   // BTRF: bytecode de nodos
+  // TLAS/BLAS: mallas unicas + instancias. n_mundo separa los triangulos en
+  // mundo (los que van al BVH de siempre) de los que viven en local (BLAS).
+  std::vector<RangoBLAS> blas_rangos;
+  std::vector<InstanciaBLAS> instancias;
+  int n_mundo = 0;
   std::vector<std::string> nombres_mat, nombres_obj;   // BTRI: Cryptomatte
   std::vector<Light> lights;
   std::vector<float> tex_data;          // BTR5/6: RGBA8 empaquetado en 1 float
@@ -335,6 +357,9 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     s.tex_metas = metas;
   }
 
+  // Triangulos de las mallas deduplicadas: se agregan al final para no mover
+  // los indices de los triangulos en mundo que ya usa el BVH.
+  std::vector<Tri> blas_pend;
   uint32_t nmallas = 0;
   std::fread(&nmallas, 4, 1, f);
   for (uint32_t m = 0; m < nmallas; m++) {
@@ -381,6 +406,31 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     }
     if (nv == 0) { lmin[0] = lmin[1] = lmin[2] = 0; lmax[0] = lmax[1] = lmax[2] = 1; }
 
+    // Deduplicar: la malla se sube una sola vez en espacio local y cada
+    // instancia aporta su matriz (TLAS). Las emisivas NO se deduplican porque
+    // el Light BVH las muestrea y necesita sus triangulos en mundo.
+    bool malla_emite = false;
+    for (const TLocal &tl : tris)
+      if (tl.mat < s.mats.size() && s.mats[tl.mat].emi_pow > 1e-4f) { malla_emite = true; break; }
+    const bool dedupe = ninst >= 2 && !malla_emite && !std::getenv("BTR_TLAS_OFF");
+    int rango_blas = -1;
+    if (dedupe) {
+      rango_blas = (int)s.blas_rangos.size();
+      RangoBLAS rango;
+      rango.ini = (int)blas_pend.size();
+      for (const TLocal &tl : tris) {
+        if (tl.a >= nv || tl.b >= nv || tl.c >= nv) continue;
+        Tri tri;
+        tri.a = p[tl.a]; tri.b = p[tl.b]; tri.c = p[tl.c];
+        tri.na = n[tl.a]; tri.nb = n[tl.b]; tri.nc = n[tl.c];
+        tri.ua = uv[tl.a]; tri.ub = uv[tl.b]; tri.uc = uv[tl.c];
+        tri.mat = (int)tl.mat; tri.obj = -1;
+        blas_pend.push_back(tri);
+      }
+      rango.fin = (int)blas_pend.size();
+      s.blas_rangos.push_back(rango);
+    }
+
     for (uint32_t ins = 0; ins < ninst; ins++) {
       float M[16];
       if (ninst == 1 && mats.empty()) {
@@ -421,6 +471,26 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
       }
       const int idx_obj = (int)s.objetos.size();
       s.objetos.push_back(obj);
+      if (dedupe) {
+        InstanciaBLAS ib;
+        for (int k = 0; k < 12; k++) ib.o2w[k] = M[k];
+        for (int k = 0; k < 12; k++) ib.w2o[k] = obj.w2o[k];
+        for (int k = 0; k < 3; k++) { ib.bmin[k] = lmin[k]; ib.bmax[k] = lmax[k]; }
+        ib.rango = rango_blas;
+        ib.obj_id = idx_obj;
+        // caja en mundo: los 8 vertices de la caja local transformados
+        float mnw[3] = {1e30f, 1e30f, 1e30f}, mxw[3] = {-1e30f, -1e30f, -1e30f};
+        for (int c = 0; c < 8; c++) {
+          Vec3 q((c & 1) ? lmax[0] : lmin[0], (c & 2) ? lmax[1] : lmin[1], (c & 4) ? lmax[2] : lmin[2]);
+          Vec3 w = xf(q);
+          mnw[0] = std::min(mnw[0], w.x); mxw[0] = std::max(mxw[0], w.x);
+          mnw[1] = std::min(mnw[1], w.y); mxw[1] = std::max(mxw[1], w.y);
+          mnw[2] = std::min(mnw[2], w.z); mxw[2] = std::max(mxw[2], w.z);
+        }
+        for (int k = 0; k < 3; k++) { ib.wmin[k] = mnw[k]; ib.wmax[k] = mxw[k]; }
+        s.instancias.push_back(ib);
+        continue;   // no se expande: vive en el BLAS
+      }
       auto xfn = [&](const Vec3 &q) {
         Vec3 r(M[0] * q.x + M[1] * q.y + M[2] * q.z,
                M[4] * q.x + M[5] * q.y + M[6] * q.z,
@@ -514,6 +584,12 @@ static bool leer_btr(const char *ruta, Scene &s, std::string &error) {
     leer_nombres(s.nombres_obj);
   }
   std::fclose(f);
+  if (!blas_pend.empty()) {
+    const int base = (int)s.tris.size();
+    for (auto &r : s.blas_rangos) { r.ini += base; r.fin += base; }
+    s.tris.insert(s.tris.end(), blas_pend.begin(), blas_pend.end());
+  }
+  s.n_mundo = (int)s.tris.size() - (int)blas_pend.size();
   if (s.mats.empty()) s.mats.push_back(Material());
   return true;
 }
@@ -660,6 +736,45 @@ static int construir_bvh(std::vector<Tri> &tris, std::vector<int> &idx, std::vec
   nodos[nodo].hijos[1] = 0;
   int izq = construir_bvh(tris, idx, nodos, inicio, medio);
   int der = construir_bvh(tris, idx, nodos, medio, fin);
+  nodos[nodo].hijos[2] = izq;
+  nodos[nodo].hijos[3] = der;
+  return nodo;
+}
+
+// TLAS: mismo nodo que el BVH (hijos[1] > 0 = hoja con (start, count) de
+// instancias). Se parte por la mediana del centroide en el eje mas largo.
+static int construir_tlas(std::vector<InstanciaBLAS> &inst, std::vector<NodoBVH> &nodos,
+                          std::vector<int> &idx, int inicio, int fin) {
+  int nodo = (int)nodos.size();
+  nodos.push_back(NodoBVH());
+  float mn[3] = {1e30f, 1e30f, 1e30f}, mx[3] = {-1e30f, -1e30f, -1e30f};
+  for (int i = inicio; i < fin; i++) {
+    const InstanciaBLAS &b = inst[idx[i]];
+    for (int k = 0; k < 3; k++) { mn[k] = std::min(mn[k], b.wmin[k]); mx[k] = std::max(mx[k], b.wmax[k]); }
+  }
+  NodoBVH &n = nodos[nodo];
+  for (int k = 0; k < 3; k++) { n.bmin[k] = mn[k]; n.bmax[k] = mx[k]; }
+  n.bmin[3] = n.bmax[3] = 0.0f;
+  n.hijos[0] = inicio; n.hijos[1] = fin - inicio; n.hijos[2] = -1; n.hijos[3] = -1;
+  if (fin - inicio <= 4) return nodo;
+
+  int eje = 0;
+  float mejor = -1.0f;
+  for (int k = 0; k < 3; k++) {
+    float d = mx[k] - mn[k];
+    if (d > mejor) { mejor = d; eje = k; }
+  }
+  auto centro = [&](int i) {
+    const InstanciaBLAS &b = inst[i];
+    return eje == 0 ? (b.wmin[0] + b.wmax[0]) * 0.5f
+         : eje == 1 ? (b.wmin[1] + b.wmax[1]) * 0.5f
+                    : (b.wmin[2] + b.wmax[2]) * 0.5f;
+  };
+  std::sort(idx.begin() + inicio, idx.begin() + fin,
+            [&](int a, int b) { return centro(a) < centro(b); });
+  int medio = (inicio + fin) / 2;
+  int izq = construir_tlas(inst, nodos, idx, inicio, medio);
+  int der = construir_tlas(inst, nodos, idx, medio, fin);
   nodos[nodo].hijos[2] = izq;
   nodos[nodo].hijos[3] = der;
   return nodo;
@@ -2410,12 +2525,27 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     std::printf("BlendTrace Vulkan | nombres: %zu materiales, %zu objetos\n",
                 s.nombres_mat.size(), s.nombres_obj.size());
 
-  // BVH
+  // BVH del mundo (triangulos expandidos) + un BLAS por malla unica.
   std::vector<Tri> tris = s.tris;
+  std::vector<NodoBVH> nodos;
+  const int n_mundo = std::min<int>(s.n_mundo, (int)tris.size());
+  // Un solo array de indices: cada arbol (mundo y cada BLAS) ocupa su tramo y
+  // las hojas guardan posiciones dentro de el, que es lo que lee el shader.
   std::vector<int> idx(tris.size());
   for (size_t i = 0; i < idx.size(); i++) idx[i] = (int)i;
-  std::vector<NodoBVH> nodos;
-  if (!tris.empty()) construir_bvh(tris, idx, nodos, 0, (int)tris.size());
+  if (n_mundo > 0) construir_bvh(tris, idx, nodos, 0, n_mundo);
+  for (auto &r : s.blas_rangos) {
+    if (r.fin <= r.ini) continue;
+    r.raiz = construir_bvh(tris, idx, nodos, r.ini, r.fin);
+  }
+  std::vector<NodoBVH> tlas;
+  if (!s.instancias.empty()) {
+    std::vector<int> idx_inst(s.instancias.size());
+    for (size_t i = 0; i < idx_inst.size(); i++) idx_inst[i] = (int)i;
+    construir_tlas(s.instancias, tlas, idx_inst, 0, (int)idx_inst.size());
+    std::printf("TLAS: %zu instancias, %zu nodos | BLAS: %zu mallas | tris mundo %d de %zu\n",
+                s.instancias.size(), tlas.size(), s.blas_rangos.size(), n_mundo, tris.size());
+  }
 
   VkCtx c;
   if (!iniciar_vulkan(c)) return false;
@@ -2597,6 +2727,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   std::vector<int> bucket_de, capa_de;
   int base_entorno = -1;   // base de la CDF del entorno dentro de `extra`
   int base_objetos = -1;   // base de la tabla de objetos dentro de `extra`
+  int base_inst = -1;      // tabla de instancias (32 floats por instancia)
+  int base_tlas = -1;      // nodos del TLAS (12 floats por nodo)
   int base_vm_i = -1, base_vm_c = -1;   // bases del bytecode de la VM
   if (!crear_texturas_vk(c, s, buckets, bucket_de, capa_de)) return false;
   {
@@ -2644,6 +2776,31 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
         float *o = extra.data() + base_objetos + i * 24;
         for (int k = 0; k < 12; k++) o[k] = ob.w2o[k];
         for (int k = 0; k < 3; k++) { o[12 + k] = ob.bmin[k]; o[15 + k] = ob.bmax[k]; }
+      }
+    }
+    // Tabla de instancias: w2o, o2w, caja local, raiz del BLAS e id de objeto.
+    if (!s.instancias.empty()) {
+      base_inst = (int)extra.size();
+      extra.resize(extra.size() + 32 * s.instancias.size(), 0.0f);
+      for (size_t i = 0; i < s.instancias.size(); i++) {
+        const InstanciaBLAS &ib = s.instancias[i];
+        float *o = extra.data() + base_inst + i * 32;
+        for (int k = 0; k < 12; k++) o[k] = ib.w2o[k];
+        for (int k = 0; k < 12; k++) o[12 + k] = ib.o2w[k];
+        for (int k = 0; k < 3; k++) { o[24 + k] = ib.bmin[k]; o[27 + k] = ib.bmax[k]; }
+        o[30] = (ib.rango >= 0 && ib.rango < (int)s.blas_rangos.size())
+                    ? (float)s.blas_rangos[ib.rango].raiz : -1.0f;
+        o[31] = (float)ib.obj_id;
+      }
+    }
+    if (!tlas.empty()) {
+      base_tlas = (int)extra.size();
+      extra.resize(extra.size() + 12 * tlas.size(), 0.0f);
+      for (size_t i = 0; i < tlas.size(); i++) {
+        float *o = extra.data() + base_tlas + i * 12;
+        for (int k = 0; k < 3; k++) { o[k] = tlas[i].bmin[k]; o[4 + k] = tlas[i].bmax[k]; }
+        o[3] = 0.0f; o[7] = 0.0f;
+        for (int k = 0; k < 4; k++) o[8 + k] = (float)tlas[i].hijos[k];
       }
     }
     // VM de nodos: instrucciones (8 floats) y pool de constantes, al final.
@@ -2831,6 +2988,10 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     p[2357] = (uint32_t)crypto_obj;                                           // ranks objeto
     p[2358] = (uint32_t)((size_t)w * h * 5 + (size_t)w * h * crypto_obj);     // base CryptoMaterial
     p[2359] = (uint32_t)crypto_mat;                                           // ranks material
+    p[2360] = (uint32_t)(base_inst >= 0 ? base_inst : 0);                     // tlas.x
+    p[2361] = (uint32_t)s.instancias.size();                                  // tlas.y
+    p[2362] = (uint32_t)(base_tlas >= 0 ? base_tlas : 0);                     // tlas.z
+    p[2363] = (uint32_t)tlas.size();                                          // tlas.w
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }

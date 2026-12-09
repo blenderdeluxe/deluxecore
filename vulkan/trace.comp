@@ -38,6 +38,9 @@ struct Params {
   uvec4 crypto;   // x = base del bloque CryptoObject, y = sus ranks,
                   // z = base del bloque CryptoMaterial, w = sus ranks.
                   // Ranks 0 = ese pase esta apagado (los dos son opcionales)
+  uvec4 tlas;     // x = base de la tabla de instancias en extra (32 floats),
+                  // y = numero de instancias, z = base de los nodos del TLAS
+                  // (12 floats), w = numero de nodos. y = 0 -> sin instancing
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -892,37 +895,59 @@ bool interseccion(int i, vec3 o, vec3 d, inout float t_mejor, out float u_out, o
   return false;
 }
 
-bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out float u_sal, out float v_sal) {
-  if (params.counts.x == 0u) return false;
-  vec3 dd = vec3(abs(d.x) < 1e-20 ? 1e-20 : d.x,
-                 abs(d.y) < 1e-20 ? 1e-20 : d.y,
-                 abs(d.z) < 1e-20 ? 1e-20 : d.z);
-  vec3 inv = 1.0 / dd;
+// --- TLAS/BLAS -------------------------------------------------------------
+// Las mallas que se repiten se suben una vez en espacio local; la instancia
+// guarda w2o (para llevar el rayo a local) y o2w (para devolver el triangulo a
+// mundo). Asi normal_mapeada, gradientes_uv y el Bump siguen viendo geometria
+// en mundo y no hay que tocar su matematica.
+mat3 filas3(int b, int off) {
+  // 3 filas de 4 floats guardadas seguidas; el mat3 resultante multiplica
+  // correctamente por la izquierda (columnas = columnas de esas filas).
+  return mat3(extra[b + off + 0], extra[b + off + 4], extra[b + off + 8],
+              extra[b + off + 1], extra[b + off + 5], extra[b + off + 9],
+              extra[b + off + 2], extra[b + off + 6], extra[b + off + 10]);
+}
+
+Tri tri_a_mundo(Tri tr, int inst) {
+  if (inst < 0) return tr;
+  int b = int(params.tlas.x) + inst * 32;
+  mat3 W = filas3(b, 0);                      // w2o (rotacion)
+  mat3 M = filas3(b, 12);                     // o2w (rotacion)
+  vec3 tm = vec3(extra[b + 15], extra[b + 19], extra[b + 23]);
+  tr.a.xyz = M * tr.a.xyz + tm;
+  tr.b.xyz = M * tr.b.xyz + tm;
+  tr.c.xyz = M * tr.c.xyz + tm;
+  // La normal va con la inversa traspuesta: w2o traspuesta.
+  tr.na.xyz = normalize(transpose(W) * tr.na.xyz);
+  tr.nb.xyz = normalize(transpose(W) * tr.nb.xyz);
+  tr.nc.xyz = normalize(transpose(W) * tr.nc.xyz);
+  tr.uv1.z = extra[b + 31];                   // id de objeto de la instancia
+  return tr;
+}
+
+// Recorrido de un arbol de nodos (el del mundo o el de un BLAS). o/d ya estan
+// en su espacio; con d sin normalizar, t sigue en unidades de mundo.
+void bvh_traza(int raiz, vec3 o, vec3 d, vec3 inv, float tmax,
+               inout float mejor, inout int tri_sal, inout float u_sal, inout float v_sal) {
+  if (raiz < 0) return;
   int pila[48];
-  float pila_t[48];          // tnear de cada nodo apilado: evita re-probar la caja
+  float pila_t[48];
   int sp = 0;
-  pila[sp] = 0; pila_t[sp] = 0.0; sp++;
-  float mejor = tmax;
-  bool hay = false;
+  pila[sp] = raiz; pila_t[sp] = 0.0; sp++;
   int total_nodos = int(params.counts.y);
   while (sp > 0) {
     sp--;
     int ni = pila[sp];
     if (ni < 0 || ni >= total_nodos) continue;
     Node n = nodes[ni];
-    if (pila_t[sp] > mejor) continue;      // ya hay un impacto mas cercano
+    if (pila_t[sp] > mejor) continue;
     if (n.hijos.y > 0) {
       for (int k = 0; k < n.hijos.y; k++) {
         int h = int(indices[n.hijos.x + k]);
         float u, v;
-        if (interseccion(h, o, d, mejor, u, v)) {
-          hay = true; tri_sal = h; u_sal = u; v_sal = v;
-        }
+        if (interseccion(h, o, d, mejor, u, v)) { tri_sal = h; u_sal = u; v_sal = v; }
       }
     } else {
-      // Recorrido ordenado: se prueban las dos cajas y se apila primero la
-      // LEJANA, para sacar antes la cercana. Asi `mejor` baja enseguida y las
-      // ramas de atras se podan con una sola prueba de caja.
       if (sp + 2 <= 48) {
         float t0, t1;
         Node a = nodes[n.hijos.z];
@@ -945,8 +970,75 @@ bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal, out fl
       }
     }
   }
+}
+
+bool trazar(vec3 o, vec3 d, float tmax, out float t_sal, out int tri_sal,
+            out float u_sal, out float v_sal, out int inst_sal) {
+  t_sal = tmax; tri_sal = -1; u_sal = 0.0; v_sal = 0.0; inst_sal = -1;
+  if (params.counts.x == 0u && params.tlas.y == 0u) return false;
+  vec3 dd = vec3(abs(d.x) < 1e-20 ? 1e-20 : d.x,
+                 abs(d.y) < 1e-20 ? 1e-20 : d.y,
+                 abs(d.z) < 1e-20 ? 1e-20 : d.z);
+  vec3 inv = 1.0 / dd;
+  float mejor = tmax;
+  int ti = -1;
+  float u = 0.0, v = 0.0;
+
+  // 1) geometria en mundo (mallas emisivas y objetos sin instancias repetidas)
+  if (params.counts.x > 0u) bvh_traza(0, o, d, inv, tmax, mejor, ti, u, v);
+
+  // 2) instancias: TLAS -> BLAS
+  int n_inst = int(params.tlas.y);
+  int base_i = int(params.tlas.x);
+  int base_t = int(params.tlas.z);
+  int n_t = int(params.tlas.w);
+  if (n_inst > 0 && n_t > 0) {
+    int tpila[32];
+    int ts = 0;
+    tpila[ts++] = 0;
+    while (ts > 0) {
+      int ni = tpila[--ts];
+      if (ni < 0 || ni >= n_t) continue;
+      int nt = base_t + ni * 12;
+      vec4 bmn = vec4(extra[nt + 0], extra[nt + 1], extra[nt + 2], 0.0);
+      vec4 bmx = vec4(extra[nt + 4], extra[nt + 5], extra[nt + 6], 0.0);
+      float t0, t1;
+      if (!rayo_caja(o, inv, bmn, bmx, mejor, t0)) continue;
+      int inicio = int(extra[nt + 8]);
+      int cuenta = int(extra[nt + 9]);
+      if (cuenta > 0) {
+        for (int k = 0; k < cuenta; k++) {
+          int ii = inicio + k;
+          int b = base_i + ii * 32;
+          mat3 W = filas3(b, 0);
+          vec3 tw = vec3(extra[b + 3], extra[b + 7], extra[b + 11]);
+          vec3 ol = W * o + tw;
+          vec3 dl = W * d;                 // sin normalizar: t en unidades de mundo
+          vec3 ddl = vec3(abs(dl.x) < 1e-20 ? 1e-20 : dl.x,
+                          abs(dl.y) < 1e-20 ? 1e-20 : dl.y,
+                          abs(dl.z) < 1e-20 ? 1e-20 : dl.z);
+          vec3 invl = 1.0 / ddl;
+          vec4 lmn = vec4(extra[b + 24], extra[b + 25], extra[b + 26], 0.0);
+          vec4 lmx = vec4(extra[b + 27], extra[b + 28], extra[b + 29], 0.0);
+          float tl0;
+          if (!rayo_caja(ol, invl, lmn, lmx, mejor, tl0)) continue;
+          int raiz = int(extra[b + 30]);
+          float antes = mejor;
+          bvh_traza(raiz, ol, dl, invl, mejor, mejor, ti, u, v);
+          if (mejor < antes) inst_sal = ii;
+        }
+      } else if (ts + 2 <= 32) {
+        tpila[ts++] = int(extra[nt + 10]);
+        tpila[ts++] = int(extra[nt + 11]);
+      }
+    }
+  }
+
   t_sal = mejor;
-  return hay;
+  tri_sal = ti;
+  u_sal = u;
+  v_sal = v;
+  return ti >= 0;
 }
 
 float alfa_textura(int idx, vec2 uv, vec2 gu, vec2 gv);   // definida mas abajo
@@ -956,13 +1048,13 @@ bool ocluido(vec3 o, vec3 d, float dist) {
   // al no poder achicar tmax no se podan las cajas de atras, y en un interior
   // la mayoria de los rayos de sombra igual recorren medio arbol. Medido:
   // 0.0682 s/spp contra 0.0653 con closest-hit.
-  float t; int ti; float u, v;
+  float t; int ti; float u, v; int inst;
   // Con alpha cutout un impacto puede ser un texel transparente: en vez de
   // darlo por oclusor se reanuda el rayo justo despues (trazar no acepta tmin).
   float avance = 0.0;
   for (int it = 0; it < 8; it++) {
-    if (!trazar(o + d * avance, d, dist * 0.999 - avance, t, ti, u, v)) return false;
-    Tri tr = tris[ti];
+    if (!trazar(o + d * avance, d, dist * 0.999 - avance, t, ti, u, v, inst)) return false;
+    Tri tr = tri_a_mundo(tris[ti], inst);
     Mat m = mats[tr.md.x];
     if (m.norm.y < -0.5) return true;
     vec2 uvc = uv_material(m, tr.uv0.xy * (1.0 - u - v) + tr.uv0.zw * u + tr.uv1.xy * v);
@@ -1040,15 +1132,15 @@ vec3 normal_mapeada(vec3 n, int idx, vec2 uv, vec3 a, vec3 b, vec3 c, vec2 ua, v
 // el hemisferio se orienta por la normal mapeada.
 float ao_muestra(vec3 p, vec3 n_geo, vec3 n_sombra, vec2 u, uint rng) {
   vec3 d = hemisferio(n_sombra, u.x, u.y);
-  float tt; int ti; float uu, v;
-  if (trazar(p + n_geo * 5e-2, d, 1.0, tt, ti, uu, v)) return 0.0;   // oclusion de contacto
+  float tt; int ti; float uu, v; int inst;
+  if (trazar(p + n_geo * 5e-2, d, 1.0, tt, ti, uu, v, inst)) return 0.0;   // oclusion de contacto
   return 1.0;
 }
 
 void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
          out float dist, out vec3 pos, out float ao, out float rough) {
-  float tt; int ti; float u, v;
-  if (!trazar(o, d, 1e30, tt, ti, u, v)) {
+  float tt; int ti; float u, v; int inst;
+  if (!trazar(o, d, 1e30, tt, ti, u, v, inst)) {
     alb = vec3(0.0);
     nor = vec3(0.0, 0.0, 1.0);
     dist = 0.0;
@@ -1057,7 +1149,7 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
     rough = 1.0;
     return;
   }
-  Tri tr = tris[ti];
+  Tri tr = tri_a_mundo(tris[ti], inst);
   vec3 n_geo = normal_tri(tr, u, v);
   if (dot(n_geo, d) > 0.0) n_geo = -n_geo;
   // El AOV debe llevar el albedo CON textura/procedural: si va plano, el
@@ -1081,9 +1173,9 @@ void aov(vec3 o, vec3 d, ivec2 px, uint semilla, out vec3 alb, out vec3 nor,
     vec3 rr = refract(d, ng, eta);
     if (dot(rr, rr) > 1e-8) {
       rr = normalize(rr);
-      float t2; int ti2; float u2, v2;
-      if (trazar(o + d * tt + rr * 2e-3, rr, 1e30, t2, ti2, u2, v2)) {
-        Tri tr2 = tris[ti2];
+      float t2; int ti2; float u2, v2; int inst2;
+      if (trazar(o + d * tt + rr * 2e-3, rr, 1e30, t2, ti2, u2, v2, inst2)) {
+        Tri tr2 = tri_a_mundo(tris[ti2], inst2);
         Mat m2 = mats[tr2.md.x];
         vec2 uv2 = uv_material(m2, tr2.uv0.xy * (1.0 - u2 - v2) + tr2.uv0.zw * u2 + tr2.uv1.xy * v2);
         vec2 g2u, g2v;
@@ -1936,8 +2028,8 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
   vec3 alb_ant = vec3(0.5);
   float rough_ant = 0.5;
   for (int reb = 0; reb < int(params.dims.w); reb++) {
-    float t; int ti; float u, v;
-    bool hay_geo = trazar(o, d, 1e30, t, ti, u, v);
+    float t; int ti; float u, v; int inst;
+    bool hay_geo = trazar(o, d, 1e30, t, ti, u, v, inst);
     float tmax = hay_geo ? t : 1e30;
     // La camara ve el emisor de una luz de area (no es geometria).
     if (reb == 0) {
@@ -1992,7 +2084,7 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
       ps.emi += cielo;
       break;
     }
-    Tri tr = tris[ti];
+    Tri tr = tri_a_mundo(tris[ti], inst);
     vec3 d_entrada = d;   // direccion con la que llegamos (para el MIS del entorno)
     vec3 p = o + d * t;
     vec3 n_geo = normal_tri(tr, u, v);
