@@ -1746,6 +1746,10 @@ static bool iniciar_vulkan(VkCtx &c) {
     for (uint32_t j = 0; j < qn; j++)
       if (q[j].queueFlags & VK_QUEUE_COMPUTE_BIT) { fam = (int)j; break; }
     if (fam < 0) continue;
+    // BTR_DEVICE=<trozo del nombre> fuerza un dispositivo (util cuando el
+    // driver de la iGPU se queda colgado y hay que seguir con llvmpipe).
+    if (const char *pedido = std::getenv("BTR_DEVICE"))
+      if (std::strstr(p.deviceName, pedido) == nullptr) continue;
     int pts = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1000
               : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 500 : 100;
     std::printf("  Vulkan: %s\n", p.deviceName);
@@ -2071,6 +2075,11 @@ static std::string g_ruta_exr;   // seteada en main, usada al final del render
 static uint32_t g_seed;
 
 static uint32_t semilla_render(uint32_t frame) {
+  // BTR_SEED fija la semilla: sin esto dos corridas nunca son comparables pixel
+  // a pixel (la entropia es a proposito), y un A/B de dos builds se vuelve
+  // ruido. Para las medias da igual, para el "que cambio" no.
+  if (const char *fija = std::getenv("BTR_SEED"))
+    return (uint32_t)std::strtoul(fija, nullptr, 10);
   // Entropia por invocacion + reloj + frame. Nunca una semilla fija de produccion.
   uint64_t t = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
   std::random_device rd;
@@ -2718,7 +2727,9 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
   };
   const int crypto_obj = ranks_env("BTR_CRYPTO_OBJ");
   const int crypto_mat = ranks_env("BTR_CRYPTO_MAT");
-  const size_t pases_vec4 = (size_t)w * h * 5 + (size_t)w * h * (crypto_obj + crypto_mat);
+  const bool mis_camino = std::getenv("BTR_DEBUG_MIS_CAMINO") != nullptr;
+  const size_t pases_vec4 = (size_t)w * h * 5 + (size_t)w * h * (crypto_obj + crypto_mat) +
+                            (mis_camino ? (size_t)w * h : 0);
   if (!crear_buffer(c, pases_vec4 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_pases)) return false;
   if (!crear_buffer(c, std::max<size_t>(16 * 4, 16 * 4 * (s.lights.size() * 2 + 1)),
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, b_luznodos)) return false;
@@ -2992,6 +3003,8 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
     p[2361] = (uint32_t)s.instancias.size();                                  // tlas.y
     p[2362] = (uint32_t)(base_tlas >= 0 ? base_tlas : 0);                     // tlas.z
     p[2363] = (uint32_t)tlas.size();                                          // tlas.w
+    p[2364] = (uint32_t)((size_t)w * h * 5 + (size_t)w * h * (crypto_obj + crypto_mat));  // dbg.x
+    p[2365] = mis_camino ? 1u : 0u;                                           // dbg.y
     for (size_t i = 0; i < s.mats.size() && i < 32; i++)
       for (int k = 0; k < 72; k++) f[40 + i * 72 + k] = s.mats[i].proc[k];
   }
@@ -3615,6 +3628,35 @@ static bool render_vulkan(Scene s, const char *salida, int spp, int aw, int ah) 
                             s.nombres_obj, s.nombres_mat);
     std::printf(okx ? "EXR: %s\n" : "ERROR al escribir el EXR: %s\n", g_ruta_exr.c_str());
     if (!okx) return false;
+  }
+  if (mis_camino) {
+    // Instrumento del MIS de emisivos: una linea por pixel que recibio algo de
+    // alguna de las dos tecnicas. `peso_*` es lo que habria aplicado la
+    // heuristica de potencia; los pixeles con las DOS tecnicas dicen si el
+    // +25% viene de doble conteo o de un peso mal puesto.
+    const size_t base_mc = (size_t)w * h * 5 + (size_t)w * h * (crypto_obj + crypto_mat);
+    const float *mc = (const float *)b_pases.map + base_mc * 4;
+    const char *ruta_csv = std::getenv("BTR_MIS_CSV");
+    std::string destino = ruta_csv ? ruta_csv : "mis_camino.csv";
+    FILE *fc = std::fopen(destino.c_str(), "w");
+    if (fc) {
+      std::fprintf(fc, "x,y,nee_eventos,peso_nee,bsdf_eventos,peso_bsdf\n");
+      int con_nee = 0, con_bsdf = 0, con_dos = 0;
+      double suma_nee = 0.0, suma_bsdf = 0.0;
+      for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+          const float *q = mc + ((size_t)y * w + x) * 4;
+          if (q[0] <= 0.0f && q[2] <= 0.0f) continue;
+          std::fprintf(fc, "%d,%d,%.0f,%.4f,%.0f,%.4f\n", x, y, q[0], q[1], q[2], q[3]);
+          if (q[0] > 0.0f) { con_nee++; suma_nee += q[1]; }
+          if (q[2] > 0.0f) { con_bsdf++; suma_bsdf += q[3]; }
+          if (q[0] > 0.0f && q[2] > 0.0f) con_dos++;
+        }
+      std::fclose(fc);
+      std::printf("MIS camino: %s | pixeles NEE %d, BSDF %d, los dos %d | peso medio NEE %.3f, BSDF %.3f\n",
+                  destino.c_str(), con_nee, con_bsdf, con_dos,
+                  con_nee ? suma_nee / con_nee : 0.0, con_bsdf ? suma_bsdf / con_bsdf : 0.0);
+    }
   }
   if (fs::path(salida).extension() == ".exr") return true;
   {

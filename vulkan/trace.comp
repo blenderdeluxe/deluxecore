@@ -41,6 +41,8 @@ struct Params {
   uvec4 tlas;     // x = base de la tabla de instancias en extra (32 floats),
                   // y = numero de instancias, z = base de los nodos del TLAS
                   // (12 floats), w = numero de nodos. y = 0 -> sin instancing
+  uvec4 dbg;      // x = base del bloque MIS-por-camino en pases_salida (vec4),
+                  // y = 1 si esta encendido (BTR_DEBUG_MIS_CAMINO)
 };
 
 layout(std430, binding = 0) readonly buffer Tris { Tri tris[]; };
@@ -1526,6 +1528,10 @@ float sheen_albedo(vec3 n, vec3 V, float rough) {
 }
 
 float g_pdf_nee_ant = 0.0;   // pdf de la NEE del ultimo rebote (depuracion MIS)
+// Instrumento del MIS de emisivos: por camino se anota cuantos aportes hizo
+// cada tecnica y que peso le habria dado la heuristica de potencia. Se escribe
+// una vez por pixel (muestra 0) al final de b_pases.
+vec4 g_mis_camino = vec4(0.0);
 
 vec2 sample_disk(vec2 u) {
   float r = sqrt(clamp(u.x, 0.0, 1.0));
@@ -1711,6 +1717,12 @@ vec3 luz_directa(vec3 p, vec3 n, Mat m, vec3 V, bool esp, inout uint rng, ivec2 
         continue;
       }
       g_pdf_nee_ant = p_sel * (dist * dist) / max(1e-9, area_t * cos_l);
+      if (params.dbg.y != 0u) {
+        float pb_i = pdf_bsdf(n, V, dir, m, rough, alb, esp ? 1.0 : 0.0);
+        float pn_i = g_pdf_nee_ant;
+        g_mis_camino.x += 1.0;
+        g_mis_camino.y += (pn_i * pn_i) / max(1e-9, pn_i * pn_i + pb_i * pb_i);
+      }
       // BTR_DEBUG_MIS: en vez de luz, las dos densidades de la MIS del emisivo
       // (R = 0.5+log2(pdf_nee)/12, G = 0.5+log2(pdf_bsdf)/12). Sirve para ver
       // si el desbalance del MIS viene de este lado o del impacto.
@@ -2216,6 +2228,16 @@ vec3 traza(vec3 o, vec3 d, ivec2 px, uint semilla, inout Pases ps, out float cob
       int ip = px.y * int(params.dims.x) + px.x;
       posicion[ip] = vec4(pb_h, g_pb_nee, 1e9, 1.0);
     }
+    // Instrumento: cuantos impactos emisivos por BSDF y que peso habria puesto
+    // el MIS (0 si la NEE del rebote anterior no pudo muestrear este emisor).
+    if (params.dbg.y != 0u && m.emi.w > 1e-4) {
+      float pb_h = pdf_bsdf(n_ant, V_ant, d_entrada, m_ant, rough_ant, alb_ant, g_metal_ant);
+      float pn_h = g_pdf_nee_ant;
+      g_mis_camino.z += 1.0;
+      g_mis_camino.w += pn_h > 0.0
+          ? (pb_h * pb_h) / max(1e-9, pn_h * pn_h + pb_h * pb_h)
+          : 1.0;
+    }
     if (m.emi.w > 1e-4 && (delta_prev || rough_ant < params.ajustes.x))
       ps.emi += peso * m.emi.rgb * m.emi.w;
     if (m.emi.w < 1.0) {
@@ -2472,6 +2494,7 @@ void main() {
   float sum_cobertura = 0.0;
   for (int s = 0; s < int(params.dims.z); s++) {
     g_muestra = int(params.film.z) + s;
+    g_mis_camino = vec4(0.0);
     vec2 j = jitter_pixel(bn(px, 0, 0));
     vec2 uv = (vec2(px) + j) / vec2(params.dims.xy);
     float sx = (2.0 * uv.x - 1.0) * mitad * aspecto;
@@ -2491,6 +2514,8 @@ void main() {
     color += traza(origen, dir, px, hash_u(params.film.x ^ uint(g_muestra)), pases_px, cobertura);
     sum_cobertura += cobertura;
     int ip = px.y * int(params.dims.x) + px.x;
+    if (params.dbg.y != 0u && g_muestra == 0)
+      pases_salida[int(params.dbg.x) + ip] = g_mis_camino;
     if (params.crypto.y != 0u) {   // CryptoObject
       int ro = int(params.crypto.y);
       crypto_sumar(int(params.crypto.x) + ip * ro, ro, g_obj_primero);

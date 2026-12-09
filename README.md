@@ -331,6 +331,32 @@ manifest}` (MurmurHash3_32, uint32_to_float32). Verificado: los hashes del
 manifiesto coinciden con la implementacion de referencia de MurmurHash3_x86_32
 y la cobertura de un pixel de silueta suma 1,00.
 
+## Instrumento del MIS de emisivos (BTR_DEBUG_MIS_CAMINO)
+
+Con `BTR_DEBUG_MIS_CAMINO=1` el shader reserva un `vec4` por pixel al final de
+`b_pases` y, solo en la muestra 0 (un hilo por pixel, sin atomics), anota:
+
+- `x` = aportes de NEE sobre triangulos emisivos en ese camino
+- `y` = suma de los pesos que habria puesto la heuristica de potencia (lado NEE)
+- `z` = impactos emisivos encontrados por el rayo de BSDF
+- `w` = suma de los pesos del lado BSDF
+
+El host lo vuelca a un CSV (`BTR_MIS_CSV`, por defecto `mis_camino.csv`) con una
+linea por pixel que recibio algo y un resumen por stdout.
+
+Medido en `tools/escena_emision.py` (tira emisiva mirando hacia abajo, 64x36,
+4 spp): 4.896 eventos de NEE con peso medio 0,993 y 65 impactos por BSDF con
+peso medio 0,260; 59 pixeles con las dos tecnicas en el mismo camino. Sumar los
+dos lados da ~1,25: ahi esta el +25% de energia que se veia al encender el MIS.
+O sea: no era un error de `pdf_luz_bvh` ni del factor K, era doble conteo del
+mismo emisor.
+
+## Elegir GPU (BTR_DEVICE)
+
+`BTR_DEVICE=<trozo del nombre>` fuerza un dispositivo Vulkan concreto (por
+ejemplo `BTR_DEVICE=llvmpipe` para seguir trabajando si el driver de la iGPU se
+queda colgado). Sin la variable se elige por tipo: discreta > integrada > resto.
+
 ## Instancias (TLAS/BLAS)
 
 Una malla que se repite se sube **una sola vez** en espacio local y cada
@@ -352,8 +378,9 @@ Medido en `tools/escena_instancias200.py` (200 copias de 1.280 tris, 160x90):
 - geometria subida: 256.000 -> 1.280 tris
 - RSS: 168.028 KB -> 76.840 KB
 - tiempo total: 1,85 s -> 1,34 s
-- media de la imagen: diferencia relativa 0,002%; los pixeles que cambian
-  estan en el percentil 95 de gradiente (siluetas, redondeo de float)
+- con `BTR_SEED=777` fija (sin ella la semilla es aleatoria y el A/B es ruido):
+  media 104,7273 contra 104,7274 (0,00012%) y **17 pixeles distintos de 57.600**,
+  todos en siluetas por redondeo de float
 
 `BTR_TLAS_OFF=1` vuelve a la expansion en CPU para comparar A/B.
 
