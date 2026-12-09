@@ -22,7 +22,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 7, 0),
+    "version": (1, 7, 1),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -350,7 +350,11 @@ class BlendTraceEngine(bpy.types.RenderEngine):
                                             m = re.search(r"pasada (\d+)/(\d+)", trozo)
                                             if m:
                                                 total = max(1, int(m.group(2)))
-                                                self.update_progress(min(1.0, int(m.group(1)) / total))
+                                                hechas = int(m.group(1))
+                                                self.update_progress(min(1.0, hechas / total))
+                                                # En la barra de estado de Blender:
+                                                # "BlendTrace: muestra k/N".
+                                                self.update_stats("BlendTrace", "muestra %d/%d" % (hechas, total))
                                     else:
                                         resto = texto[-64:]
                                 try:
