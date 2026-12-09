@@ -1,4 +1,4 @@
-# BlendTrace
+# DeluxeCore (BlendTrace)
 
 Path tracer propio para escenas exportadas de Blender: C++17 y Vulkan compute, sin
 Embree, sin OptiX y sin librerías de terceros más allá de la carga de Vulkan,
@@ -11,7 +11,7 @@ comparaciones que aparecen acá están medidas, no estimadas.
 ## Integración con Blender y salida HDR
 
 Instala `tools/blendtrace_addon.py` y configura las rutas al binario Vulkan y a
-`tools/exportar_btr.py` en sus preferencias. Selecciona **BlendTrace** como motor.
+`tools/exportar_btr.py` en sus preferencias. Selecciona **DeluxeCore** como motor.
 El panel de render permite ajustar muestras, denoise y **Film Transparent**.
 
 El complemento entrega **pases lineales float**, no un PNG ya tonemapeado.

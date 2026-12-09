@@ -1,12 +1,12 @@
 """
-BlendTrace para Blender: registra el motor de render BlendTrace en Blender.
+DeluxeCore para Blender: registra el motor de render DeluxeCore en Blender.
 
 Exporta la escena a .btr, llama al binario y entrega pases HDR lineales
 a Blender para su gestion de color y salida PNG, JPEG y OpenEXR. No pretende ser interactivo: es render final.
 
 Instalacion:
     Preferencias > Add-ons > Install from Disk > blendtrace_addon.py
-    Luego elegir "BlendTrace" como motor en Propiedades > Render.
+    Luego elegir "DeluxeCore" como motor en Propiedades > Render.
 
 Rutas (en las preferencias del addon):
     Binario    ruta a blendtrace_vk (Linux) o blendtrace.exe (Windows)
@@ -20,12 +20,12 @@ import tempfile
 import bpy
 
 bl_info = {
-    "name": "BlendTrace",
+    "name": "DeluxeCore",
     "author": "Diego Cortes",
-    "version": (1, 7, 1),
+    "version": (1, 7, 2),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
-    "description": "Motor de render propio (Vulkan compute + CPU)",
+    "description": "DeluxeCore: motor de render propio (Vulkan compute + CPU)",
     "category": "Render",
 }
 
@@ -209,12 +209,12 @@ class BLENDTRACE_OT_convertir_materiales(bpy.types.Operator):
 
     Traduce Glass, Emission, Diffuse/Glossy, Mix Shader con Transparent y los
     Node Groups a un Principled con los mismos valores, para que el arbol se
-    pueda editar como uno solo (y Cycles y BlendTrace ensenen lo mismo). No
+    pueda editar como uno solo (y Cycles y DeluxeCore muestren lo mismo). No
     borra los nodos viejos: solo reconecta la salida.
     """
 
     bl_idname = "blendtrace.convertir_materiales"
-    bl_label = "Convertir materiales a BlendTrace"
+    bl_label = "Convertir materiales a DeluxeCore"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
@@ -224,8 +224,8 @@ class BLENDTRACE_OT_convertir_materiales(bpy.types.Operator):
                 if mat.use_nodes and _convertir_material(mat):
                     hechos += 1
             except Exception as exc:  # noqa: BLE001
-                self.report({"WARNING"}, "BlendTrace: %s: %s" % (mat.name, exc))
-        self.report({"INFO"}, "BlendTrace: %d materiales convertidos" % hechos)
+                self.report({"WARNING"}, "DeluxeCore: %s: %s" % (mat.name, exc))
+        self.report({"INFO"}, "DeluxeCore: %d materiales convertidos" % hechos)
         return {"FINISHED"}
 
 
@@ -275,8 +275,8 @@ def _convertir_material(mat):
 
 
 class BlendTraceEngine(bpy.types.RenderEngine):
-    bl_idname = "BLENDTRACE"
-    bl_label = "BlendTrace"
+    bl_idname = "BLENDTRACE"      # id interno: no cambiar, los .blend guardan esto
+    bl_label = "DeluxeCore"       # nombre visible en el selector de motor
     bl_use_preview = False
     bl_use_shading_nodes = True
 
@@ -352,9 +352,11 @@ class BlendTraceEngine(bpy.types.RenderEngine):
                                                 total = max(1, int(m.group(2)))
                                                 hechas = int(m.group(1))
                                                 self.update_progress(min(1.0, hechas / total))
-                                                # En la barra de estado de Blender:
-                                                # "BlendTrace: muestra k/N".
-                                                self.update_stats("BlendTrace", "muestra %d/%d" % (hechas, total))
+                                                # Blender rotula la linea como "Sample k/N": si se
+                                                # manda el numero de PASADAS el usuario lee "16 de 16"
+                                                # cuando pidio 64 muestras. Se informa en muestras.
+                                                muestras = min(spp, int(round(spp * hechas / total)))
+                                                self.update_stats("DeluxeCore", "muestra %d/%d" % (muestras, spp))
                                     else:
                                         resto = texto[-64:]
                                 try:
@@ -383,7 +385,7 @@ class BlendTraceEngine(bpy.types.RenderEngine):
                 finally:
                     self.end_result(resultado)
         except Exception as exc:
-            self.report({"ERROR"}, "BlendTrace: %s" % exc)
+            self.report({"ERROR"}, "DeluxeCore: %s" % exc)
 
     def update_render_passes(self, scene, renderlayer):
         """Registra solo los pases marcados en View Layer > Passes.
@@ -441,7 +443,7 @@ PASSES_OPCIONALES = (
 
 
 class BlendTracePanel(bpy.types.Panel):
-    bl_label = "BlendTrace"
+    bl_label = "DeluxeCore"
     bl_idname = "RENDER_PT_blendtrace"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
@@ -466,41 +468,142 @@ class BlendTracePanel(bpy.types.Panel):
         self.layout.label(text="Procedural base color runs on the GPU", icon="NODETREE")
 
 
-# Paneles NATIVOS de pases del View Layer. Blender los registra solo para
-# EEVEE/Workbench, asi que con BlendTrace seleccionado no aparecen y las
-# casillas de pases quedan invisibles. Se les agrega el motor al COMPAT_ENGINES
-# al registrar el addon y se quita al desregistrarlo.
-_PANELES_PASES = (
-    "VIEWLAYER_PT_layer_passes",
-    "VIEWLAYER_PT_layer_passes_data",
-    "VIEWLAYER_PT_layer_passes_light",
-    "VIEWLAYER_PT_layer_passes_cryptomatte",
-)
+class BLENDTRACE_OT_nuevo_material(bpy.types.Operator):
+    """Crea un material con un Principled BSDF listo para DeluxeCore."""
+
+    bl_idname = "blendtrace.nuevo_material"
+    bl_label = "Crear material DeluxeCore"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        mat = bpy.data.materials.new("DeluxeCore")
+        mat.use_nodes = True
+        arbol = mat.node_tree
+        salida = arbol.get_output_node("ALL")
+        principled = next((n for n in arbol.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if principled is None:
+            principled = arbol.nodes.new("ShaderNodeBsdfPrincipled")
+            if salida is not None:
+                for enlace in list(salida.inputs["Surface"].links):
+                    arbol.links.remove(enlace)
+                arbol.links.new(principled.outputs[0], salida.inputs["Surface"])
+        ob = getattr(context, "object", None)
+        if ob is None:
+            vl = getattr(context, "view_layer", None)
+            ob = getattr(vl, "objects", None).active if vl is not None else None
+        if ob is None:
+            seleccion = list(getattr(context, "selected_objects", None) or [])
+            ob = seleccion[0] if seleccion else None
+        if ob is not None and hasattr(getattr(ob, "data", None), "materials"):
+            if len(ob.material_slots) == 0:
+                ob.data.materials.append(mat)
+            else:
+                indice = min(ob.active_material_index, len(ob.material_slots) - 1)
+                ob.material_slots[indice].material = mat
+        self.report({"INFO"}, "DeluxeCore: material creado")
+        return {"FINISHED"}
 
 
-def _paneles_pases(agregar):
-    for nombre in _PANELES_PASES:
-        t = getattr(bpy.types, nombre, None)   # no existe en todas las versiones
-        if t is None:
+class BlendTraceMaterialPanel(bpy.types.Panel):
+    """Estado del material activo para DeluxeCore (Pestana de material)."""
+
+    bl_label = "DeluxeCore"
+    bl_idname = "MATERIAL_PT_deluxecore"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "material"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.render.engine == "BLENDTRACE"
+
+    def draw(self, context):
+        col = self.layout.column(align=True)
+        mat = getattr(context, "material", None)
+        nombres = {"principled": "Principled", "glass": "Glass", "emission": "Emission",
+                   "transparent": "Transparent", "mix": "Mix Shader"}
+        if mat is None:
+            col.label(text="Sin material activo", icon="INFO")
+        elif not mat.use_nodes or mat.node_tree is None:
+            col.label(text="Material sin nodos", icon="ERROR")
+        else:
+            try:
+                sup = _superficie(mat.node_tree)
+            except Exception:
+                sup = None
+            if sup is None:
+                col.label(text="Superficie no reconocida", icon="ERROR")
+                col.label(text="Usa Principled, Glass, Emission o Mix Shader")
+            else:
+                col.label(text="Superficie: %s" % nombres.get(sup[0], sup[0]), icon="CHECKMARK")
+        col.separator()
+        col.label(text="DeluxeCore lee los nodos de Blender.")
+        col.label(text="No hay un shader propietario.")
+        col.operator("blendtrace.nuevo_material", icon="ADD")
+        col.operator("blendtrace.convertir_materiales", icon="MATERIAL")
+
+
+# Paneles NATIVOS que Blender registra solo para EEVEE/Workbench/Cycles. Con el
+# id del motor fuera de su COMPAT_ENGINES quedan invisibles: eso dejaba Output
+# Properties COMPLETAMENTE VACIO (resolucion, ruta, formato) y en View Layer
+# solo la casilla de Cryptomatte. Los nombres cambian entre versiones (en 5.3
+# los subpaneles de pases se llaman VIEWLAYER_PT_eevee_layer_passes_*), asi que
+# se descubren por patron en vez de listarlos a mano.
+def _iter_paneles():
+    for nombre in dir(bpy.types):
+        t = getattr(bpy.types, nombre)
+        if isinstance(t, type) and issubclass(t, bpy.types.Panel):
+            yield nombre, t
+
+
+def _marcar_compat(agregar, filtro):
+    tocados = []
+    for nombre, t in _iter_paneles():
+        if not filtro(nombre, t):
             continue
         ce = set(getattr(t, "COMPAT_ENGINES", ()) or ())
+        if agregar == ("BLENDTRACE" in ce):
+            continue
         if agregar:
             ce.add("BLENDTRACE")
         else:
             ce.discard("BLENDTRACE")
-        t.COMPAT_ENGINES = ce
+        try:
+            t.COMPAT_ENGINES = ce
+            tocados.append(nombre)
+        except (AttributeError, TypeError):
+            pass
+    return tocados
+
+
+def _es_panel_pases(nombre, t):
+    # El nombre de la CLASE es el que aparece en bpy.types: los paneles del
+    # nucleo no siempre exponen bl_idname como atributo de clase.
+    return "layer_passes" in nombre
+
+
+def _es_panel_salida(nombre, t):
+    return (getattr(t, "bl_context", "") == "output"
+            and nombre.startswith("RENDER_PT_"))
+
+
+def _paneles_nativos(agregar):
+    _marcar_compat(agregar, _es_panel_pases)
+    _marcar_compat(agregar, _es_panel_salida)
 
 
 def register():
-    _paneles_pases(True)
+    _paneles_nativos(True)
     bpy.utils.register_class(BlendTracePreferences)
     bpy.utils.register_class(BlendTraceEngine)
     bpy.utils.register_class(BlendTracePanel)
     bpy.utils.register_class(BLENDTRACE_OT_convertir_materiales)
+    bpy.utils.register_class(BLENDTRACE_OT_nuevo_material)
+    bpy.utils.register_class(BlendTraceMaterialPanel)
     bpy.types.Scene.blendtrace_denoise = bpy.props.BoolProperty(name="Denoise", default=True)
     bpy.types.Scene.blendtrace_spp = bpy.props.IntProperty(
         name="Muestras", default=64, min=1, max=4096,
-        description="Muestras por pixel de BlendTrace",
+        description="Muestras por pixel de DeluxeCore",
     )
     # Rebotes y clamp estaban solo como variable de entorno: habia que lanzar
     # Blender desde consola para cambiarlos.
@@ -515,10 +618,12 @@ def register():
 
 
 def unregister():
-    _paneles_pases(False)
+    _paneles_nativos(False)
     del bpy.types.Scene.blendtrace_denoise
     del bpy.types.Scene.blendtrace_rebotes
     del bpy.types.Scene.blendtrace_clamp
+    bpy.utils.unregister_class(BlendTraceMaterialPanel)
+    bpy.utils.unregister_class(BLENDTRACE_OT_nuevo_material)
     bpy.utils.unregister_class(BLENDTRACE_OT_convertir_materiales)
     bpy.utils.unregister_class(BlendTracePanel)
     del bpy.types.Scene.blendtrace_spp
