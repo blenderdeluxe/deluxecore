@@ -13,6 +13,7 @@ Rutas (en las preferencias del addon):
     Exportador ruta a tools/exportar_btr.py
 """
 import os
+import re
 import subprocess
 import tempfile
 
@@ -21,7 +22,7 @@ import bpy
 bl_info = {
     "name": "BlendTrace",
     "author": "Diego Cortes",
-    "version": (1, 6, 1),
+    "version": (1, 7, 0),
     "blender": (4, 0, 0),
     "location": "Properties > Render > Engine",
     "description": "Motor de render propio (Vulkan compute + CPU)",
@@ -307,25 +308,56 @@ class BlendTraceEngine(bpy.types.RenderEngine):
                 env = os.environ.copy()
                 env["BTR_BLENDER_LAYER"] = depsgraph.view_layer.name
                 env["BTR_DENOISE"] = "1" if escena.blendtrace_denoise else "0"
+                env["BTR_BOUNCES"] = str(int(getattr(escena, "blendtrace_rebotes", 8)))
+                env["BTR_CLAMP_IND"] = str(float(getattr(escena, "blendtrace_clamp", 8.0)))
                 env["BTR_VIEW_LAYER"] = depsgraph.view_layer.name
                 export_cmd = [bpy.app.binary_path, '-b', snapshot, '--python-exit-code', '1',
                     '--python-expr', 'import bpy,os; bpy.context.scene.render.engine="CYCLES"; '
                     'bpy.context.window.view_layer=bpy.context.scene.view_layers[os.environ["BTR_VIEW_LAYER"]]',
                     '--python', exportador, '--', btr, str(spp)]
                 # Exportar/hornear en otro proceso protege materiales, seleccion y motor.
+                ruta_log = os.path.join(tmp, "render.log")
                 for cmd, expected in ((export_cmd, btr),
                         ([binario, btr, exr, str(spp), str(ancho), str(alto)], exr)):
-                    with open(os.path.join(tmp, "render.log"), "w+") as log:
+                    with open(ruta_log, "w+") as log, open(ruta_log, "rb") as lector:
                         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+                        # El motor escribe "pasada k/N\r" en cada pasada: se lee
+                        # el log aparte (otro descriptor, no se pelea con el
+                        # offset del hijo) y se mueve la barra de Blender. Sin
+                        # esto el render era una espera a ciegas y cancelar no
+                        # daba ninguna senal.
+                        self.update_progress(0.0)
+                        pos = 0
+                        resto = ""
                         try:
                             while proc.poll() is None:
                                 if self.test_break():
                                     proc.terminate()
                                     return
+                                parte = b""
+                                try:
+                                    lector.seek(pos)
+                                    parte = lector.read()
+                                    pos = lector.tell()
+                                except OSError:
+                                    parte = b""
+                                if parte:
+                                    texto = resto + parte.decode("utf-8", "replace")
+                                    corte = max(texto.rfind("\r"), texto.rfind("\n"))
+                                    if corte >= 0:
+                                        resto = texto[corte + 1:]
+                                        for trozo in texto[:corte].replace("\r", "\n").split("\n"):
+                                            m = re.search(r"pasada (\d+)/(\d+)", trozo)
+                                            if m:
+                                                total = max(1, int(m.group(2)))
+                                                self.update_progress(min(1.0, int(m.group(1)) / total))
+                                    else:
+                                        resto = texto[-64:]
                                 try:
                                     proc.wait(timeout=0.1)
                                 except subprocess.TimeoutExpired:
                                     pass
+                            self.update_progress(1.0)
                         finally:
                             if proc.poll() is None:
                                 proc.terminate()
@@ -417,6 +449,9 @@ class BlendTracePanel(bpy.types.Panel):
 
     def draw(self, context):
         self.layout.prop(context.scene, "blendtrace_spp")
+        fila = self.layout.row(align=True)
+        fila.prop(context.scene, "blendtrace_rebotes")
+        fila.prop(context.scene, "blendtrace_clamp")
         self.layout.prop(context.scene, "blendtrace_denoise")
         self.layout.prop(context.scene.render, "film_transparent")
         self.layout.separator()
@@ -463,11 +498,23 @@ def register():
         name="Muestras", default=64, min=1, max=4096,
         description="Muestras por pixel de BlendTrace",
     )
+    # Rebotes y clamp estaban solo como variable de entorno: habia que lanzar
+    # Blender desde consola para cambiarlos.
+    bpy.types.Scene.blendtrace_rebotes = bpy.props.IntProperty(
+        name="Rebotes", default=8, min=1, max=64,
+        description="Profundidad maxima de camino (BTR_BOUNCES)",
+    )
+    bpy.types.Scene.blendtrace_clamp = bpy.props.FloatProperty(
+        name="Clamp indirecto", default=8.0, min=0.0, max=10000.0,
+        description="Tope de la contribucion indirecta por muestra (BTR_CLAMP_IND). 0 = sin tope",
+    )
 
 
 def unregister():
     _paneles_pases(False)
     del bpy.types.Scene.blendtrace_denoise
+    del bpy.types.Scene.blendtrace_rebotes
+    del bpy.types.Scene.blendtrace_clamp
     bpy.utils.unregister_class(BLENDTRACE_OT_convertir_materiales)
     bpy.utils.unregister_class(BlendTracePanel)
     del bpy.types.Scene.blendtrace_spp

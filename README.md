@@ -331,6 +331,32 @@ manifest}` (MurmurHash3_32, uint32_to_float32). Verificado: los hashes del
 manifiesto coinciden con la implementacion de referencia de MurmurHash3_x86_32
 y la cobertura de un pixel de silueta suma 1,00.
 
+## Instancias (TLAS/BLAS)
+
+Una malla que se repite se sube **una sola vez** en espacio local y cada
+instancia guarda su matriz (w2o y o2w, caja local, raiz de su BLAS e id de
+objeto) en la tabla de instancias dentro de `extra`: 32 floats por instancia,
+`params.tlas` con base y cantidad. No agrega ningun binding.
+
+El shader recorre TLAS -> BLAS con el rayo llevado a local por w2o y `d` **sin
+normalizar** (asi `t` sigue en unidades de mundo y se compara directo contra el
+resto). Al golpear, el triangulo se devuelve a mundo con o2w y las normales con
+la inversa traspuesta, de modo que `normal_mapeada()`, `gradientes_uv()` y el
+Bump siguen viendo lo mismo que antes.
+
+Las mallas **emisivas** no se deduplican: el Light BVH las muestrea y necesita
+sus triangulos en mundo.
+
+Medido en `tools/escena_instancias200.py` (200 copias de 1.280 tris, 160x90):
+
+- geometria subida: 256.000 -> 1.280 tris
+- RSS: 168.028 KB -> 76.840 KB
+- tiempo total: 1,85 s -> 1,34 s
+- media de la imagen: diferencia relativa 0,002%; los pixeles que cambian
+  estan en el percentil 95 de gradiente (siluetas, redondeo de float)
+
+`BTR_TLAS_OFF=1` vuelve a la expansion en CPU para comparar A/B.
+
 ## Nombres en el .btr (BTRI)
 
 Los `.btr` desde la version BTRI terminan con dos tablas de nombres, escritas
